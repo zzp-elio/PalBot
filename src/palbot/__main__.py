@@ -1,9 +1,4 @@
-import palbot.cli
-
-
-def main() -> None:
-    palbot.cli.main()
-
+from palbot.cli import main
 
 if __name__ == "__main__":
     main()

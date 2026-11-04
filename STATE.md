@@ -11,7 +11,7 @@
 ## 任务索引
 
 - [task-001](docs/tasks/task-001.md) | done | 项目骨架：uv、src/palbot 包结构、pytest、.env.example
-- [task-002](docs/tasks/task-002.md) | done | 最小 agent loop：CLI REPL + LLM 客户端接口 + 3 个简单工具
+- [task-002](docs/tasks/task-002.md) | done | 最小 agent loop：CLI REPL + 3 个简单工具（OpenAI 原生消息格式）
 
 ## 路线图（尚未建卡）
 

@@ -1,48 +1,25 @@
-from collections.abc import Mapping
+"""从环境变量读取模型配置。key、地址、模型名都不写死，换服务只改 .env。"""
+
+import os
 from dataclasses import dataclass
-from pathlib import Path
+
+REQUIRED_VARS = ("PALBOT_API_KEY", "PALBOT_BASE_URL", "PALBOT_MODEL")
 
 
-class ConfigError(Exception):
-    """配置加载错误。"""
-
-
-@dataclass(frozen=True)
-class Settings:
+@dataclass
+class Config:
     api_key: str
     base_url: str
     model: str
-    workdir: Path = Path(".")
-    shell_timeout_s: float = 30.0
-    max_result_chars: int = 4000
-    max_tool_rounds: int = 20
 
-    @classmethod
-    def from_env(cls, env: Mapping[str, str]) -> "Settings":
-        missing: list[str] = []
 
-        api_key = env.get("PALBOT_API_KEY", "").strip()
-        if not api_key:
-            missing.append("PALBOT_API_KEY")
-
-        base_url = env.get("PALBOT_BASE_URL", "").strip()
-        if not base_url:
-            missing.append("PALBOT_BASE_URL")
-
-        model = (env.get("PALBOT_MODEL") or env.get("PALBOT_MODEL_NAME") or "").strip()
-        if not model:
-            missing.append("PALBOT_MODEL")
-
-        if missing:
-            names = ", ".join(missing)
-            raise ConfigError(f"缺少环境变量：{names}，请复制 .env.example 为 .env 并填写")
-
-        raw_workdir = env.get("PALBOT_WORKDIR", "").strip()
-        workdir = Path(raw_workdir) if raw_workdir else Path(".")
-
-        return cls(
-            api_key=api_key,
-            base_url=base_url,
-            model=model,
-            workdir=workdir,
-        )
+def load_config() -> Config:
+    """读取 os.environ（.env 由 cli 先加载进来）；缺变量就直接退出并提示。"""
+    missing = [name for name in REQUIRED_VARS if not os.environ.get(name)]
+    if missing:
+        raise SystemExit(f"缺少环境变量：{', '.join(missing)}，请复制 .env.example 为 .env 并填写")
+    return Config(
+        api_key=os.environ["PALBOT_API_KEY"],
+        base_url=os.environ["PALBOT_BASE_URL"],
+        model=os.environ["PALBOT_MODEL"],
+    )
