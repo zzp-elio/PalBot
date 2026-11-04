@@ -15,7 +15,7 @@ def safe_path(path: str) -> Path:
     workdir = Path.cwd().resolve()
     full = (workdir / path).resolve()
     if not full.is_relative_to(workdir):
-        raise ValueError(f"路径越界：{path}")
+        raise ValueError(f"工具操作路径越界：{path}，请在当前工作目录内操作")
     return full
 
 
@@ -59,17 +59,15 @@ TOOL_HANDLERS = {
 
 
 def _tool(name: str, description: str, params: dict[str, str]) -> dict:
-    """生成 OpenAI function 格式的工具描述（参数都是必填字符串）。"""
+    """生成 Responses API 格式的工具描述（参数都是必填字符串）。"""
     return {
         "type": "function",
-        "function": {
-            "name": name,
-            "description": description,
-            "parameters": {
-                "type": "object",
-                "properties": {k: {"type": "string", "description": v} for k, v in params.items()},
-                "required": list(params),
-            },
+        "name": name,
+        "description": description,
+        "parameters": {
+            "type": "object",
+            "properties": {k: {"type": "string", "description": v} for k, v in params.items()},
+            "required": list(params),
         },
     }
 

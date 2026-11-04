@@ -396,3 +396,5 @@ grep -rn "http" src/     # 应该没有结果（地址只来自 .env）
 - [ ] `grep -rn "http" src/` 没有结果
 - [ ] 手动试跑的 3 步都符合预期（没有 key 可跳过，在汇报里说明）
 - [ ] 把本卡 `status` 改为 `done`，同步 STATE.md，运行 `python3 scripts/check_tasks.py` 通过
+
+> 后续变更：2026-11-04 改用 Responses API，见 [001](../decisions/001-使用OpenAI-Responses-API.md)。本卡中的 Chat Completions 代码示例已过时，以 src/ 为准。

@@ -3,7 +3,7 @@
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from palbot.agent import SYSTEM_PROMPT, agent_loop
+from palbot.agent import agent_loop
 from palbot.config import load_config
 
 
@@ -12,8 +12,9 @@ def main() -> None:
     config = load_config()
     client = OpenAI(api_key=config.api_key, base_url=config.base_url)
 
-    # 整个会话共用一个 messages 列表，所以模型记得之前聊过什么
-    messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    # 整个会话共用一个 history 列表，所以模型记得之前聊过什么
+    # （系统提示词不放这里，每次调用时通过 instructions 参数单独传）
+    history: list[dict] = []
     print("PalBot 已启动，输入 /exit 退出。")
     while True:
         try:
@@ -24,5 +25,5 @@ def main() -> None:
             break
         if not query:
             continue
-        messages.append({"role": "user", "content": query})
-        print(f"PalBot> {agent_loop(client, config.model, messages)}")
+        history.append({"role": "user", "content": query})
+        print(f"PalBot> {agent_loop(client, config.model, history)}")

@@ -19,7 +19,7 @@ PalBot 是一个跑在本地的 personal agent：**像一个同事，只有一�
 7. **Skills**：可以加载和积累可复用的技能。
 8. **定时任务**：能创建定时 / 周期任务，到点自动执行。
 9. **本地运行**：跑在用户自己的 Mac 上。
-10. **模型无关**：不绑定模型供应商，先支持 DeepSeek（Anthropic 兼容接口）。
+10. **模型无关**：不绑定模型供应商，用 OpenAI SDK 的 Responses API（见 docs/decisions/001）；API key、base_url、模型名全部来自配置，代码里不写死。
 
 ## 3. 待调研的技术问题
 
