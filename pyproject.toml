@@ -1,0 +1,31 @@
+[project]
+name = "palbot"
+version = "0.1.0"
+description = "本地单窗口 personal agent"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=3.45.0",
+    "python-dotenv>=1.2.4",
+]
+
+[project.scripts]
+palbot = "palbot.__main__:main"
+
+[build-system]
+requires = ["uv_build>=0.12.10,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

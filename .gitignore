@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.env
+.palbot/          # 本地运行时数据（预留）
+dist/
+build/
+*.egg-info/

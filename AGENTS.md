@@ -1,0 +1,80 @@
+# PalBot · AGENTS.md
+
+> 本文件是项目的**静态核心**：定位、需求、待调研问题、规范、工作方式。
+> 不写运行日志、不写进度、不写技术方案。项目状态只看 `STATE.md`，技术决定只看 `docs/decisions/`。
+
+## 1. 产品定位
+
+PalBot 是一个跑在本地的 personal agent：**像一个同事，只有一个永远不关的聊天窗口**。
+它不跟 Claude Code 比谁写代码更强，它的工作是跨任务、跨时间的**派活、跟进、汇报**，像一个"技术超强的秘书"。
+
+## 2. 需求（PalBot 必须做到）
+
+1. **单一窗口**：一个永远不关的对话窗口，用起来像一个同事 / 秘书。
+2. **多任务感知**：同时知道有哪些任务、各自进展到哪一步，问一句就能讲清楚。
+3. **随时秒回**：后台工作在跑时，也能马上回复用户。
+4. **可以插话**：用户能在它干活的中途补充、纠正或叫停。
+5. **主动汇报**：后台任务 / 子 agent 完成后，主动把结果告诉用户。
+6. **长期记忆**：记得用户本人和各个项目，跨会话不忘。
+7. **Skills**：可以加载和积累可复用的技能。
+8. **定时任务**：能创建定时 / 周期任务，到点自动执行。
+9. **本地运行**：跑在用户自己的 Mac 上。
+10. **模型无关**：不绑定模型供应商，先支持 DeepSeek（Anthropic 兼容接口）。
+
+## 3. 待调研的技术问题
+
+以下问题**调研后再定**，每个决定记录在 `docs/decisions/`。决定之前不要写相关实现。
+
+| 问题 | 重点参考 |
+|---|---|
+| 输入与事件处理、如何做到随时秒回 | Hermes、opencode、DeepSeek dsh-superagent-prototype |
+| 后台任务与完成通知 | Hermes、opencode、nanobot、Codex |
+| 回合中插话 | nanobot、Hermes、Codex、opencode |
+| 任务系统、agent team / 子 agent | DeepSeek dsh-superagent-prototype、Hermes、learn-claude-code |
+| Skills | Hermes、learn-claude-code、nanobot |
+| 记忆 | Hermes、nanobot、learn-claude-code |
+| 上下文压缩与 prompt cache | Hermes、Codex、opencode、learn-claude-code |
+| 定时任务 | Hermes、nanobot、opencode |
+| 权限 | Codex、opencode、learn-claude-code |
+| 崩溃恢复 | DeepSeek dsh-superagent-prototype、Hermes、opencode |
+
+调研笔记放在 `docs/research/`。
+
+## 4. 代码规范
+
+- **Python 3.11+，uv 管理环境**：每个项目一个 uv 环境，一律 `uv run ...`；不用 conda，不用全局 pip。
+- **高内聚、低耦合、可扩展、无状态**：函数短小、一个函数只做一件事；模块之间通过显式接口交互；依赖通过参数注入；不使用模块级可变全局状态（常量可以）。
+- **注释**：简体中文，适量、清楚，写"为什么"。公开函数要有类型标注。
+- **测试**：pytest；单元测试不访问网络，LLM 一律用假客户端。
+- **密钥**：API key 只从环境变量读取；`.env` 在 `.gitignore` 里，仓库只提交 `.env.example`。
+
+## 5. 目录约定
+
+```
+AGENTS.md / STATE.md      # 静态核心 / 唯一状态来源
+docs/tasks/task-xxx.md    # 任务卡
+docs/decisions/           # 技术决定（一个决定一个文件）
+docs/research/            # 调研笔记
+scripts/check_tasks.py    # 任务卡与 STATE.md 一致性检查
+src/palbot/  tests/       # 源码 / 测试
+```
+
+## 6. 任务系统规则（必须遵守）
+
+1. **先有卡，后改代码**：任何代码改动都对应一张 `docs/tasks/task-xxx.md`，并在 `STATE.md` 里有链接。
+2. **认领**：动手前把卡片 frontmatter 的 `status` 改为 `doing`，同步 `STATE.md`。
+3. **一次只做一张卡**；`depends_on` 里的卡全部 `done` 才能认领。
+4. **自测**：逐条核对"验收标准"，运行卡片里的测试命令。
+5. **完成**：改为 `done` 并同步 `STATE.md`；卡住改为 `blocked`，在卡片"备注"写原因。
+6. **提交前**运行 `uv run python scripts/check_tasks.py`（环境建好前用 `python3`），通过再 commit。
+7. **不超范围**：卡片没要求的不做；需要新功能先在 `STATE.md` 路线图加一行，再建卡。
+
+任务卡 frontmatter：`id`、`title`、`status`（todo | doing | done | blocked）、`depends_on`（列表）、`created`（YYYY-MM-DD）。
+正文第一句固定为"开始前先读 AGENTS.md 和 STATE.md。"，之后是：目标、要创建或修改的文件、接口、验收标准、测试命令、不要做的事、备注。
+
+## 7. 工作方式（给编码 agent）
+
+- 每次开新会话：先读 `AGENTS.md` 和 `STATE.md`，再读当前任务卡。
+- 只改卡片列出的文件；要改别的文件，先在卡片"备注"里写理由。
+- 卡片没写清楚就停下来问，不要自己发明接口或架构。
+- 常用命令：`uv sync`、`uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py`。

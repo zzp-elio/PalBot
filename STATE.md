@@ -1,0 +1,31 @@
+# PalBot · STATE.md
+
+> 项目状态的**唯一来源**。每张任务卡一行：`- [task-xxx](docs/tasks/task-xxx.md) | 状态 | 标题`。
+> 状态取值：`todo` | `doing` | `done` | `blocked`，必须与卡片 frontmatter 的 `status` 一致。
+> 改代码前：先建卡、在这里加链接、把状态改成 `doing`。提交前运行 `scripts/check_tasks.py`。
+
+## 当前焦点
+
+- task-001、task-002 已完成。准备进入路线图下一项调研与设计。
+
+## 任务索引
+
+- [task-001](docs/tasks/task-001.md) | done | 项目骨架：uv、src/palbot 包结构、pytest、.env.example
+- [task-002](docs/tasks/task-002.md) | done | 最小 agent loop：CLI REPL + LLM 客户端接口 + 3 个简单工具
+
+## 路线图（尚未建卡）
+
+> 以下只是需求级计划，没有卡片，也没有定技术方案。轮到时先调研、在 `docs/decisions/` 记录决定，再建卡、移到上面的"任务索引"。
+
+- 调研并实现：输入与事件处理，做到后台工作时也能随时秒回
+- 调研并实现：后台任务，以及完成后主动通知用户
+- 调研并实现：回合中插话（补充 / 纠正 / 叫停）
+- 调研并实现：任务系统，能感知多个任务及其进展
+- 调研并实现：agent team / 子 agent
+- 调研并实现：权限控制
+- 调研并实现：长期记忆（用户与项目）
+- 调研并实现：Skills
+- 调研并实现：上下文压缩与 prompt cache
+- 调研并实现：定时任务
+- 调研并实现：聊天渠道接入（如 Telegram）
+- 调研并实现：崩溃恢复
