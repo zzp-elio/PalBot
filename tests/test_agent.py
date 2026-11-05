@@ -47,6 +47,5 @@ def test_one_tool_round_then_text(tmp_path, monkeypatch):
     assert reply == "写好了"
     assert (tmp_path / "a.txt").read_text() == "hi"
     kinds = [item.get("type", item.get("role")) for item in history]
-    assert kinds == ["user", "reasoning", "function_call", "function_call_output", "message"]
-    assert history[1]["encrypted_content"] == "加密的推理"  # 推理内容被保留，下一轮会回传
-    assert history[3]["call_id"] == "call_1"
+    assert kinds == ["user", "function_call", "function_call_output", "message"]
+    assert history[2]["call_id"] == "call_1"

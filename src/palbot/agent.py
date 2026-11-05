@@ -4,7 +4,7 @@ import json
 
 from palbot.tools import TOOL_HANDLERS, TOOLS, truncate
 
-SYSTEM_PROMPT = "你是 PalBot，一个在本地运行的个人助手。回答简洁，必要时使用工具。"
+SYSTEM_PROMPT = "你是 PalBot，一个在本地运行的个人秘书。回答简洁，必要时使用工具。"
 MAX_ROUNDS = 20  # 防止模型无限调工具
 
 
@@ -29,14 +29,15 @@ def agent_loop(client, model: str, history: list[dict]) -> str:
             input=history,
             tools=TOOLS,
             # 不让服务器保存对话，每次都把完整 history 发过去（自己管上下文，方便以后做压缩）。
-            # 因此要让服务器把加密的推理内容返回给我们，下一轮原样带回，模型才能接着上次的思路想。
             store=False,
-            include=["reasoning.encrypted_content"],
         )
 
-        # output 是一串 item：reasoning（推理）、message（文字回复）、function_call（工具调用）
-        # 全部原样存回 history，下一轮一起发回去。
-        history.extend(item.model_dump(exclude_none=True) for item in response.output)
+        # 不把 reasoning 项存回 history，避免中转站跨账号校验加密推理失败报 400。
+        history.extend(
+            item.model_dump(exclude_none=True)
+            for item in response.output
+            if item.type != "reasoning"
+        )
 
         calls = [item for item in response.output if item.type == "function_call"]
         if not calls:

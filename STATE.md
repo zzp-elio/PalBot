@@ -6,12 +6,13 @@
 
 ## 当前焦点
 
-- task-001、task-002 已完成。准备进入路线图下一项调研与设计。
+- task-001、task-002、task-003 已完成。准备进入路线图下一项调研与设计。
 
 ## 任务索引
 
 - [task-001](docs/tasks/task-001.md) | done | 项目骨架：uv、src/palbot 包结构、pytest、.env.example
 - [task-002](docs/tasks/task-002.md) | done | 最小 agent loop：CLI REPL + 3 个简单工具（OpenAI 原生消息格式）
+- [task-003](docs/tasks/task-003.md) | done | 修复中转站下加密推理回传导致的 400
 
 ## 路线图（尚未建卡）
 
