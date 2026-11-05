@@ -79,3 +79,20 @@ src/palbot/  tests/       # 源码 / 测试
 - 只改卡片列出的文件；要改别的文件，先在卡片"备注"里写理由。
 - 卡片没写清楚就停下来问，不要自己发明接口或架构。
 - 常用命令：`uv sync`、`uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py`。
+
+## 8. 参考实现（只读，设计前先查）
+
+设计任何技术细节前，先看成熟开源项目怎么做、为什么这么做，不要凭感觉定。本机已浅克隆到 `/Users/zzp/zzp/oss-ref/`（只读，不要修改；更新用 `git pull`）：
+
+| 本地目录 | GitHub | 为什么参考 |
+|---|---|---|
+| `pi/` | https://github.com/earendil-works/pi | 极简 agent loop、会话 JSONL、压缩 |
+| `codex/` | https://github.com/openai/codex | 会话记录、补未配对调用、权限 |
+| `openclaw/` | https://github.com/openclaw/openclaw | 单一主会话、聊天渠道、定时任务 |
+| `hermes-agent/` | https://github.com/NousResearch/hermes-agent | 防崩溃写盘、记忆、Skills、后台任务 |
+| `nanobot/` | https://github.com/HKUDS/nanobot | 轻量 Python 个人 agent，体量最接近 PalBot |
+| `open-duet/` | https://github.com/Anil-matcha/open-duet | Python 个人 agent：记忆、定时任务、执行前审批 |
+| `OpenMausBot/` | https://github.com/milind-soni/OpenMausBot | 开源版 Grok Bot 类产品 |
+| `letta-code/` | https://github.com/letta-ai/letta-code | 长期记忆（原 MemGPT） |
+
+未克隆、需要时再看：https://github.com/AFK-surf/Comma（Elixir，一直在线、不分会话的个人助理）。项目对比见 `docs/research/personal-agent-oss.md`。
