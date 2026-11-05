@@ -32,6 +32,11 @@ def agent_loop(client, model: str, history: list[dict]) -> str:
             store=False,
         )
 
+        u = getattr(response, "usage", None)
+        cached = getattr(getattr(u, "input_tokens_details", None), "cached_tokens", 0) or 0
+        input_tokens = getattr(u, "input_tokens", 0) or 0
+        print(f"  [缓存] 命中 {cached}/{input_tokens} tokens")
+
         # 不把 reasoning 项存回 history，避免中转站跨账号校验加密推理失败报 400。
         history.extend(
             item.model_dump(exclude_none=True)
