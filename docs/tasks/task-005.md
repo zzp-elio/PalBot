@@ -1,7 +1,7 @@
 ---
 id: task-005
 title: 单窗口对话历史持久化 + API 报错不崩
-status: todo
+status: done
 depends_on: [task-004]
 created: 2026-11-05
 ---
@@ -41,15 +41,15 @@ STATE.md
 
 ## 验收标准
 
-- [ ] `tests/test_session.py`（全部用 `tmp_path`，不碰真实的 `~/.palbot`），只写这 4 个测试：
+- [x] `tests/test_session.py`（全部用 `tmp_path`，不碰真实的 `~/.palbot`），只写这 4 个测试：
   - 文件不存在时 `load_history` 返回 `[]`
   - `append_items` 后再 `load_history`，内容与原 dict 相同（含中文）
   - 最后一行是坏 JSON 时被跳过，前面的正常读回
   - 有未配对的 `function_call` 时，`load_history` 返回的末尾有补出的 output，且再读一次文件不会重复补
-- [ ] 手动验证：聊一句后 `/exit`，重新运行 `uv run palbot`（或项目现有的启动方式），模型记得上一句
-- [ ] 手动验证：把 `.env` 里的 `PALBOT_BASE_URL` 临时改成错误地址运行一次，看到 `请求失败：...` 且程序没退出（验证完改回来，**不要提交 .env**）
-- [ ] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
-- [ ] 完成后把本卡和 `STATE.md` 的状态改成 `done`
+- [x] 手动验证：聊一句后 `/exit`，重新运行 `uv run palbot`（或项目现有的启动方式），模型记得上一句
+- [x] 手动验证：把 `.env` 里的 `PALBOT_BASE_URL` 临时改成错误地址运行一次，看到 `请求失败：...` 且程序没退出（验证完改回来，**不要提交 .env**）
+- [x] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
+- [x] 完成后把本卡和 `STATE.md` 的状态改成 `done`
 
 ## 测试命令
 

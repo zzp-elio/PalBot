@@ -1,10 +1,15 @@
 """命令行聊天窗口：读一行 → 跑一个回合 → 打印回复。"""
 
+import os
+from pathlib import Path
+
+import openai
 from dotenv import load_dotenv
 from openai import OpenAI
 
 from palbot.agent import agent_loop
 from palbot.config import load_config
+from palbot.session import append_items, load_history
 
 
 def main() -> None:
@@ -12,9 +17,9 @@ def main() -> None:
     config = load_config()
     client = OpenAI(api_key=config.api_key, base_url=config.base_url)
 
-    # 整个会话共用一个 history 列表，所以模型记得之前聊过什么
-    # （系统提示词不放这里，每次调用时通过 instructions 参数单独传）
-    history: list[dict] = []
+    session_path = Path(os.environ.get("PALBOT_SESSION_PATH", "~/.palbot/main.jsonl")).expanduser()
+    history = load_history(session_path)
+    print(f"已读取 {len(history)} 条历史（{session_path}）")
     print("PalBot 已启动，输入 /exit 退出。")
     while True:
         try:
@@ -25,5 +30,12 @@ def main() -> None:
             break
         if not query:
             continue
+        start = len(history)
         history.append({"role": "user", "content": query})
-        print(f"PalBot> {agent_loop(client, config.model, history)}")
+        try:
+            reply = agent_loop(client, config.model, history)
+            print(f"PalBot> {reply}")
+        except openai.APIError as e:
+            print(f"请求失败：{type(e).__name__}: {e}")
+        finally:
+            append_items(session_path, history[start:])
