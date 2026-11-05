@@ -1,7 +1,7 @@
 ---
 id: task-007
 title: 来一条写一条：每条历史项产生时立即落盘
-status: todo
+status: done
 depends_on: [task-006]
 created: 2026-11-05
 ---
@@ -40,13 +40,13 @@ STATE.md
 
 ## 验收标准
 
-- [ ] `agent_loop` 签名为 `agent_loop(client, model, history, on_item)`，`on_item` 无默认值
-- [ ] 关键位置写上"为什么"的中文注释：用户消息为什么先写盘、为什么注入 `on_item` 而不是在 agent.py 里直接写文件、为什么每条立即写
-- [ ] `tests/test_agent.py` 现有测试改为传入 `saved = []` 和 `saved.append`，并断言 `saved == history[1:]`（第 0 项用户消息由 cli 写，不经过 `on_item`）
-- [ ] 手动验证：发一句话，在模型回复之前另开终端 `tail -1 ~/.palbot/main.jsonl`，能看到刚发的那句话
-- [ ] 手动验证：让模型 `run_shell` 执行 `sleep 20`，中途按 Ctrl+C，文件里有 function_call 和"已中断"两条，且每条只出现一次
-- [ ] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
-- [ ] 完成后把本卡和 `STATE.md` 的状态改成 `done`
+- [x] `agent_loop` 签名为 `agent_loop(client, model, history, on_item)`，`on_item` 无默认值
+- [x] 关键位置写上"为什么"的中文注释：用户消息为什么先写盘、为什么注入 `on_item` 而不是在 agent.py 里直接写文件、为什么每条立即写
+- [x] `tests/test_agent.py` 现有测试改为传入 `saved = []` 和 `saved.append`，并断言 `saved == history[1:]`（第 0 项用户消息由 cli 写，不经过 `on_item`）
+- [x] 手动验证：发一句话，在模型回复之前另开终端 `tail -1 ~/.palbot/main.jsonl`，能看到刚发的那句话
+- [x] 手动验证：让模型 `run_shell` 执行 `sleep 20`，中途按 Ctrl+C，文件里有 function_call 和"已中断"两条，且每条只出现一次
+- [x] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
+- [x] 完成后把本卡和 `STATE.md` 的状态改成 `done`
 
 ## 测试命令
 

@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- task-001 至 task-006 已完成。下一步做 task-007（来一条写一条，依据见 `docs/research/session-write-timing.md`）。
+- task-001 至 task-007 已全部完成。准备进入路线图下一项调研与设计。
 - 已决定：现阶段不做 `/clear`。单窗口秘书默认连续对话，开发时要重来就手动挪走 `~/.palbot/main.jsonl`；上下文过长交给以后的压缩来解决。
 
 ## 任务索引
@@ -17,7 +17,7 @@
 - [task-004](docs/tasks/task-004.md) | done | 打印每次请求的提示词缓存命中
 - [task-005](docs/tasks/task-005.md) | done | 单窗口对话历史持久化 + API 报错不崩
 - [task-006](docs/tasks/task-006.md) | done | Ctrl+C 只中断当前回合 + edit_file 工具
-- [task-007](docs/tasks/task-007.md) | todo | 来一条写一条：每条历史项产生时立即落盘
+- [task-007](docs/tasks/task-007.md) | done | 来一条写一条：每条历史项产生时立即落盘
 
 ## 路线图（尚未建卡）
 

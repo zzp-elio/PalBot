@@ -42,10 +42,12 @@ def test_one_tool_round_then_text(tmp_path, monkeypatch):
     client = FakeClient(outputs=[[reasoning, call], [answer]], texts=["", "写好了"])
     history = [{"role": "user", "content": "写个文件"}]
 
-    reply = agent_loop(client, "fake-model", history)
+    saved = []
+    reply = agent_loop(client, "fake-model", history, saved.append)
 
     assert reply == "写好了"
     assert (tmp_path / "a.txt").read_text() == "hi"
     kinds = [item.get("type", item.get("role")) for item in history]
     assert kinds == ["user", "function_call", "function_call_output", "message"]
     assert history[2]["call_id"] == "call_1"
+    assert saved == history[1:]
