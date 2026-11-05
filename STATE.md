@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- task-001 至 task-007 已全部完成。准备进入路线图下一项调研与设计。
+- task-008：模型中途说的话（commentary）及时显示给用户。
 - 已决定：现阶段不做 `/clear`。单窗口秘书默认连续对话，开发时要重来就手动挪走 `~/.palbot/main.jsonl`；上下文过长交给以后的压缩来解决。
 
 ## 任务索引
@@ -18,6 +18,7 @@
 - [task-005](docs/tasks/task-005.md) | done | 单窗口对话历史持久化 + API 报错不崩
 - [task-006](docs/tasks/task-006.md) | done | Ctrl+C 只中断当前回合 + edit_file 工具
 - [task-007](docs/tasks/task-007.md) | done | 来一条写一条：每条历史项产生时立即落盘
+- [task-008](docs/tasks/task-008.md) | todo | 模型中途说的话（commentary）及时显示给用户
 
 ## 路线图（尚未建卡）
 
