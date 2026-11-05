@@ -9,7 +9,7 @@ from openai import OpenAI
 
 from palbot.agent import agent_loop
 from palbot.config import load_config
-from palbot.session import append_items, load_history
+from palbot.session import append_items, load_history, repair_unpaired_calls
 
 
 def main() -> None:
@@ -37,5 +37,8 @@ def main() -> None:
             print(f"PalBot> {reply}")
         except openai.APIError as e:
             print(f"请求失败：{type(e).__name__}: {e}")
+        except KeyboardInterrupt:
+            print("\n（已中断本回合）")
+            repair_unpaired_calls(history)
         finally:
             append_items(session_path, history[start:])

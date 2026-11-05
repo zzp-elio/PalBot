@@ -1,7 +1,7 @@
 ---
 id: task-006
 title: Ctrl+C 只中断当前回合 + edit_file 工具
-status: todo
+status: done
 depends_on: [task-005]
 created: 2026-11-05
 ---
@@ -37,11 +37,11 @@ STATE.md
 
 ## 验收标准
 
-- [ ] `tests/test_tools.py` 新增 3 个测试：唯一出现时替换成功；找不到时抛 `ValueError`；出现两次时抛 `ValueError` 且文件内容不变
-- [ ] 手动验证：让模型执行 `run_shell` 跑 `sleep 20`，中途按 Ctrl+C，看到 `（已中断本回合）`；接着再问一句，正常回答，没有 400
-- [ ] 手动验证：让模型用 `edit_file` 改一个临时文件的一行，其他内容不变
-- [ ] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
-- [ ] 完成后把本卡和 `STATE.md` 的状态改成 `done`
+- [x] `tests/test_tools.py` 新增 3 个测试：唯一出现时替换成功；找不到时抛 `ValueError`；出现两次时抛 `ValueError` 且文件内容不变
+- [x] 手动验证：让模型执行 `run_shell` 跑 `sleep 20`，中途按 Ctrl+C，看到 `（已中断本回合）`；接着再问一句，正常回答，没有 400
+- [x] 手动验证：让模型用 `edit_file` 改一个临时文件的一行，其他内容不变
+- [x] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
+- [x] 完成后把本卡和 `STATE.md` 的状态改成 `done`
 
 ## 测试命令
 

@@ -36,6 +36,21 @@ def write_file(path: str, content: str) -> str:
     return f"已写入 {path}（{len(content)} 字符）"
 
 
+def edit_file(path: str, old_text: str, new_text: str) -> str:
+    if not old_text:
+        raise ValueError("old_text 不能为空")
+    full = safe_path(path)
+    content = full.read_text(encoding="utf-8")
+    count = content.count(old_text)
+    if count == 0:
+        raise ValueError(f"在 {path} 中未找到指定的 old_text")
+    if count > 1:
+        raise ValueError(f"old_text 在 {path} 中出现了 {count} 次，请带上更多上下文让它唯一")
+    new_content = content.replace(old_text, new_text, 1)
+    full.write_text(new_content, encoding="utf-8")
+    return f"已修改 {path}"
+
+
 def run_shell(command: str) -> str:
     try:
         result = subprocess.run(
@@ -54,6 +69,7 @@ def run_shell(command: str) -> str:
 TOOL_HANDLERS = {
     "read_file": read_file,
     "write_file": write_file,
+    "edit_file": edit_file,
     "run_shell": run_shell,
 }
 
@@ -78,6 +94,11 @@ TOOLS = [
         "write_file",
         "写入（覆盖）工作目录下的文本文件",
         {"path": "相对路径", "content": "文件内容"},
+    ),
+    _tool(
+        "edit_file",
+        "替换文件中的指定文本（old_text 必须在文件中唯一出现，修改前建议先 read_file）",
+        {"path": "相对路径", "old_text": "要被替换的原文", "new_text": "替换后的新内容"},
     ),
     _tool("run_shell", "在工作目录执行 shell 命令，返回退出码和输出", {"command": "要执行的命令"}),
 ]

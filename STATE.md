@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- task-005 已完成。下一步做 task-006（Ctrl+C 只中断当前回合 + edit_file 工具）。
+- task-001 至 task-006 已全部完成。准备进入路线图下一项调研与设计。
 - 已决定：现阶段不做 `/clear`。单窗口秘书默认连续对话，开发时要重来就手动挪走 `~/.palbot/main.jsonl`；上下文过长交给以后的压缩来解决。
 
 ## 任务索引
@@ -16,7 +16,7 @@
 - [task-003](docs/tasks/task-003.md) | done | 修复中转站下加密推理回传导致的 400
 - [task-004](docs/tasks/task-004.md) | done | 打印每次请求的提示词缓存命中
 - [task-005](docs/tasks/task-005.md) | done | 单窗口对话历史持久化 + API 报错不崩
-- [task-006](docs/tasks/task-006.md) | todo | Ctrl+C 只中断当前回合 + edit_file 工具
+- [task-006](docs/tasks/task-006.md) | done | Ctrl+C 只中断当前回合 + edit_file 工具
 
 ## 路线图（尚未建卡）
 
