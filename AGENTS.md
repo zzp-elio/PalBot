@@ -95,5 +95,6 @@ src/palbot/  tests/       # 源码 / 测试
 | `OpenMausBot/` | https://github.com/milind-soni/OpenMausBot | 开源版 Grok Bot 类产品 |
 | `letta-code/` | https://github.com/letta-ai/letta-code | 长期记忆（原 MemGPT） |
 | `comma/` | https://github.com/AFK-surf/Comma | Elixir 写的常驻助理，单一连续对话（sessionless），思路与 PalBot 最像 |
+| `opencode/` | https://github.com/sst/opencode | TypeScript 写的开源编码 agent（终端 + 桌面），多模型、工具与会话管理成熟 |
 
 项目对比见 `docs/research/personal-agent-oss.md`。
