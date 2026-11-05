@@ -94,5 +94,6 @@ src/palbot/  tests/       # 源码 / 测试
 | `open-duet/` | https://github.com/Anil-matcha/open-duet | Python 个人 agent：记忆、定时任务、执行前审批 |
 | `OpenMausBot/` | https://github.com/milind-soni/OpenMausBot | 开源版 Grok Bot 类产品 |
 | `letta-code/` | https://github.com/letta-ai/letta-code | 长期记忆（原 MemGPT） |
+| `comma/` | https://github.com/AFK-surf/Comma | Elixir 写的常驻助理，单一连续对话（sessionless），思路与 PalBot 最像 |
 
-未克隆、需要时再看：https://github.com/AFK-surf/Comma（Elixir，一直在线、不分会话的个人助理）。项目对比见 `docs/research/personal-agent-oss.md`。
+项目对比见 `docs/research/personal-agent-oss.md`。

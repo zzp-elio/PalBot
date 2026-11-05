@@ -23,7 +23,7 @@
 | milind-soni/OpenMausBot | 12.2k | 2026-11-05 | TS | Apache-2.0 | 开源 Grok Bot | 虚拟机、routines、整体产品形态 |
 | Anil-matcha/open-duet | 6.8k | 2026-11-05 | Python | Apache-2.0 | 开源 Duet/Dots | 记忆、routines、审批，Python |
 | openinterpreter/01 | 5.2k | 2024-11-02 | Python | AGPL-3.0 | 语音界面 | 已一年未更新，不推荐 |
-| AFK-surf/Comma | 468 | 2026-10-27 | Elixir | AGPL-3.0 | 常驻 sessionless 助理 | "单一连续对话"设计思路，但语言冷门 |
+| AFK-surf/Comma | 468 | 2026-10-27 | Elixir | AGPL-3.0 | 常驻 sessionless 助理 | "单一连续对话"设计思路（语言不是障碍，看逻辑） |
 
 OpenDAN（fiatrete/OpenDAN-Personal-AI-OS）：该地址查询无结果【未确认，可能改名或删除】。pi（badlogic/pi-mono）API 未返回，但已在 Mac 上克隆。
 
@@ -32,4 +32,4 @@ OpenDAN（fiatrete/OpenDAN-Personal-AI-OS）：该地址查询无结果【未确
 2. Anil-matcha/open-duet —— Python，Grok Bot 类产品形态（记忆、routines、审批）
 3. milind-soni/OpenMausBot —— 最贴近 Grok Bot 的开源实现
 4. letta-ai/letta —— 记忆/压缩专题参考
-5.（可选）AFK-surf/Comma —— 看"单一连续对话、sessionless"思路
+5. AFK-surf/Comma —— 看"单一连续对话、sessionless"思路
