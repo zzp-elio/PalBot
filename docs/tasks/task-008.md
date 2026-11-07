@@ -1,7 +1,7 @@
 ---
 id: task-008
 title: 模型中途说的话（commentary）及时显示给用户
-status: todo
+status: done
 depends_on: [task-007]
 created: 2026-11-05
 ---
@@ -45,14 +45,14 @@ STATE.md
 
 ## 验收标准
 
-- [ ] `agent_loop` 签名为 `agent_loop(client, model, history, on_item, on_text)`，两个回调都没有默认值
-- [ ] 关键位置写上"为什么"的中文注释：为什么显示和写盘分成两个回调、为什么先写盘再显示、为什么不按 phase 过滤也不用 phase 判断结束
-- [ ] 现有测试改为额外传入一个收集器 `shown = []`，`on_text=lambda t, p: shown.append((t, p))`，并断言 `shown == [("写好了", None)]`（现有测试里的 message 没有 phase）
-- [ ] 新增测试：第一次回复是 commentary message（`phase="commentary"`，文字"我先写个文件"）加一个 `write_file` 调用，第二次回复是 final_answer message。断言 `shown == [("我先写个文件", "commentary"), ("写好了", "final_answer")]`，并断言 history 里两条 message 都保留了 `phase`
-- [ ] 新增测试：达到轮数上限时 `on_text` 收到上限提示（可以 monkeypatch `MAX_ROUNDS` 为 1，让假客户端一直返回工具调用）
-- [ ] 手动验证：让 PalBot 执行一个需要工具的任务，如果模型中途说了话，能在工具日志前后看到；最终回答只出现一次
-- [ ] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
-- [ ] 完成后把本卡和 `STATE.md` 的状态改成 `done`
+- [x] `agent_loop` 签名为 `agent_loop(client, model, history, on_item, on_text)`，两个回调都没有默认值
+- [x] 关键位置写上"为什么"的中文注释：为什么显示和写盘分成两个回调、为什么先写盘再显示、为什么不按 phase 过滤也不用 phase 判断结束
+- [x] 现有测试改为额外传入一个收集器 `shown = []`，`on_text=lambda t, p: shown.append((t, p))`，并断言 `shown == [("写好了", None)]`（现有测试里的 message 没有 phase）
+- [x] 新增测试：第一次回复是 commentary message（`phase="commentary"`，文字"我先写个文件"）加一个 `write_file` 调用，第二次回复是 final_answer message。断言 `shown == [("我先写个文件", "commentary"), ("写好了", "final_answer")]`，并断言 history 里两条 message 都保留了 `phase`
+- [x] 新增测试：达到轮数上限时 `on_text` 收到上限提示（可以 monkeypatch `MAX_ROUNDS` 为 1，让假客户端一直返回工具调用）
+- [x] 手动验证：让 PalBot 执行一个需要工具的任务，如果模型中途说了话，能在工具日志前后看到；最终回答只出现一次
+- [x] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
+- [x] 完成后把本卡和 `STATE.md` 的状态改成 `done`
 
 ## 测试命令
 

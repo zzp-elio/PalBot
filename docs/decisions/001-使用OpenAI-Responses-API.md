@@ -38,3 +38,18 @@
 ### 调整与取舍
 - 去掉 `include=["reasoning.encrypted_content"]` 参数，并不再将 `reasoning` 项追加进 `history`（只保留 `message` 和 `function_call` 等其他项），保留 `store=False`。
 - **代价与取舍**：跨轮丢失推理上下文，工具调用前后模型需重新思考；但彻底解决了中转站因跨账号校验失败导致的 400 报错，保证了工具调用的稳定性。
+
+## 2026-11-05 再修订：恢复推理回传与固定 prompt_cache_key
+
+### 实测发现（2026-11-05）
+1. **推理回传**：在中转站（模型 `gpt-6-luna`）上实测验证：原样回传或去掉 `id` 回传均能成功；不带 `summary` 报 400（缺 summary）；伪造 `encrypted_content` 报 400（`invalid_encrypted_content`）。task-003 当时的 400 报错推测是上游换账号导致的。
+2. **缓存命中率**：多轮工具调用时缓存经常不命中，推测是中转站将请求路由到不同上游机器。加上固定 `prompt_cache_key`（由会话路径 SHA256 前 12 位生成）后实测工具调用各轮全部命中。
+
+### 调整与保底方案
+1. **恢复推理回传与落盘**：请求带上 `include=["reasoning.encrypted_content"]` 与 `reasoning={"summary": "auto"}`，推理项原样落盘并在终端显示 `[思考]` 摘要。
+2. **发送前转换**：发送给 API 前通过 `to_wire` 统一剔除本地控制字段（如 `interrupted`）及推理项的 `id`（`store=False` 下对服务器无意义），不修改本地 history。
+3. **回传失败保底机制**：若捕获到 `code == "invalid_encrypted_content"` 的 `BadRequestError`（跨账号导致无法解密）：
+   - 往 history 追加 `{"type": "reasoning_stale"}` 并落盘，持久化记录旧推理失效；
+   - `build_input` 跳过最后一个标记之前的所有旧推理项（标记本身也不发送），仅重试一次；
+   - 保证后续新产生的推理项仍可正常回传。
+

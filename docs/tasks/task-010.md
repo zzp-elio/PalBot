@@ -1,7 +1,7 @@
 ---
 id: task-010
 title: 流式输出 + 中断处理
-status: todo
+status: done
 depends_on: [task-009]
 created: 2026-11-05
 ---
@@ -128,23 +128,23 @@ STATE.md
 
 ## 验收标准
 
-- [ ] 开始写代码前完成中转站长输出流式测试，结果写进"备注"
-- [ ] `agent_loop` 签名为 `agent_loop(client, model, history, on_item, on_text, on_delta, *, cache_key)`，回调都没有默认值
-- [ ] 请求用 `stream=True`；只有收到 `response.completed` 才执行工具
-- [ ] 关键位置写上"为什么"的中文注释：为什么 function_call 等 `completed` 才落盘、为什么推理跟着后一项走、为什么半截文字要发给模型、为什么不边收边执行
-- [ ] `FakeClient` 改成按预设的事件列表逐个吐出事件；可以在指定位置抛出 `KeyboardInterrupt` 或 `APIError`
-- [ ] 测试：正常流（推理 + 文字 + 工具调用，第二轮最终回答）。断言 history 顺序正确、`saved == history[1:]`、`on_delta` 收到的片段拼起来等于文字
-- [ ] 测试：收流时 Ctrl+C，已有半截文字。断言落盘了一条带 `interrupted: True` 的 assistant 文字，没有任何推理和 function_call，异常被抛出
-- [ ] 测试：收流时 `APIError`，同上
-- [ ] 测试：流结束了没有 `completed`。断言抛出 `StreamIncompleteError`，没有执行任何工具
-- [ ] 测试：commentary message 已收完、后面的 function_call 还没 `completed` 时中断。断言 message 落盘了，它前面的推理也落盘了，function_call 没有
-- [ ] 测试：执行工具时 Ctrl+C（让第 1 个工具抛出 `KeyboardInterrupt`，一共 3 个调用）。断言第 1 个补"用户中断了工具执行，已运行 …"，第 2、3 个补"用户中断，该工具未执行"，每个调用都恰好有一个结果
-- [ ] 测试：`build_input` 发出去的半截文字没有 `interrupted` 字段
-- [ ] `tests/test_session.py`：重新加载时补的是"程序异常退出，工具结果缺失"
-- [ ] 手动验证：长回复能逐字显示；中途按 Ctrl+C，再问"你刚才说到哪了"，模型知道刚才说的半截内容
-- [ ] 手动验证：让模型 `run_shell` 执行 `sleep 20`，中途按 Ctrl+C，会话文件里该调用的结果是"用户中断了工具执行，已运行 …"
-- [ ] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
-- [ ] 完成后把本卡和 `STATE.md` 的状态改成 `done`
+- [x] 开始写代码前完成中转站长输出流式测试，结果写进"备注"
+- [x] `agent_loop` 签名为 `agent_loop(client, model, history, on_item, on_text, on_delta, *, cache_key)`，回调都没有默认值
+- [x] 请求用 `stream=True`；只有收到 `response.completed` 才执行工具
+- [x] 关键位置写上"为什么"的中文注释：为什么 function_call 等 `completed` 才落盘、为什么推理跟着后一项走、为什么半截文字要发给模型、为什么不边收边执行
+- [x] `FakeClient` 改成按预设的事件列表逐个吐出事件；可以在指定位置抛出 `KeyboardInterrupt` 或 `APIError`
+- [x] 测试：正常流（推理 + 文字 + 工具调用，第二轮最终回答）。断言 history 顺序正确、`saved == history[1:]`、`on_delta` 收到的片段拼起来等于文字
+- [x] 测试：收流时 Ctrl+C，已有半截文字。断言落盘了一条带 `interrupted: True` 的 assistant 文字，没有任何推理和 function_call，异常被抛出
+- [x] 测试：收流时 `APIError`，同上
+- [x] 测试：流结束了没有 `completed`。断言抛出 `StreamIncompleteError`，没有执行任何工具
+- [x] 测试：commentary message 已收完、后面的 function_call 还没 `completed` 时中断。断言 message 落盘了，它前面的推理也落盘了，function_call 没有
+- [x] 测试：执行工具时 Ctrl+C（让第 1 个工具抛出 `KeyboardInterrupt`，一共 3 个调用）。断言第 1 个补"用户中断了工具执行，已运行 …"，第 2、3 个补"用户中断，该工具未执行"，每个调用都恰好有一个结果
+- [x] 测试：`build_input` 发出去的半截文字没有 `interrupted` 字段
+- [x] `tests/test_session.py`：重新加载时补的是"程序异常退出，工具结果缺失"
+- [x] 手动验证：长回复能逐字显示；中途按 Ctrl+C，再问"你刚才说到哪了"，模型知道刚才说的半截内容
+- [x] 手动验证：让模型 `run_shell` 执行 `sleep 20`，中途按 Ctrl+C，会话文件里该调用的结果是"用户中断了工具执行，已运行 …"
+- [x] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
+- [x] 完成后把本卡和 `STATE.md` 的状态改成 `done`
 
 ## 测试命令
 
@@ -168,4 +168,4 @@ uv run python scripts/check_tasks.py
 
 ## 备注
 
-- 中转站流式测试结果：（开始前填写）
+- 中转站流式测试结果：经实测 800 字科普长文本，总用时 9.86s，首字到达时间 4.29s，共收到 89 次 delta 事件。证实中转站支持真实流式传输，并非整段攒完再发。

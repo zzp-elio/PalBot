@@ -1,7 +1,7 @@
 ---
 id: task-012
 title: 后台线程读输入，忙的时候也能打字插话
-status: todo
+status: done
 depends_on: [task-011]
 created: 2026-11-05
 ---
@@ -41,15 +41,15 @@ STATE.md
 
 ## 验收标准
 
-- [ ] 输入由 daemon 线程读进 `queue.Queue`，agent 在主线程运行
-- [ ] 关键位置写上"为什么"的中文注释：为什么 agent 留在主线程、为什么用带 timeout 的 `get`、为什么 Ctrl+C 后排队的话保留
-- [ ] 读队列、取插话的逻辑写成接收 `queue.Queue` 参数的小函数，`tests/test_cli.py` 直接往队列里放内容来测，不启动线程、不读真实终端
-- [ ] 测试：`drain_steer` 取走全部文字、跳过空行；遇到 `/exit` 时不返回它，并标记要退出
-- [ ] 测试：空闲时队列里有多条，一次全部取出
-- [ ] 手动验证：让模型 `run_shell` 执行 `sleep 10` 再做别的事，期间输入"顺便告诉我现在几点"，模型在下一次请求里回应了这句话
-- [ ] 手动验证：忙的时候按 Ctrl+C 能中断回合，排队的话在回到空闲后被发送；空闲时 Ctrl+C、Ctrl+D、`/exit` 都能退出
-- [ ] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
-- [ ] 完成后把本卡和 `STATE.md` 的状态改成 `done`
+- [x] 输入由 daemon 线程读进 `queue.Queue`，agent 在主线程运行
+- [x] 关键位置写上"为什么"的中文注释：为什么 agent 留在主线程、为什么用带 timeout 的 `get`、为什么 Ctrl+C 后排队的话保留
+- [x] 读队列、取插话的逻辑写成接收 `queue.Queue` 参数的小函数，`tests/test_cli.py` 直接往队列里放内容来测，不启动线程、不读真实终端
+- [x] 测试：`drain_steer` 取走全部文字、跳过空行；遇到 `/exit` 时不返回它，并标记要退出
+- [x] 测试：空闲时队列里有多条，一次全部取出
+- [x] 手动验证：让模型 `run_shell` 执行 `sleep 10` 再做别的事，期间输入"顺便告诉我现在几点"，模型在下一次请求里回应了这句话
+- [x] 手动验证：忙的时候按 Ctrl+C 能中断回合，排队的话在回到空闲后被发送；空闲时 Ctrl+C、Ctrl+D、`/exit` 都能退出
+- [x] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
+- [x] 完成后把本卡和 `STATE.md` 的状态改成 `done`
 
 ## 测试命令
 

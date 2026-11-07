@@ -44,7 +44,7 @@ def test_unpaired_function_call_repaired(tmp_path):
     assert first_load[-1] == {
         "type": "function_call_output",
         "call_id": "call_123",
-        "output": "工具执行被中断，没有结果",
+        "output": "程序异常退出，工具结果缺失",
     }
 
     # 再次读取：补出的 output 已经持久化在文件里，不会重复补

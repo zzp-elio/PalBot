@@ -5,7 +5,9 @@ from datetime import datetime
 from pathlib import Path
 
 
-def repair_unpaired_calls(history: list[dict]) -> list[dict]:
+def repair_unpaired_calls(
+    history: list[dict], output: str = "程序异常退出，工具结果缺失"
+) -> list[dict]:
     """找出没有对应 output 的 function_call，生成中断 output 追加到 history 末尾并返回。"""
     output_call_ids = {
         item["call_id"]
@@ -21,7 +23,7 @@ def repair_unpaired_calls(history: list[dict]) -> list[dict]:
                 new_item = {
                     "type": "function_call_output",
                     "call_id": call_id,
-                    "output": "工具执行被中断，没有结果",
+                    "output": output,
                 }
                 repaired.append(new_item)
     history.extend(repaired)

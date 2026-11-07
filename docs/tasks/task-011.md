@@ -1,7 +1,7 @@
 ---
 id: task-011
 title: 用户插话：在回合边界插入用户消息
-status: todo
+status: done
 depends_on: [task-010]
 created: 2026-11-05
 ---
@@ -43,14 +43,14 @@ STATE.md
 
 ## 验收标准
 
-- [ ] `agent_loop` 签名为 `agent_loop(client, model, history, on_item, on_text, on_delta, *, cache_key, drain_steer)`，`drain_steer` 没有默认值
-- [ ] 关键位置写上"为什么"的中文注释：为什么在这一轮工具结果都追加完之后插、为什么最终回答之后不取
-- [ ] 测试：第一次回复有 2 个工具调用，假的 `drain_steer` 第一次返回 `["顺便看看 b.txt"]`。断言 history 顺序是 `user, function_call, function_call, function_call_output, function_call_output, user(插话), message`，插话经过了 `on_item`，第二次请求的 `input` 里有这条插话
-- [ ] 测试：一轮里插进两条，断言是两条独立的 user 消息，顺序不变
-- [ ] 测试：回复没有工具调用时，`drain_steer` 一次都没被调用
-- [ ] 测试：`drain_steer` 返回空字符串时不插入
-- [ ] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
-- [ ] 完成后把本卡和 `STATE.md` 的状态改成 `done`
+- [x] `agent_loop` 签名为 `agent_loop(client, model, history, on_item, on_text, on_delta, *, cache_key, drain_steer)`，`drain_steer` 没有默认值
+- [x] 关键位置写上"为什么"的中文注释：为什么在这一轮工具结果都追加完之后插、为什么最终回答之后不取
+- [x] 测试：第一次回复有 2 个工具调用，假的 `drain_steer` 第一次返回 `["顺便看看 b.txt"]`。断言 history 顺序是 `user, function_call, function_call, function_call_output, function_call_output, user(插话), message`，插话经过了 `on_item`，第二次请求的 `input` 里有这条插话
+- [x] 测试：一轮里插进两条，断言是两条独立的 user 消息，顺序不变
+- [x] 测试：回复没有工具调用时，`drain_steer` 一次都没被调用
+- [x] 测试：`drain_steer` 返回空字符串时不插入
+- [x] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
+- [x] 完成后把本卡和 `STATE.md` 的状态改成 `done`
 
 ## 测试命令
 

@@ -1,24 +1,57 @@
 from types import SimpleNamespace
 
+import httpx2
+import openai
+import pytest
 from openai.types.responses import (
     ResponseFunctionToolCall,
     ResponseOutputMessage,
     ResponseReasoningItem,
 )
 
-from palbot.agent import agent_loop
+import palbot.agent
+from palbot.agent import StreamIncompleteError, agent_loop, build_input
 
 
 class FakeClient:
-    """假的 OpenAI 客户端：按顺序返回预设的 output，不联网。"""
+    """假的 OpenAI 客户端：按顺序返回流式事件或抛出异常，记录每次调用参数，不联网。"""
 
-    def __init__(self, outputs: list[list], texts: list[str]):
-        self.outputs = outputs
-        self.texts = texts
+    def __init__(self, outputs: list[list | Exception] | None = None):
+        self.outputs = list(outputs) if outputs is not None else []
+        self.calls: list[dict] = []
         self.responses = self  # 让 client.responses.create(...) 调到下面的 create
 
     def create(self, **kwargs):
-        return SimpleNamespace(output=self.outputs.pop(0), output_text=self.texts.pop(0))
+        self.calls.append(kwargs)
+        if not self.outputs:
+            raise RuntimeError("FakeClient 没有更多预设回复了")
+        item = self.outputs.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+
+        def _gen():
+            for ev in item:
+                if isinstance(ev, BaseException):
+                    raise ev
+                yield ev
+
+        return _gen()
+
+
+def delta_event(delta: str):
+    return SimpleNamespace(type="response.output_text.delta", delta=delta)
+
+
+def item_done_event(item):
+    return SimpleNamespace(type="response.output_item.done", item=item)
+
+
+def completed_event(cached: int = 0, input_tokens: int = 100):
+    u = SimpleNamespace(
+        input_tokens=input_tokens,
+        input_tokens_details=SimpleNamespace(cached_tokens=cached),
+    )
+    return SimpleNamespace(type="response.completed", response=SimpleNamespace(usage=u))
 
 
 def test_one_tool_round_then_text(tmp_path, monkeypatch):
@@ -39,15 +72,1108 @@ def test_one_tool_round_then_text(tmp_path, monkeypatch):
         status="completed",
         content=[{"type": "output_text", "text": "写好了", "annotations": []}],
     )
-    client = FakeClient(outputs=[[reasoning, call], [answer]], texts=["", "写好了"])
+    round1_events = [
+        item_done_event(reasoning),
+        item_done_event(call),
+        completed_event(),
+    ]
+    round2_events = [
+        delta_event("写"),
+        delta_event("好了"),
+        item_done_event(answer),
+        completed_event(),
+    ]
+    client = FakeClient(outputs=[round1_events, round2_events])
     history = [{"role": "user", "content": "写个文件"}]
 
     saved = []
-    reply = agent_loop(client, "fake-model", history, saved.append)
+    shown = []
+    deltas = []
+    reply = agent_loop(
+        client,
+        "fake-model",
+        history,
+        saved.append,
+        lambda t, p: shown.append((t, p)),
+        deltas.append,
+        cache_key="test-key",
+        drain_steer=lambda: [],
+    )
 
     assert reply == "写好了"
+    assert shown == [("写好了", None)]
+    assert "".join(deltas) == "写好了"
     assert (tmp_path / "a.txt").read_text() == "hi"
     kinds = [item.get("type", item.get("role")) for item in history]
-    assert kinds == ["user", "function_call", "function_call_output", "message"]
-    assert history[2]["call_id"] == "call_1"
+    assert kinds == ["user", "reasoning", "function_call", "function_call_output", "message"]
+    assert history[3]["call_id"] == "call_1"
     assert saved == history[1:]
+
+    # 第二次请求的 input 里推理项没有 id，保留 summary 和 encrypted_content
+    second_input = client.calls[1]["input"]
+    reasoning_in_wire = [item for item in second_input if item.get("type") == "reasoning"]
+    assert len(reasoning_in_wire) == 1
+    assert "id" not in reasoning_in_wire[0]
+    assert reasoning_in_wire[0]["summary"] == []
+    assert reasoning_in_wire[0]["encrypted_content"] == "加密的推理"
+
+
+def test_commentary_then_tool_then_final_answer(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    commentary = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        phase="commentary",
+        content=[{"type": "output_text", "text": "我先写个文件", "annotations": []}],
+    )
+    call = ResponseFunctionToolCall(
+        type="function_call",
+        call_id="call_1",
+        name="write_file",
+        arguments='{"path": "b.txt", "content": "hello"}',
+    )
+    final_answer = ResponseOutputMessage(
+        id="msg_2",
+        type="message",
+        role="assistant",
+        status="completed",
+        phase="final_answer",
+        content=[{"type": "output_text", "text": "写好了", "annotations": []}],
+    )
+    round1_events = [
+        delta_event("我先写个文件"),
+        item_done_event(commentary),
+        item_done_event(call),
+        completed_event(),
+    ]
+    round2_events = [
+        delta_event("写好了"),
+        item_done_event(final_answer),
+        completed_event(),
+    ]
+    client = FakeClient(outputs=[round1_events, round2_events])
+    history = [{"role": "user", "content": "写个文件"}]
+
+    saved = []
+    shown = []
+    deltas = []
+    reply = agent_loop(
+        client,
+        "fake-model",
+        history,
+        saved.append,
+        lambda t, p: shown.append((t, p)),
+        deltas.append,
+        cache_key="test-key",
+        drain_steer=lambda: [],
+    )
+
+    assert reply == "写好了"
+    assert shown == [("我先写个文件", "commentary"), ("写好了", "final_answer")]
+    assert (tmp_path / "b.txt").read_text() == "hello"
+    messages = [item for item in history if item.get("type") == "message"]
+    assert len(messages) == 2
+    assert messages[0].get("phase") == "commentary"
+    assert messages[1].get("phase") == "final_answer"
+
+
+def test_max_rounds_reached_shows_limit_notice(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(palbot.agent, "MAX_ROUNDS", 1)
+    call = ResponseFunctionToolCall(
+        type="function_call",
+        call_id="call_1",
+        name="write_file",
+        arguments='{"path": "c.txt", "content": "round1"}',
+    )
+    events = [item_done_event(call), completed_event()]
+    client = FakeClient(outputs=[events])
+    history = [{"role": "user", "content": "一直干活"}]
+
+    saved = []
+    shown = []
+    deltas = []
+    reply = agent_loop(
+        client,
+        "fake-model",
+        history,
+        saved.append,
+        lambda t, p: shown.append((t, p)),
+        deltas.append,
+        cache_key="test-key",
+        drain_steer=lambda: [],
+    )
+
+    limit_text = "（已达到工具调用轮数上限，本回合停止）"
+    assert reply == limit_text
+    assert shown == [(limit_text, None)]
+
+
+def test_prompt_cache_key_passed_to_create():
+    answer = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[{"type": "output_text", "text": "你好", "annotations": []}],
+    )
+    events = [item_done_event(answer), completed_event()]
+    client = FakeClient(outputs=[events])
+    history = [{"role": "user", "content": "hi"}]
+    saved = []
+    shown = []
+    deltas = []
+    agent_loop(
+        client,
+        "fake-model",
+        history,
+        saved.append,
+        lambda t, p: shown.append((t, p)),
+        deltas.append,
+        cache_key="palbot-abcdef123456",
+        drain_steer=lambda: [],
+    )
+    assert len(client.calls) == 1
+    assert client.calls[0]["prompt_cache_key"] == "palbot-abcdef123456"
+    assert client.calls[0]["store"] is False
+    assert client.calls[0]["stream"] is True
+    assert client.calls[0]["include"] == ["reasoning.encrypted_content"]
+    assert client.calls[0]["reasoning"] == {"summary": "auto"}
+
+
+def test_build_input_strips_local_keys_and_preserves_history():
+    history = [
+        {"role": "user", "content": "hi", "interrupted": True},
+        {
+            "id": "rs_1",
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "think"}],
+            "encrypted_content": "enc_123",
+            "interrupted": False,
+        },
+        {
+            "id": "msg_123",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hello"}],
+            "status": "completed",
+        },
+    ]
+    history_copy = [dict(item) for item in history]
+    wire = build_input(history)
+
+    assert "interrupted" not in wire[0]
+    assert wire[0]["content"] == "hi"
+    assert "interrupted" not in wire[1]
+    assert "id" not in wire[1]
+    assert wire[1]["encrypted_content"] == "enc_123"
+    # task-013: assistant message 的 id 同样剥离，规避官方网关配对校验
+    assert "id" not in wire[2]
+    assert wire[2]["role"] == "assistant"
+
+    # 验证 history 本身未被修改
+    assert history == history_copy
+    assert history[0]["interrupted"] is True
+    assert history[1]["id"] == "rs_1"
+    assert history[2]["id"] == "msg_123"
+
+
+def test_invalid_encrypted_content_retries_and_marks_stale():
+    err = openai.BadRequestError(
+        "bad",
+        response=httpx2.Response(400, request=httpx2.Request("POST", "https://x")),
+        body={"code": "invalid_encrypted_content", "message": "bad"},
+    )
+    answer = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[{"type": "output_text", "text": "ok", "annotations": []}],
+    )
+    events = [item_done_event(answer), completed_event()]
+    client = FakeClient(outputs=[err, events])
+    history = [
+        {"role": "user", "content": "hi"},
+        {"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": "old_enc"},
+    ]
+    saved = []
+    shown = []
+    deltas = []
+    reply = agent_loop(
+        client,
+        "fake-model",
+        history,
+        saved.append,
+        lambda t, p: shown.append((t, p)),
+        deltas.append,
+        cache_key="test-key",
+        drain_steer=lambda: [],
+    )
+    assert reply == "ok"
+    assert len(client.calls) == 2
+    stale_items = [s for s in saved if s.get("type") == "reasoning_stale"]
+    assert len(stale_items) == 1
+    assert stale_items[0]["reason"] == "invalid_encrypted_content"
+    # 第二次的 input 里没有推理项，也没有标记项
+    second_input = client.calls[1]["input"]
+    types = [item.get("type", item.get("role")) for item in second_input]
+    assert "reasoning" not in types
+    assert "reasoning_stale" not in types
+    assert types == ["user"]
+
+
+def test_new_reasoning_after_stale_marker_included_in_next_input(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    history = [
+        {"role": "user", "content": "hi"},
+        {"id": "rs_old", "type": "reasoning", "summary": [], "encrypted_content": "old_enc"},
+        {"type": "reasoning_stale"},
+    ]
+    new_reasoning = ResponseReasoningItem(
+        id="rs_new", type="reasoning", summary=[], encrypted_content="new_enc"
+    )
+    call = ResponseFunctionToolCall(
+        type="function_call",
+        call_id="call_1",
+        name="write_file",
+        arguments='{"path": "x.txt", "content": "1"}',
+    )
+    answer = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[{"type": "output_text", "text": "done", "annotations": []}],
+    )
+    round1_events = [
+        item_done_event(new_reasoning),
+        item_done_event(call),
+        completed_event(),
+    ]
+    round2_events = [
+        item_done_event(answer),
+        completed_event(),
+    ]
+    client = FakeClient(outputs=[round1_events, round2_events])
+    saved = []
+    shown = []
+    deltas = []
+    reply = agent_loop(
+        client,
+        "fake-model",
+        history,
+        saved.append,
+        lambda t, p: shown.append((t, p)),
+        deltas.append,
+        cache_key="test-key",
+        drain_steer=lambda: [],
+    )
+    assert reply == "done"
+    second_input = client.calls[1]["input"]
+    reasoning_items = [item for item in second_input if item.get("type") == "reasoning"]
+    assert len(reasoning_items) == 1
+    assert reasoning_items[0]["encrypted_content"] == "new_enc"
+    assert "id" not in reasoning_items[0]
+    assert not any(item.get("type") == "reasoning_stale" for item in second_input)
+
+
+def test_other_bad_request_error_does_not_retry():
+    err = openai.BadRequestError(
+        "invalid_model",
+        response=httpx2.Response(400, request=httpx2.Request("POST", "https://x")),
+        body={"code": "model_not_found", "message": "no such model"},
+    )
+    client = FakeClient(outputs=[err])
+    history = [{"role": "user", "content": "hi"}]
+    saved = []
+    shown = []
+    deltas = []
+    with pytest.raises(openai.BadRequestError) as exc_info:
+        agent_loop(
+            client,
+            "fake-model",
+            history,
+            saved.append,
+            lambda t, p: shown.append((t, p)),
+            deltas.append,
+            cache_key="test-key",
+        drain_steer=lambda: [],
+        )
+    assert exc_info.value.code == "model_not_found"
+    assert len(client.calls) == 1
+    assert len(saved) == 0
+
+
+def test_reasoning_summary_printed_when_non_empty(capsys):
+    reasoning_with_summary = ResponseReasoningItem(
+        id="rs_1",
+        type="reasoning",
+        summary=[{"type": "summary_text", "text": "正在分析问题..."}],
+        encrypted_content="enc_1",
+    )
+    answer = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[{"type": "output_text", "text": "回答", "annotations": []}],
+    )
+    events = [
+        item_done_event(reasoning_with_summary),
+        item_done_event(answer),
+        completed_event(),
+    ]
+    client = FakeClient(outputs=[events])
+    history = [{"role": "user", "content": "hi"}]
+    saved = []
+    shown = []
+    deltas = []
+    agent_loop(
+        client,
+        "fake-model",
+        history,
+        saved.append,
+        lambda t, p: shown.append((t, p)),
+        deltas.append,
+        cache_key="test-key",
+        drain_steer=lambda: [],
+    )
+    out = capsys.readouterr().out
+    assert "  [思考] 正在分析问题..." in out
+
+
+def test_reasoning_summary_not_printed_when_empty(capsys):
+    reasoning_empty = ResponseReasoningItem(
+        id="rs_1",
+        type="reasoning",
+        summary=[],
+        encrypted_content="enc_1",
+    )
+    answer = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[{"type": "output_text", "text": "回答", "annotations": []}],
+    )
+    events = [
+        item_done_event(reasoning_empty),
+        item_done_event(answer),
+        completed_event(),
+    ]
+    client = FakeClient(outputs=[events])
+    history = [{"role": "user", "content": "hi"}]
+    saved = []
+    shown = []
+    deltas = []
+    agent_loop(
+        client,
+        "fake-model",
+        history,
+        saved.append,
+        lambda t, p: shown.append((t, p)),
+        deltas.append,
+        cache_key="test-key",
+        drain_steer=lambda: [],
+    )
+    out = capsys.readouterr().out
+    assert "[思考]" not in out
+
+
+def test_stream_interrupt_ctrl_c_with_partial_text():
+    reasoning = ResponseReasoningItem(
+        id="rs_1", type="reasoning", summary=[], encrypted_content="enc"
+    )
+    events = [
+        item_done_event(reasoning),
+        delta_event("我正在"),
+        delta_event("写代"),
+        KeyboardInterrupt(),
+    ]
+    client = FakeClient(outputs=[events])
+    history = [{"role": "user", "content": "写代码"}]
+    saved = []
+    shown = []
+    deltas = []
+    with pytest.raises(KeyboardInterrupt):
+        agent_loop(
+            client,
+            "fake-model",
+            history,
+            saved.append,
+            lambda t, p: shown.append((t, p)),
+            deltas.append,
+            cache_key="test-key",
+        drain_steer=lambda: [],
+        )
+    assert "".join(deltas) == "我正在写代"
+    # 断言落盘了一条带 interrupted: True 的 assistant 文字，没有任何推理和 function_call
+    assert len(saved) == 1
+    assert saved[0] == {
+        "role": "assistant",
+        "content": "我正在写代",
+        "interrupted": True,
+    }
+    assert history[-1] == saved[0]
+    assert not any(item.get("type") == "reasoning" for item in history)
+    assert not any(item.get("type") == "function_call" for item in history)
+
+
+def test_stream_interrupt_api_error_with_partial_text():
+    reasoning = ResponseReasoningItem(
+        id="rs_1", type="reasoning", summary=[], encrypted_content="enc"
+    )
+    api_err = openai.APIError(
+        "network disconnected",
+        request=httpx2.Request("POST", "https://x"),
+        body=None,
+    )
+    events = [
+        item_done_event(reasoning),
+        delta_event("半截"),
+        api_err,
+    ]
+    client = FakeClient(outputs=[events])
+    history = [{"role": "user", "content": "hi"}]
+    saved = []
+    shown = []
+    deltas = []
+    with pytest.raises(openai.APIError):
+        agent_loop(
+            client,
+            "fake-model",
+            history,
+            saved.append,
+            lambda t, p: shown.append((t, p)),
+            deltas.append,
+            cache_key="test-key",
+        drain_steer=lambda: [],
+        )
+    assert len(saved) == 1
+    assert saved[0] == {
+        "role": "assistant",
+        "content": "半截",
+        "interrupted": True,
+    }
+    assert not any(item.get("type") == "reasoning" for item in history)
+
+
+def test_stream_incomplete_error_when_no_completed():
+    call = ResponseFunctionToolCall(
+        type="function_call",
+        call_id="call_1",
+        name="write_file",
+        arguments='{"path": "never.txt", "content": "never"}',
+    )
+    events = [
+        delta_event("正在准备"),
+        item_done_event(call),
+        # 流结束了，没有 completed_event()
+    ]
+    client = FakeClient(outputs=[events])
+    history = [{"role": "user", "content": "写文件"}]
+    saved = []
+    shown = []
+    deltas = []
+    with pytest.raises(StreamIncompleteError):
+        agent_loop(
+            client,
+            "fake-model",
+            history,
+            saved.append,
+            lambda t, p: shown.append((t, p)),
+            deltas.append,
+            cache_key="test-key",
+        drain_steer=lambda: [],
+        )
+    # 半截文字落盘，function_call 丢掉，工具未执行
+    assert len(saved) == 1
+    assert saved[0]["content"] == "正在准备"
+    assert saved[0]["interrupted"] is True
+    assert not any(item.get("type") == "function_call" for item in history)
+
+
+def test_commentary_saved_when_interrupted_before_call_completed():
+    reasoning = ResponseReasoningItem(
+        id="rs_1", type="reasoning", summary=[], encrypted_content="enc"
+    )
+    commentary = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        phase="commentary",
+        content=[{"type": "output_text", "text": "我先查一下", "annotations": []}],
+    )
+    call = ResponseFunctionToolCall(
+        type="function_call",
+        call_id="call_1",
+        name="write_file",
+        arguments='{"path": "a.txt", "content": "hi"}',
+    )
+    events = [
+        item_done_event(reasoning),
+        delta_event("我先查一下"),
+        item_done_event(commentary),
+        item_done_event(call),
+        KeyboardInterrupt(),
+    ]
+    client = FakeClient(outputs=[events])
+    history = [{"role": "user", "content": "查文件"}]
+    saved = []
+    shown = []
+    deltas = []
+    with pytest.raises(KeyboardInterrupt):
+        agent_loop(
+            client,
+            "fake-model",
+            history,
+            saved.append,
+            lambda t, p: shown.append((t, p)),
+            deltas.append,
+            cache_key="test-key",
+        drain_steer=lambda: [],
+        )
+        # task-013：中断时彻底丢弃未闭合的推理项，保留已完成的 message，未执行的 function_call 丢弃
+        kinds = [item.get("type") for item in saved]
+        assert kinds == ["message"]
+        assert saved[0]["content"][0]["text"] == "我先查一下"
+        assert not any(item.get("type") == "reasoning" for item in saved)
+        assert not any(item.get("type") == "function_call" for item in saved)
+
+
+def test_tool_execution_ctrl_c_interrupts_running_and_pending_calls(monkeypatch):
+    call_1 = ResponseFunctionToolCall(
+        type="function_call", call_id="c1", name="tool_1", arguments="{}"
+    )
+    call_2 = ResponseFunctionToolCall(
+        type="function_call", call_id="c2", name="tool_2", arguments="{}"
+    )
+    call_3 = ResponseFunctionToolCall(
+        type="function_call", call_id="call_3", name="tool_3", arguments="{}"
+    )
+    events = [
+        item_done_event(call_1),
+        item_done_event(call_2),
+        item_done_event(call_3),
+        completed_event(),
+    ]
+    client = FakeClient(outputs=[events])
+    history = [{"role": "user", "content": "跑三个工具"}]
+
+    def fake_run_tool(call):
+        if call.call_id == "c1":
+            raise KeyboardInterrupt()
+        return "ok"
+
+    monkeypatch.setattr(palbot.agent, "run_tool", fake_run_tool)
+
+    saved = []
+    shown = []
+    deltas = []
+    with pytest.raises(KeyboardInterrupt):
+        agent_loop(
+            client,
+            "fake-model",
+            history,
+            saved.append,
+            lambda t, p: shown.append((t, p)),
+            deltas.append,
+            cache_key="test-key",
+        drain_steer=lambda: [],
+        )
+
+    # 验证3个调用全部落盘（因为 completed 了），且随后有3个 function_call_output
+    outputs = [item for item in saved if item.get("type") == "function_call_output"]
+    assert len(outputs) == 3
+    assert outputs[0]["call_id"] == "c1"
+    assert "用户中断了工具执行，已运行" in outputs[0]["output"]
+    assert outputs[1]["call_id"] == "c2"
+    assert outputs[1]["output"] == "用户中断，该工具未执行"
+    assert outputs[2]["call_id"] == "call_3"
+    assert outputs[2]["output"] == "用户中断，该工具未执行"
+
+
+def test_build_input_strips_interrupted_from_partial_text():
+    history = [
+        {"role": "user", "content": "你好"},
+        {"role": "assistant", "content": "我刚才说了一半", "interrupted": True},
+    ]
+    wire = build_input(history)
+    assert len(wire) == 2
+    assert "interrupted" not in wire[1]
+    assert wire[1]["content"] == "我刚才说了一半"
+    assert wire[1]["role"] == "assistant"
+
+
+def test_steer_inserted_after_tool_outputs(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    call_1 = ResponseFunctionToolCall(
+        type="function_call",
+        call_id="c1",
+        name="write_file",
+        arguments='{"path": "a.txt", "content": "1"}',
+    )
+    call_2 = ResponseFunctionToolCall(
+        type="function_call",
+        call_id="c2",
+        name="write_file",
+        arguments='{"path": "b.txt", "content": "2"}',
+    )
+    answer = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[{"type": "output_text", "text": "搞定了", "annotations": []}],
+    )
+    round1_events = [
+        item_done_event(call_1),
+        item_done_event(call_2),
+        completed_event(),
+    ]
+    round2_events = [
+        item_done_event(answer),
+        completed_event(),
+    ]
+    client = FakeClient(outputs=[round1_events, round2_events])
+    history = [{"role": "user", "content": "写两个文件"}]
+
+    steer_queue = [["顺便看看 b.txt"], []]
+
+    def mock_drain_steer():
+        return steer_queue.pop(0) if steer_queue else []
+
+    saved = []
+    shown = []
+    deltas = []
+    reply = agent_loop(
+        client,
+        "fake-model",
+        history,
+        saved.append,
+        lambda t, p: shown.append((t, p)),
+        deltas.append,
+        cache_key="test-key",
+        drain_steer=mock_drain_steer,
+    )
+
+    assert reply == "搞定了"
+    # 断言 history 顺序是:
+    # user, function_call, function_call, function_call_output, function_call_output, user, message
+    kinds = [item.get("type", item.get("role")) for item in history]
+    assert kinds == [
+        "user",
+        "function_call",
+        "function_call",
+        "function_call_output",
+        "function_call_output",
+        "user",
+        "message",
+    ]
+    assert history[5] == {"role": "user", "content": "顺便看看 b.txt"}
+    assert {"role": "user", "content": "顺便看看 b.txt"} in saved
+    # 第二次请求的 input 里有这条插话
+    second_input = client.calls[1]["input"]
+    assert any(
+        item.get("role") == "user" and item.get("content") == "顺便看看 b.txt"
+        for item in second_input
+    )
+
+
+def test_steer_preserves_prompt_cache_prefix_and_key(tmp_path, monkeypatch, capsys):
+    """功能测试：验证中途插话时 prompt_cache_key 不变、前缀单调递增保留，且正常统计命中。"""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.txt").write_text("file content")
+    reasoning = ResponseReasoningItem(
+        id="rs_1",
+        type="reasoning",
+        summary=[{"type": "summary_text", "text": "思考中"}],
+        encrypted_content="enc_blob_123",
+    )
+    call = ResponseFunctionToolCall(
+        type="function_call",
+        call_id="c1",
+        name="read_file",
+        arguments='{"path": "a.txt"}',
+    )
+    answer = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[{"type": "output_text", "text": "查好了", "annotations": []}],
+    )
+    # 第一轮：首个请求建立缓存（cached=0, input=1200）
+    round1 = [
+        item_done_event(reasoning),
+        item_done_event(call),
+        completed_event(cached=0, input_tokens=1200),
+    ]
+    # 第二轮：插话后继续请求，命中前序缓存（cached=1200, input=1500）
+    round2 = [
+        item_done_event(answer),
+        completed_event(cached=1200, input_tokens=1500),
+    ]
+    client = FakeClient(outputs=[round1, round2])
+    history = [{"role": "user", "content": "帮我看看 a.txt"}]
+
+    steer_queue = [["插话：跳过前两行"], []]
+    saved = []
+    shown = []
+    deltas = []
+    reply = agent_loop(
+        client,
+        "fake-model",
+        history,
+        saved.append,
+        lambda t, p: shown.append((t, p)),
+        deltas.append,
+        cache_key="palbot-fixed-cache-key",
+        drain_steer=lambda: steer_queue.pop(0) if steer_queue else [],
+    )
+
+    assert reply == "查好了"
+    # 验证两次请求 prompt_cache_key 绝对一致
+    assert len(client.calls) == 2
+    assert client.calls[0]["prompt_cache_key"] == "palbot-fixed-cache-key"
+    assert client.calls[1]["prompt_cache_key"] == "palbot-fixed-cache-key"
+
+    # 验证第二轮请求的输入前缀严格包含第一轮的所有数据，前缀单调递增
+    round1_input = client.calls[0]["input"]
+    round2_input = client.calls[1]["input"]
+    assert round1_input == [{"role": "user", "content": "帮我看看 a.txt"}]
+    # round2 的前缀严格保留了 user、reasoning(带密文)、function_call 及 output
+    assert round2_input[0] == {"role": "user", "content": "帮我看看 a.txt"}
+    assert round2_input[1]["type"] == "reasoning"
+    assert round2_input[1]["encrypted_content"] == "enc_blob_123"
+    assert round2_input[2]["type"] == "function_call"
+    assert round2_input[3]["type"] == "function_call_output"
+    assert round2_input[4] == {"role": "user", "content": "插话：跳过前两行"}
+
+    # 验证终端正确打印了缓存命中
+    out = capsys.readouterr().out
+    assert "命中 0/1200 tokens" in out
+    assert "命中 1200/1500 tokens" in out
+
+
+def test_steer_multiple_messages_merged_into_single_user_turn(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    call = ResponseFunctionToolCall(
+        type="function_call",
+        call_id="c1",
+        name="write_file",
+        arguments='{"path": "a.txt", "content": "1"}',
+    )
+    answer = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[{"type": "output_text", "text": "ok", "annotations": []}],
+    )
+    round1 = [item_done_event(call), completed_event()]
+    round2 = [item_done_event(answer), completed_event()]
+    client = FakeClient(outputs=[round1, round2])
+    history = [{"role": "user", "content": "开始"}]
+
+    steer_queue = [["第一句插话", "第二句插话"], []]
+    saved = []
+    shown = []
+    deltas = []
+    agent_loop(
+        client,
+        "fake-model",
+        history,
+        saved.append,
+        lambda t, p: shown.append((t, p)),
+        deltas.append,
+        cache_key="test-key",
+        drain_steer=lambda: steer_queue.pop(0) if steer_queue else [],
+    )
+
+    user_msgs = [item for item in history if item.get("role") == "user"]
+    assert len(user_msgs) == 2
+    assert user_msgs[1]["content"] == "第一句插话\n第二句插话"
+    assert saved[-2]["content"] == "第一句插话\n第二句插话"
+
+
+def test_drain_steer_not_called_when_final_answer():
+    answer = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[{"type": "output_text", "text": "直接回答", "annotations": []}],
+    )
+    client = FakeClient(outputs=[[item_done_event(answer), completed_event()]])
+    history = [{"role": "user", "content": "hi"}]
+
+    called = []
+    saved = []
+    shown = []
+    deltas = []
+    agent_loop(
+        client,
+        "fake-model",
+        history,
+        saved.append,
+        lambda t, p: shown.append((t, p)),
+        deltas.append,
+        cache_key="test-key",
+        drain_steer=lambda: (called.append(1), [])[1],
+    )
+    assert len(called) == 0
+
+
+def test_agent_loop_calls_on_usage_when_provided():
+    answer = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[{"type": "output_text", "text": "直接回答", "annotations": []}],
+    )
+    client = FakeClient(outputs=[[item_done_event(answer), completed_event()]])
+    history = [{"role": "user", "content": "hi"}]
+    usages = []
+
+    agent_loop(
+        client,
+        "fake-model",
+        history,
+        lambda item: None,
+        lambda t, p: None,
+        lambda delta: None,
+        cache_key="test-key",
+        drain_steer=lambda: [],
+        on_usage=lambda cached, total: usages.append((cached, total)),
+    )
+    assert len(usages) == 1
+    assert usages[0] == (0, 100)
+
+
+def test_drain_steer_empty_string_ignored(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    call = ResponseFunctionToolCall(
+        type="function_call",
+        call_id="c1",
+        name="write_file",
+        arguments='{"path": "a.txt", "content": "1"}',
+    )
+    answer = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[{"type": "output_text", "text": "ok", "annotations": []}],
+    )
+    round1 = [item_done_event(call), completed_event()]
+    round2 = [item_done_event(answer), completed_event()]
+    client = FakeClient(outputs=[round1, round2])
+    history = [{"role": "user", "content": "开始"}]
+
+    steer_queue = [["", "真实插话"], []]
+    saved = []
+    shown = []
+    deltas = []
+    agent_loop(
+        client,
+        "fake-model",
+        history,
+        saved.append,
+        lambda t, p: shown.append((t, p)),
+        deltas.append,
+        cache_key="test-key",
+        drain_steer=lambda: steer_queue.pop(0) if steer_queue else [],
+    )
+
+    user_msgs = [item for item in history if item.get("role") == "user"]
+    assert len(user_msgs) == 2
+    assert user_msgs[1]["content"] == "真实插话"
+
+
+def test_turn_atomicity_saved_only_after_completed():
+    """task-013: 验证流式传输期间绝不调用 on_item 落盘，必须等到 completed 之后才批量写入。"""
+    reasoning = ResponseReasoningItem(
+        id="rs_1", type="reasoning", summary=[], encrypted_content="enc"
+    )
+    msg = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[{"type": "output_text", "text": "你好", "annotations": []}],
+    )
+
+    saved_timeline = []
+
+    def tracking_on_item(item):
+        saved_timeline.append(dict(item))
+
+    class TrackingStream:
+        def __init__(self, events):
+            self.events = list(events)
+
+        def __iter__(self):
+            for ev in self.events:
+                # 检查在收到 completed 之前，on_item 是否被提前调用
+                if getattr(ev, "type", None) != "response.completed":
+                    assert len(saved_timeline) == 0, "流未完成前不应提前落盘！"
+                yield ev
+
+    events = [
+        item_done_event(reasoning),
+        delta_event("你"),
+        delta_event("好"),
+        item_done_event(msg),
+        completed_event(),
+    ]
+
+    class SingleClient:
+        def __init__(self):
+            self.responses = self
+            self.calls = []
+
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            return TrackingStream(events)
+
+    history = [{"role": "user", "content": "hello"}]
+    agent_loop(
+        SingleClient(),
+        "fake-model",
+        history,
+        tracking_on_item,
+        lambda t, p: None,
+        lambda d: None,
+        cache_key="key",
+        drain_steer=lambda: [],
+    )
+
+    # completed 后，原子写入全部完成的 items
+    assert len(saved_timeline) == 2
+    assert saved_timeline[0]["type"] == "reasoning"
+    assert saved_timeline[1]["type"] == "message"
+
+
+def test_multi_message_interrupted_keeps_completed_messages_and_drops_reasoning():
+    """task-013: 模拟 RMMM 中途打断（前 2 个 M 完成，第 3 个 M 打字时打断），丢弃 R，保留全部 M。"""
+    reasoning = ResponseReasoningItem(
+        id="rs_1", type="reasoning", summary=[], encrypted_content="enc_blob"
+    )
+    m1 = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        phase="commentary",
+        content=[{"type": "output_text", "text": "第一条消息", "annotations": []}],
+    )
+    m2 = ResponseOutputMessage(
+        id="msg_2",
+        type="message",
+        role="assistant",
+        status="completed",
+        phase="commentary",
+        content=[{"type": "output_text", "text": "第二条消息", "annotations": []}],
+    )
+
+    events = [
+        item_done_event(reasoning),
+        item_done_event(m1),
+        item_done_event(m2),
+        delta_event("第三条"),
+        delta_event("半截文字"),
+        KeyboardInterrupt(),
+    ]
+    client = FakeClient(outputs=[events])
+    history = [{"role": "user", "content": "多段生成"}]
+    saved = []
+    with pytest.raises(KeyboardInterrupt):
+        agent_loop(
+            client,
+            "fake-model",
+            history,
+            saved.append,
+            lambda t, p: None,
+            lambda d: None,
+            cache_key="key",
+            drain_steer=lambda: [],
+        )
+
+    # 验证：彻底丢弃 reasoning
+    assert not any(item.get("type") == "reasoning" for item in saved)
+
+    # 验证：前两条 message 保留，第三条作为带 interrupted 标记的 message 保留
+    assert len(saved) == 3
+    assert saved[0]["content"][0]["text"] == "第一条消息"
+    assert saved[1]["content"][0]["text"] == "第二条消息"
+    assert saved[2]["content"] == "第三条半截文字"
+    assert saved[2]["interrupted"] is True
+
+
+def test_agent_loop_streams_reasoning_delta():
+    """task-016: 验证 agent_loop 透传并触发 on_reasoning_delta 与 on_reasoning_done。"""
+    reasoning_deltas = []
+    reasoning_done_called = False
+
+    def mark_done():
+        nonlocal reasoning_done_called
+        reasoning_done_called = True
+
+    reasoning = ResponseReasoningItem(
+        id="rs_1",
+        type="reasoning",
+        summary=[{"type": "summary_text", "text": "思考全貌"}],
+        encrypted_content="enc_blob",
+    )
+    msg = ResponseOutputMessage(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[{"type": "output_text", "text": "最终答复", "annotations": []}],
+    )
+
+    events = [
+        SimpleNamespace(
+            type="response.reasoning_summary_text.delta",
+            output_index=0,
+            delta="开始思考...",
+        ),
+        item_done_event(reasoning),
+        delta_event("最终答复"),
+        item_done_event(msg),
+        completed_event(),
+    ]
+
+    client = FakeClient(outputs=[events])
+    history = [{"role": "user", "content": "问题"}]
+    saved = []
+
+    reply = agent_loop(
+        client,
+        "fake-model",
+        history,
+        saved.append,
+        lambda t, p: None,
+        lambda d: None,
+        cache_key="key",
+        drain_steer=lambda: [],
+        on_reasoning_delta=reasoning_deltas.append,
+        on_reasoning_done=mark_done,
+    )
+
+    assert reply == "最终答复"
+    assert reasoning_deltas == ["开始思考..."]
+    assert reasoning_done_called is True
+    # 验证正常落盘
+    assert len(saved) == 2
+    assert saved[0]["type"] == "reasoning"
+    assert saved[1]["type"] == "message"
+
+

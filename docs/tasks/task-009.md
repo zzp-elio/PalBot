@@ -1,7 +1,7 @@
 ---
 id: task-009
 title: 回传推理 + 固定 prompt_cache_key
-status: todo
+status: done
 depends_on: [task-008]
 created: 2026-11-05
 ---
@@ -76,21 +76,21 @@ STATE.md
 
 ## 验收标准
 
-- [ ] `agent_loop` 签名为 `agent_loop(client, model, history, on_item, on_text, *, cache_key)`，`cache_key` 没有默认值
-- [ ] `responses.create` 带上 `prompt_cache_key`、`include=["reasoning.encrypted_content"]`、`reasoning={"summary": "auto"}`、`store=False`，`input` 是 `build_input(history)`
-- [ ] 推理项按原顺序进入 history 并经过 `on_item` 落盘
-- [ ] 关键位置写上"为什么"的中文注释：为什么固定 cache key、为什么发送前去掉 `id` 和本地字段、为什么用标记项而不是改旧行、为什么只重试一次
-- [ ] `tests/test_agent.py` 的 `FakeClient` 记录每次 `create` 收到的参数，并能按预设抛出异常
-- [ ] 现有测试改为：history 类型顺序是 `["user", "reasoning", "function_call", "function_call_output", "message"]`，`saved == history[1:]`；第二次请求的 `input` 里推理项没有 `id`，保留 `summary` 和 `encrypted_content`
-- [ ] 新增测试：`prompt_cache_key` 原样传给了 `create`
-- [ ] 新增测试：`build_input` 去掉 `interrupted` 字段，且调用后 history 本身没有变
-- [ ] 新增测试：第一次 `create` 抛出 `code="invalid_encrypted_content"` 的 `BadRequestError`，第二次正常返回。断言一共调了 2 次；`saved` 里有 `{"type": "reasoning_stale"}`；第二次的 `input` 里没有推理项，也没有标记项
-- [ ] 新增测试：标记之后新产生的推理项照常出现在下一次请求的 `input` 里
-- [ ] 新增测试：其他错误码的 `BadRequestError` 不重试，`create` 只调 1 次，异常抛给调用方
-- [ ] 新增测试：推理项 `summary` 非空时输出里有 `[思考]`（用 `capsys`），为空时没有
-- [ ] 手动验证：连续发几句需要工具的话，工具调用那几轮的 `[缓存]` 大多能命中；会话文件里能看到推理项
-- [ ] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
-- [ ] 完成后把本卡和 `STATE.md` 的状态改成 `done`
+- [x] `agent_loop` 签名为 `agent_loop(client, model, history, on_item, on_text, *, cache_key)`，`cache_key` 没有默认值
+- [x] `responses.create` 带上 `prompt_cache_key`、`include=["reasoning.encrypted_content"]`、`reasoning={"summary": "auto"}`、`store=False`，`input` 是 `build_input(history)`
+- [x] 推理项按原顺序进入 history 并经过 `on_item` 落盘
+- [x] 关键位置写上"为什么"的中文注释：为什么固定 cache key、为什么发送前去掉 `id` 和本地字段、为什么用标记项而不是改旧行、为什么只重试一次
+- [x] `tests/test_agent.py` 的 `FakeClient` 记录每次 `create` 收到的参数，并能按预设抛出异常
+- [x] 现有测试改为：history 类型顺序是 `["user", "reasoning", "function_call", "function_call_output", "message"]`，`saved == history[1:]`；第二次请求的 `input` 里推理项没有 `id`，保留 `summary` 和 `encrypted_content`
+- [x] 新增测试：`prompt_cache_key` 原样传给了 `create`
+- [x] 新增测试：`build_input` 去掉 `interrupted` 字段，且调用后 history 本身没有变
+- [x] 新增测试：第一次 `create` 抛出 `code="invalid_encrypted_content"` 的 `BadRequestError`，第二次正常返回。断言一共调了 2 次；`saved` 里有 `{"type": "reasoning_stale"}`；第二次的 `input` 里没有推理项，也没有标记项
+- [x] 新增测试：标记之后新产生的推理项照常出现在下一次请求的 `input` 里
+- [x] 新增测试：其他错误码的 `BadRequestError` 不重试，`create` 只调 1 次，异常抛给调用方
+- [x] 新增测试：推理项 `summary` 非空时输出里有 `[思考]`（用 `capsys`），为空时没有
+- [x] 手动验证：连续发几句需要工具的话，工具调用那几轮的 `[缓存]` 大多能命中；会话文件里能看到推理项
+- [x] `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过
+- [x] 完成后把本卡和 `STATE.md` 的状态改成 `done`
 
 ## 测试命令
 
