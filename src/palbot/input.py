@@ -1,0 +1,163 @@
+"""终端异步输入采集与插话管道（Terminal Input Plumbing）。
+
+为什么需要后台线程读输入：
+1. Python 的信号（如 Ctrl+C 产生的 KeyboardInterrupt）只在主线程分发。
+   为了能随时响应用户的 Ctrl+C 中断，Agent 执行必须留在主线程；
+2. 如果主线程卡在阻塞读等待，后台工作（如多任务、子 Agent、工具执行）就无法在主线程执行；
+3. 将输入放入后台 daemon 线程，读到的行放入线程安全队列 queue.Queue：
+   主线程在干活的中途可以随时无阻塞地探测队列（drain_queue_steer），实现随时插话。
+   同时 daemon 线程在主线程退出时会自动被操作系统回收，不会阻止进程退出。
+
+终端流式回显隔离与防光标跳动：
+- POSIX 终端在规范模式下默认开启 ECHO（回显），用户打字由内核自动打印在当前光标处；
+- 模型高速流式吐字（print flush）与用户键盘敲击抢占同一个物理光标，会导致字符交错与光标抖动；
+- 在 Agent 执行流式输出期间，通过 suppress_echo() 临时关闭 stdin 的 termios.ECHO，
+  让用户按键无声收集在规范行缓冲中，Enter 提交后由后台线程无缝存入队列，彻底杜绝光标暴跳。
+"""
+
+import atexit
+import contextlib
+import queue
+import sys
+
+_initial_term_attrs = None
+try:
+    if sys.stdin.isatty():
+        import termios
+
+        _initial_term_attrs = termios.tcgetattr(sys.stdin.fileno())
+except Exception:
+    pass
+
+
+def _restore_initial_terminal() -> None:
+    """进程退出时的最终安全保障：必定还原终端原始属性。"""
+    global _initial_term_attrs
+    if _initial_term_attrs is not None:
+        try:
+            import termios
+
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, _initial_term_attrs)
+        except Exception:
+            pass
+
+
+atexit.register(_restore_initial_terminal)
+
+
+def set_terminal_echo(enabled: bool) -> None:
+    """设置终端 stdin 的回显标志位。非 TTY 或不支持的环境静默忽略。"""
+    try:
+        if not sys.stdin.isatty():
+            return
+        fd = sys.stdin.fileno()
+        import termios
+
+        attrs = termios.tcgetattr(fd)
+        if enabled:
+            attrs[3] |= termios.ECHO
+        else:
+            attrs[3] &= ~termios.ECHO
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def suppress_echo():
+    """在代码块执行期间临时关闭终端回显，并在退出（无论正常还是异常）时严格还原。"""
+    saved_attrs = None
+    fd = None
+    try:
+        if sys.stdin.isatty():
+            fd = sys.stdin.fileno()
+            import termios
+
+            saved_attrs = termios.tcgetattr(fd)
+            new_attrs = list(saved_attrs)
+            new_attrs[3] &= ~termios.ECHO
+            termios.tcsetattr(fd, termios.TCSANOW, new_attrs)
+    except Exception:
+        pass
+
+    try:
+        yield
+    finally:
+        if saved_attrs is not None and fd is not None:
+            try:
+                import termios
+
+                termios.tcsetattr(fd, termios.TCSADRAIN, saved_attrs)
+            except Exception:
+                pass
+
+
+def flush_pending_tty_input() -> None:
+    """冲刷底层终端硬件输入缓冲，清除未成行残留的脏字符（借鉴 nanobot）。"""
+    try:
+        if not sys.stdin.isatty():
+            return
+        fd = sys.stdin.fileno()
+        import termios
+
+        termios.tcflush(fd, termios.TCIFLUSH)
+    except Exception:
+        pass
+
+
+def input_reader(q: queue.Queue) -> None:
+    """后台 daemon 线程执行体：持续从 stdin 读行放入队列，遇到 EOF 时放入 None 并退出。"""
+    while True:
+        try:
+            line = sys.stdin.readline()
+            if not line:
+                q.put(None)
+                break
+            q.put(line.rstrip("\r\n"))
+        except (EOFError, ValueError):
+            q.put(None)
+            break
+
+
+def drain_queue_steer(q: queue.Queue) -> tuple[list[str], bool]:
+    """从队列中取走所有排队的插话文本，过滤空行；遇到退出命令或 EOF 时标记 want_exit。
+
+    返回值：(插话文本列表, 是否请求退出)
+    """
+    texts: list[str] = []
+    want_exit = False
+    while True:
+        try:
+            item = q.get_nowait()
+        except queue.Empty:
+            break
+        if item is None or (isinstance(item, str) and item.strip() in ("/exit", "/quit")):
+            want_exit = True
+            break
+        if isinstance(item, str):
+            line = item.strip()
+            if line:
+                texts.append(line)
+    return texts, want_exit
+
+
+def drain_queued_inputs(q: queue.Queue) -> tuple[list[str], bool]:
+    """取走队列中目前已有的所有输入，过滤空行；遇到退出命令或 EOF 时标记 want_exit。
+
+    返回值：(输入行列表, 是否请求退出)
+    """
+    lines: list[str] = []
+    want_exit = False
+    while True:
+        try:
+            item = q.get_nowait()
+        except queue.Empty:
+            break
+        if item is None or (isinstance(item, str) and item.strip() in ("/exit", "/quit")):
+            want_exit = True
+            break
+        if isinstance(item, str):
+            line = item.strip()
+            if line:
+                lines.append(line)
+    return lines, want_exit
