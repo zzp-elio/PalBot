@@ -1,0 +1,689 @@
+"""PalBot 现代终端双视口 TUI（基于 Textual）。
+
+对齐 OpenAI Dots Felipe 与 Claude Code 的终端极客美学：
+1. 品牌头部 Header：Felipe 蓝云贝雷帽伴侣搭配精炼的会话元数据（版本、模型名、会话文件路径）；
+2. 独立滚动视口 (#chat-scroll)：卡片族群层次分明，左侧重音线（Accent Line）高效区分角色；
+3. 多槽位并发卡片渲染：思考槽位与正文槽位（Rich Markdown）物理隔离，独立增量刷新；
+4. 工具执行透明化：暗板岩灰工具卡片实时呈现参数与执行结果；
+5. 随时插话与队列无缝衔接：干活期间回车发送，立即呈现 [已排队插话]，并在下一轮边界自动交由模型消化；
+6. 底部固定 Composer：提示符 '❯ ' 与光标绝对稳定，内置方向键（↑ / ↓）输入历史回放栈。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import queue
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+from openai import OpenAI
+from rich.console import Group
+from rich.markdown import Markdown
+from rich.text import Text
+from textual import events, on, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.widgets import Input, Label, Static
+
+from palbot.agent import StreamIncompleteError, agent_loop
+from palbot.config import load_config
+from palbot.input import drain_queue_steer, drain_queued_inputs
+from palbot.session import append_items, load_history
+
+try:
+    from palbot.tools import set_workspace
+except ImportError:  # pragma: no cover
+    set_workspace = None
+
+TUI_CSS = """
+Screen {
+    layout: vertical;
+    background: #18181b;
+    color: #f4f4f5;
+}
+
+#header-bar {
+    dock: top;
+    height: 5;
+    background: #18181b;
+    border-bottom: solid #27272a;
+    padding: 0 1;
+    content-align: left middle;
+}
+
+#header-title {
+    color: #f4f4f5;
+    text-style: bold;
+}
+
+#header-meta {
+    color: #71717a;
+}
+
+#chat-scroll {
+    height: 1fr;
+    overflow-y: scroll;
+    padding: 1 2;
+}
+
+.chat-card {
+    margin: 1 0;
+    padding: 0 1;
+}
+
+.user-card {
+    background: #27272a;
+    border-left: thick #38bdf8;
+    color: #f4f4f5;
+    padding: 0 1;
+}
+
+.assistant-card {
+    background: transparent;
+    color: #f4f4f5;
+    padding: 0 0;
+}
+
+.reasoning-card {
+    background: #202023;
+    border-left: thick #f59e0b;
+    color: #d4d4d8;
+    padding: 0 1;
+}
+
+.tool-card {
+    background: #1c1f26;
+    border-left: thick #60a5fa;
+    color: #cbd5e1;
+    padding: 0 1;
+}
+
+.interjection-card {
+    background: #231c2b;
+    border-left: thick #c084fc;
+    color: #e9d5ff;
+    padding: 0 1;
+}
+
+.system-notice-card {
+    background: #27272a;
+    border-left: thick #f97316;
+    color: #fdba74;
+    padding: 0 1;
+}
+
+.cache-card {
+    margin: 0 0 1 0;
+    padding: 0 1;
+    color: #6ee7b7;
+}
+
+#composer-container {
+    dock: bottom;
+    height: auto;
+    background: #18181b;
+    border-top: solid #27272a;
+    padding: 0 1;
+}
+
+#composer-input-row {
+    height: 3;
+    align: left middle;
+}
+
+#prompt-symbol {
+    color: #38bdf8;
+    text-style: bold;
+    width: 2;
+    height: 3;
+    content-align: center middle;
+}
+
+#prompt-input {
+    width: 1fr;
+    border: none;
+    background: #27272a;
+    color: #fafafa;
+    margin: 0 0;
+}
+
+#prompt-input:focus {
+    border: none;
+    background: #27272a;
+}
+
+#status-bar {
+    height: 1;
+    color: #71717a;
+    padding: 0 1;
+}
+"""
+
+
+def extract_text_content(content: Any) -> str:
+    """从消息或推理中提取纯文本（兼容纯字符串、部件列表与字典嵌套）。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                text = part.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    if isinstance(content, dict):
+        text = content.get("text")
+        if isinstance(text, str):
+            return text
+    return ""
+
+
+class HistoryInput(Input):
+    """支持上下方向键（↑ / ↓）回溯历史输入的增强终端输入框。"""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.history: list[str] = []
+        self._cursor: int = -1
+        self._draft: str = ""
+
+    def record_history(self, text: str) -> None:
+        """记录一条提交的用户输入。"""
+        stripped = text.strip()
+        if stripped and (not self.history or self.history[-1] != stripped):
+            self.history.append(stripped)
+        self._cursor = -1
+        self._draft = ""
+
+    def on_key(self, event: events.Key) -> None:
+        """处理 Up/Down 历史回放导航。"""
+        if not self.history:
+            return
+
+        if event.key == "up":
+            if self._cursor == -1:
+                self._draft = self.value
+                self._cursor = len(self.history) - 1
+            elif self._cursor > 0:
+                self._cursor -= 1
+            self.value = self.history[self._cursor]
+            self.cursor_position = len(self.value)
+            event.prevent_default()
+            event.stop()
+        elif event.key == "down":
+            if self._cursor == -1:
+                return
+            if self._cursor < len(self.history) - 1:
+                self._cursor += 1
+                self.value = self.history[self._cursor]
+            else:
+                self._cursor = -1
+                self.value = self._draft
+            self.cursor_position = len(self.value)
+            event.prevent_default()
+            event.stop()
+
+
+class UserMessageCard(Static):
+    """用户输入消息卡片。"""
+
+    def __init__(self, content: str) -> None:
+        body = f"[bold #38bdf8]❯ 你[/bold #38bdf8]\n{content}"
+        super().__init__(body, classes="chat-card user-card")
+
+
+PALBOT_BADGE = (
+    "[bold #38bdf8]☁️ [/bold #38bdf8]"
+    "[bold black on #f4f4f5] PalBot [/bold black on #f4f4f5]"
+)
+
+
+class AssistantMessageCard(Static):
+    """助手正文卡片：流式期间增量刷新，收口时 Markdown 美化。"""
+
+    def __init__(self, initial_text: str = "") -> None:
+        self.text_buffer = initial_text
+        body = self.text_buffer if self.text_buffer else "..."
+        super().__init__(f"{PALBOT_BADGE}\n{body}", classes="chat-card assistant-card")
+
+    def append_delta(self, delta: str) -> None:
+        self.text_buffer += delta
+        self.update(f"{PALBOT_BADGE}\n{self.text_buffer}")
+
+    def mark_completed(self, final_text: str | None = None) -> None:
+        if final_text is not None:
+            self.text_buffer = final_text
+        if self.text_buffer.strip():
+            try:
+                header = Text.from_markup(f"{PALBOT_BADGE}\n")
+                self.update(Group(header, Markdown(self.text_buffer)))
+            except Exception:
+                self.update(f"{PALBOT_BADGE}\n{self.text_buffer}")
+
+
+class ReasoningCard(Static):
+    """思考槽位卡片：实时展示模型推理思考过程，与正文完全物理隔离。"""
+
+    def __init__(self, initial_text: str = "") -> None:
+        self.text_buffer = initial_text
+        super().__init__(self._format_body(False), classes="chat-card reasoning-card")
+
+    def _format_body(self, completed: bool) -> str:
+        tag = (
+            "[dim #fbbf24]⚡ 推理思考完成[/dim #fbbf24]"
+            if completed
+            else "[bold #fbbf24]⚡ 正在推理思考...[/bold #fbbf24]"
+        )
+        content = self.text_buffer or "[dim]正在分析推演中...[/dim]"
+        return f"{tag}\n[dim]{content}[/dim]"
+
+    def append_delta(self, delta: str) -> None:
+        self.text_buffer += delta
+        self.update(self._format_body(False))
+
+    def mark_completed(self) -> None:
+        self.update(self._format_body(True))
+
+
+class ToolCallCard(Static):
+    """工具调用与执行反馈卡片。"""
+
+    def __init__(self, tool_name: str, arguments: str, result: str | None = None) -> None:
+        super().__init__(
+            self._format(tool_name, arguments, result),
+            classes="chat-card tool-card",
+        )
+
+    def _format(self, name: str, args: str, res: str | None) -> str:
+        body = f"[bold #93c5fd]🛠️ 工具 · {name}[/bold #93c5fd]"
+        if args and args != "{}":
+            body += f"\n[dim #94a3b8]↳ 参数: {args}[/dim #94a3b8]"
+        if res is not None:
+            preview = res[:200] + ("..." if len(res) > 200 else "")
+            body += f"\n[dim #86efac]↳ 结果: {preview}[/dim #86efac]"
+        return body
+
+
+class InterjectionCard(Static):
+    """插话排队反馈卡片。"""
+
+    def __init__(self, content: str) -> None:
+        super().__init__(
+            f"[bold #c084fc]↳ [已排队插话][/bold #c084fc] {content}",
+            classes="chat-card interjection-card",
+        )
+
+
+class SystemNoticeCard(Static):
+    """系统提示或警告卡片。"""
+
+    def __init__(self, notice: str) -> None:
+        super().__init__(
+            f"[bold orange3]! {notice}[/bold orange3]",
+            classes="chat-card system-notice-card",
+        )
+
+
+class CacheStatsCard(Static):
+    """提示词缓存命中与用量展示卡片。"""
+
+    def __init__(self, cached: int, total: int) -> None:
+        pct = f"{(cached / total * 100):.1f}%" if total > 0 else "0.0%"
+        super().__init__(
+            f"[dim #6ee7b7]⚡ [提示词缓存] 命中 {cached}/{total} tokens ({pct})[/dim #6ee7b7]",
+            classes="chat-card cache-card",
+        )
+
+
+class PalBotApp(App):
+    """PalBot 现代双视口 TUI 应用主程序。"""
+
+    CSS = TUI_CSS
+    TITLE = "PalBot"
+    SUB_TITLE = "你的常驻 AI 伙伴"
+    BINDINGS = [
+        Binding("ctrl+c", "interrupt_or_quit", "中断/退出", show=False),
+        Binding("ctrl+q", "quit_app", "退出", show=False),
+    ]
+
+    def __init__(
+        self,
+        client: OpenAI | None = None,
+        model: str = "fake-model",
+        history: list[dict[str, Any]] | None = None,
+        session_path: Path | None = None,
+        cache_key: str = "palbot-default",
+    ) -> None:
+        super().__init__()
+        self.client = client
+        self.model = model
+        self.history: list[dict[str, Any]] = history if history is not None else []
+        self.session_path = session_path or Path("~/.palbot/main.jsonl").expanduser()
+        self.cache_key = cache_key
+
+        self.input_queue: queue.Queue[str | None] = queue.Queue()
+        self.is_busy: bool = False
+        self._current_assistant_card: AssistantMessageCard | None = None
+        self._current_reasoning_card: ReasoningCard | None = None
+        self._last_cached_tokens: int | None = None
+        self._last_total_tokens: int | None = None
+
+    def compose(self) -> ComposeResult:
+        # 1. 顶部 Header 状态条（OpenAI Dots Felipe 蓝云贝雷帽吉祥物）
+        with Vertical(id="header-bar"):
+            yield Label(
+                f"[#71717a] ▄[#a1a1aa]●[/]   [/][#38bdf8]▄▄[/]  "
+                f"[bold white]PalBot[/bold white] [bold #38bdf8]v0.1.0[/bold #38bdf8] · "
+                f"你的常驻 AI 伙伴\n"
+                f"[#52525b]◢███[/][#38bdf8]███▄[/]  "
+                f"[dim]{self.model} · 随时待命[/dim]\n"
+                f"[#38bdf8]█[bold black] ● ● [/bold black]█[/]   "
+                f"[dim]{self.session_path} · {len(self.history)} 条上下文[/dim]",
+                id="header-title",
+            )
+            yield Label(
+                "[#38bdf8]▀█████▀[/]   [bold black on #f4f4f5] PalBot [/bold black on #f4f4f5]",
+                id="header-meta",
+            )
+
+        # 2. 中间独立消息滚动视口
+        yield VerticalScroll(id="chat-scroll")
+
+        # 3. 底部常驻 Docked Composer 与状态栏
+        with Vertical(id="composer-container"):
+            with Horizontal(id="composer-input-row"):
+                yield Label("❯", id="prompt-symbol")
+                yield HistoryInput(
+                    placeholder="输入指令，按 Enter 提交（随时支持插话，↑/↓ 历史回溯）...",
+                    id="prompt-input",
+                )
+            yield Label(
+                "[dim]● 就绪 | Enter 发送 · ↑/↓ 历史 · 随时插话 · Ctrl+C 中断[/dim]",
+                id="status-bar",
+            )
+
+    async def on_mount(self) -> None:
+        """应用挂载后自举加载已有历史记录，并聚焦底部输入框。"""
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        inp = self.query_one("#prompt-input", HistoryInput)
+
+        for raw_entry in self.history:
+            item = raw_entry.get("item", raw_entry) if isinstance(raw_entry, dict) else {}
+            role = item.get("role")
+            content = item.get("content")
+            item_type = item.get("type")
+
+            if role == "user":
+                user_text = extract_text_content(content)
+                if user_text:
+                    await scroll.mount(UserMessageCard(user_text))
+                    inp.record_history(user_text)
+            elif role == "assistant":
+                bot_text = extract_text_content(content)
+                if bot_text.strip():
+                    card = AssistantMessageCard()
+                    await scroll.mount(card)
+                    card.mark_completed(bot_text)
+            elif item_type == "reasoning":
+                summary = item.get("summary", [])
+                reasoning_text = extract_text_content(summary)
+                if reasoning_text:
+                    rcard = ReasoningCard(reasoning_text)
+                    await scroll.mount(rcard)
+                    rcard.mark_completed()
+            elif item_type == "function_call":
+                name = item.get("name", "unknown")
+                args = item.get("arguments", "{}")
+                await scroll.mount(ToolCallCard(name, args))
+            elif item_type == "function_call_output":
+                output = item.get("output", "")
+                await scroll.mount(ToolCallCard("结果回传", "", output))
+
+        scroll.scroll_end(animate=False)
+        inp.focus()
+
+    @on(Input.Submitted, "#prompt-input")
+    async def handle_input_submitted(self, event: Input.Submitted) -> None:
+        text = event.value.strip()
+        if not text:
+            return
+
+        inp = self.query_one("#prompt-input", HistoryInput)
+        inp.record_history(text)
+        event.input.value = ""
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+
+        # 退出命令快速响应
+        if text in ("/exit", "/quit"):
+            self.exit()
+            return
+
+        # 1. 若当前 Agent 处于忙碌状态：将输入送入插话队列，界面立即渲染插话反馈
+        if self.is_busy:
+            self.input_queue.put(text)
+            await scroll.mount(InterjectionCard(text))
+            scroll.scroll_end(animate=True)
+            self._update_status_bar(
+                "[bold #c084fc]⚡ 已捕获插话，将在本轮操作收尾处交由模型消化...[/bold #c084fc]"
+            )
+            return
+
+        # 2. 若当前处于空闲状态：开启新回合
+        self.is_busy = True
+        self._current_assistant_card = None
+        self._current_reasoning_card = None
+
+        user_item = {"role": "user", "content": text}
+        self.history.append(user_item)
+        append_items(self.session_path, [user_item])
+        await scroll.mount(UserMessageCard(text))
+        scroll.scroll_end(animate=True)
+
+        self._update_status_bar("[bold #38bdf8]● 正在思考并执行任务...[/bold #38bdf8]")
+        self.run_agent_turn_worker()
+
+    @work(thread=True)
+    def run_agent_turn_worker(self) -> None:
+        """后台线程 Worker：安全驱动 Agent Loop 并将流式事件通过调度器推向 UI。"""
+        if self.client is None:
+            self.call_from_thread(
+                self._mount_notice,
+                "API 客户端未初始化，无法发起网络请求。",
+            )
+            self.is_busy = False
+            self.call_from_thread(self._update_status_bar, "[dim]● 就绪 | 客户端未初始化[/dim]")
+            return
+
+        def save_callback(item: dict[str, Any]) -> None:
+            append_items(self.session_path, [item])
+            if item.get("type") == "function_call":
+                self.call_from_thread(
+                    self._mount_tool_call,
+                    item.get("name", ""),
+                    item.get("arguments", "{}"),
+                )
+            elif item.get("type") == "function_call_output":
+                self.call_from_thread(
+                    self._mount_tool_result,
+                    item.get("output", ""),
+                )
+
+        def on_reasoning_delta(delta: str) -> None:
+            self.call_from_thread(self._handle_reasoning_delta, delta)
+
+        def on_reasoning_done() -> None:
+            self.call_from_thread(self._handle_reasoning_done)
+
+        def on_delta(delta: str) -> None:
+            self.call_from_thread(self._handle_text_delta, delta)
+
+        def on_text(text: str, phase: str | None) -> None:
+            self.call_from_thread(self._handle_text_done, text, phase)
+
+        def on_usage(cached: int, total: int) -> None:
+            self.call_from_thread(self._handle_usage, cached, total)
+
+        def drain_steer() -> list[str]:
+            msgs, _ = drain_queue_steer(self.input_queue)
+            return msgs
+
+        try:
+            agent_loop(
+                self.client,
+                self.model,
+                self.history,
+                save_callback,
+                on_text,
+                on_delta,
+                cache_key=self.cache_key,
+                drain_steer=drain_steer,
+                on_reasoning_delta=on_reasoning_delta,
+                on_reasoning_done=on_reasoning_done,
+                on_usage=on_usage,
+            )
+        except StreamIncompleteError:
+            self.call_from_thread(self._mount_notice, "上游模型响应流异常中断。")
+        except Exception as e:
+            self.call_from_thread(self._mount_notice, f"请求异常：{type(e).__name__}: {e}")
+        finally:
+            self.is_busy = False
+            self.call_from_thread(self._on_turn_completed)
+
+    # --- UI 线程更新调度器 ---
+
+    def _handle_reasoning_delta(self, delta: str) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        if self._current_reasoning_card is None:
+            self._current_reasoning_card = ReasoningCard(delta)
+            scroll.mount(self._current_reasoning_card)
+        else:
+            self._current_reasoning_card.append_delta(delta)
+        scroll.scroll_end(animate=False)
+
+    def _handle_reasoning_done(self) -> None:
+        if self._current_reasoning_card is not None:
+            self._current_reasoning_card.mark_completed()
+
+    def _handle_text_delta(self, delta: str) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        if self._current_assistant_card is None:
+            self._current_assistant_card = AssistantMessageCard(delta)
+            scroll.mount(self._current_assistant_card)
+        else:
+            self._current_assistant_card.append_delta(delta)
+        scroll.scroll_end(animate=False)
+
+    def _handle_text_done(self, text: str, phase: str | None) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        if self._current_assistant_card is None:
+            self._current_assistant_card = AssistantMessageCard(text)
+            scroll.mount(self._current_assistant_card)
+        self._current_assistant_card.mark_completed(text)
+        scroll.scroll_end(animate=False)
+
+    def _mount_tool_call(self, name: str, args: str) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        scroll.mount(ToolCallCard(name, args))
+        scroll.scroll_end(animate=False)
+
+    def _mount_tool_result(self, result: str) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        scroll.mount(ToolCallCard("执行结果", "", result))
+        scroll.scroll_end(animate=False)
+
+    def _mount_notice(self, notice: str) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        scroll.mount(SystemNoticeCard(notice))
+        scroll.scroll_end(animate=False)
+
+    def _handle_usage(self, cached: int, total: int) -> None:
+        self._last_cached_tokens = cached
+        self._last_total_tokens = total
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        scroll.mount(CacheStatsCard(cached, total))
+        scroll.scroll_end(animate=False)
+        pct = f"{(cached / total * 100):.1f}%" if total > 0 else "0.0%"
+        status_line = (
+            f"[dim]● 就绪 | 缓存: {cached}/{total} tokens ({pct}) | "
+            f"Enter 发送 · ↑/↓ 历史 · Ctrl+C 中断[/dim]"
+        )
+        self._update_status_bar(status_line)
+
+    def _update_status_bar(self, text: str) -> None:
+        self.query_one("#status-bar", Label).update(text)
+
+    def _on_turn_completed(self) -> None:
+        self._current_assistant_card = None
+        self._current_reasoning_card = None
+        # 检查队列中是否有尚未消化的遗留输入
+        queued_lines, _ = drain_queued_inputs(self.input_queue)
+        if queued_lines:
+            combined = "\n".join(queued_lines)
+            user_item = {"role": "user", "content": combined}
+            self.history.append(user_item)
+            append_items(self.session_path, [user_item])
+            scroll = self.query_one("#chat-scroll", VerticalScroll)
+            scroll.mount(UserMessageCard(combined))
+            self.is_busy = True
+            self._update_status_bar("[bold #38bdf8]● 正在执行排队的后续指令...[/bold #38bdf8]")
+            self.run_agent_turn_worker()
+        else:
+            if self._last_total_tokens is not None and self._last_cached_tokens is not None:
+                pct = (
+                    f"{(self._last_cached_tokens / self._last_total_tokens * 100):.1f}%"
+                    if self._last_total_tokens > 0
+                    else "0.0%"
+                )
+                self._update_status_bar(
+                    f"[dim]● 就绪 | 缓存: {self._last_cached_tokens}/{self._last_total_tokens} "
+                    f"tokens ({pct}) | Enter 发送 · ↑/↓ 历史 · Ctrl+C 中断[/dim]"
+                )
+            else:
+                self._update_status_bar(
+                    "[dim]● 就绪 | Enter 发送 · ↑/↓ 历史 · 随时插话 · Ctrl+C 中断[/dim]"
+                )
+
+    def action_interrupt_or_quit(self) -> None:
+        """Ctrl+C 处理器：忙碌时中断回合，空闲时提示或退出。"""
+        if self.is_busy:
+            self.is_busy = False
+            self._mount_notice("回合已被用户强制中断。")
+            self._update_status_bar("[dim]● 回合已中断 | 就绪[/dim]")
+        else:
+            self.exit()
+
+    def action_quit_app(self) -> None:
+        """Ctrl+Q 快捷键：直接退出。"""
+        self.exit()
+
+
+def main() -> None:
+    """TUI 主入口。"""
+    load_dotenv()
+    config = load_config()
+    if set_workspace is not None:
+        set_workspace(config.workspace_dir)
+    client = OpenAI(api_key=config.api_key, base_url=config.base_url)
+
+    session_path = Path(os.environ.get("PALBOT_SESSION_PATH", "~/.palbot/main.jsonl")).expanduser()
+    cache_key = "palbot-" + hashlib.sha256(str(session_path).encode("utf-8")).hexdigest()[:12]
+    history = load_history(session_path)
+
+    app = PalBotApp(
+        client=client,
+        model=config.model,
+        history=history,
+        session_path=session_path,
+        cache_key=cache_key,
+    )
+    app.run()
+
+
+if __name__ == "__main__":
+    main()

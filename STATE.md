@@ -6,9 +6,8 @@
 
 ## 当前焦点
 
-- task-008：模型中途说的话（commentary）及时显示给用户。
-- 之后按顺序做 task-009 → task-012，一次一张。
-- 已决定：现阶段不做 `/clear`。单窗口秘书默认连续对话，开发时要重来就手动挪走 `~/.palbot/main.jsonl`；上下文过长交给以后的压缩来解决。
+- task-015（doing）：工作区沙箱限制与工具权限控制。当前正等待系统性调研与重新设计权限审批模型（Human-in-the-Loop）。
+- task-008 ~ task-014、task-016 ~ task-024 均已完成测试并分批提交至版本库。
 
 ## 任务索引
 
@@ -19,11 +18,23 @@
 - [task-005](docs/tasks/task-005.md) | done | 单窗口对话历史持久化 + API 报错不崩
 - [task-006](docs/tasks/task-006.md) | done | Ctrl+C 只中断当前回合 + edit_file 工具
 - [task-007](docs/tasks/task-007.md) | done | 来一条写一条：每条历史项产生时立即落盘
-- [task-008](docs/tasks/task-008.md) | todo | 模型中途说的话（commentary）及时显示给用户
-- [task-009](docs/tasks/task-009.md) | todo | 回传推理 + 固定 prompt_cache_key
-- [task-010](docs/tasks/task-010.md) | todo | 流式输出 + 中断处理
-- [task-011](docs/tasks/task-011.md) | todo | 用户插话：在回合边界插入用户消息
-- [task-012](docs/tasks/task-012.md) | todo | 后台线程读输入，忙的时候也能打字插话
+- [task-008](docs/tasks/task-008.md) | done | 模型中途说的话（commentary）及时显示给用户
+- [task-009](docs/tasks/task-009.md) | done | 回传推理 + 固定 prompt_cache_key
+- [task-010](docs/tasks/task-010.md) | done | 流式输出 + 中断处理
+- [task-011](docs/tasks/task-011.md) | done | 用户插话：在回合边界插入用户消息
+- [task-012](docs/tasks/task-012.md) | done | 后台线程读输入，忙的时候也能打字插话
+- [task-013](docs/tasks/task-013.md) | done | 回合级原子落盘、消息 ID 剥离与流装配模块抽离
+- [task-014](docs/tasks/task-014.md) | done | 流事件 output_index 槽位解复用与架构细粒度解耦
+- [task-015](docs/tasks/task-015.md) | doing | 工作区沙箱限制与工具严格权限控制
+- [task-016](docs/tasks/task-016.md) | done | 逐字流式显示推理摘要与终端平滑过渡
+- [task-017](docs/tasks/task-017.md) | done | 基于活跃槽位锁与异槽缓冲的终端流式防交错渲染
+- [task-018](docs/tasks/task-018.md) | done | 终端输入回显隔离与防光标跳动
+- [task-019](docs/tasks/task-019.md) | done | 多条排队插话原子合并与对话轮次规范化
+- [task-020](docs/tasks/task-020.md) | done | 基于 Textual 构建现代终端双视口 TUI
+- [task-021](docs/tasks/task-021.md) | done | TUI 提示词缓存命中显示与轻量用量感知
+- [task-022](docs/tasks/task-022.md) | done | TUI 前端美化与输入历史回溯
+- [task-023](docs/tasks/task-023.md) | done | TUI 极客陪伴灵动风格升级与主标识统一
+- [task-024](docs/tasks/task-024.md) | done | 修复 TUI 历史会话结构化 Content 解析与完整内容恢复
 
 ## 路线图（尚未建卡）
 
@@ -38,9 +49,9 @@
 - 调研并实现：Skills
 - 调研并实现：上下文压缩与 prompt cache
 - 调研并实现：定时任务
-- 调研并实现：聊天渠道接入（如 Telegram）
+- 调研并实现：聊天渠道和TUI接入（如 Telegram、weixin、qq），并且实现多槽渲染不同的item流
 - 调研并实现：崩溃恢复
+- 调研并实现：可以个Agent发语音、图片、视频； Agent可以语音发回来（可能需要接入语音模型）。
 - 以后再做：并行执行工具
 - 以后再做：实时显示工具参数
-- 以后再做：逐字显示推理摘要
 - 以后再做：插话持久化（排队中的插话在重启后恢复）

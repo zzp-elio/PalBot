@@ -1,0 +1,27 @@
+# PalBot 官方技术专论与底层能力手册（PalBot Guide）
+
+> **手册定位**：本文档库是 PalBot 核心底层能力的**系统级技术专论（Deep Dive Handbook）**。  
+> 与面向敏捷迭代的工单卡片（`docs/tasks/`）不同，本手册按**知识体系（Knowledge System）**分册，深入剖析 Agent 底层架构的设计哲学、开源溯源、翻车场景与 1:1 源码机械锚定。
+
+---
+
+## 知识体系分册索引
+
+| 分册编号 | 专题名称 | 解决的核心痛点与知识体系 | 对应核心代码 |
+|---|---|---|---|
+| **[专题一](01-response-stream-demuxer.md)** | **[Responses API 流式事件解复用与装配引擎](01-response-stream-demuxer.md)** | 解决多路 SSE 事件乱序穿插、思考/正文流式平滑渲染与中途异常安全中断 | [`src/palbot/stream.py`](../../src/palbot/stream.py)<br>[`src/palbot/cli.py`](../../src/palbot/cli.py) |
+| **[专题二](02-turn-atomicity-wire.md)** | **[通信协议清洗与回合原子性（Wire Protocol & Atomicity）](02-turn-atomicity-wire.md)** | 解决中转站代理池切换报 400、消息 ID 剥离、Prompt Cache 命中与回合原子落盘 | [`src/palbot/wire.py`](../../src/palbot/wire.py)<br>[`src/palbot/agent.py`](../../src/palbot/agent.py) |
+| **[专题三](03-async-input-steer.md)** | **[多线程异步输入与中途插话控制流（Async Steer & Input Queue）](03-async-input-steer.md)** | 解决模型长耗时时终端阻塞、实现忙碌秒回、中途随时纠错与安全边界注入 | [`src/palbot/input.py`](../../src/palbot/input.py)<br>[`src/palbot/cli.py`](../../src/palbot/cli.py) |
+| **[专题四](04-session-self-healing.md)** | **[单窗口持久化、未配对调用修复与崩溃自愈（Session Resilience）](04-session-self-healing.md)** | 解决单窗口长生命周期记忆、JSONL 追加写、未配对调用修复与坏推理容错 | [`src/palbot/session.py`](../../src/palbot/session.py)<br>[`src/palbot/wire.py`](../../src/palbot/wire.py) |
+| **专题五**（拟） | **工作区沙箱与系统安全护栏（Security Guardrails）** *(待方案定型后编写)* | 解决越界访问逃逸、恶意脚本偷读 .env、命令破坏拦截与子进程环境脱敏 | [`src/palbot/tools.py`](../../src/palbot/tools.py) |
+
+---
+
+## 编写原则与质量规范
+
+本手册所有技术专论严格遵守以下五大原则：
+1. **痛感先行（Problem-First）**：绝不抛出悬空的概念，必须先复现没有该设计时的具体翻车现场与系统崩溃日志；
+2. **开源溯源（OSS Patterns）**：技术对齐业界标杆（`Codex`、`Hermes-Agent`、`Pi`、`Comma`、`OpenCode`），讲清工业界方案取舍；
+3. **架构可视化（Architecture with Mermaid）**：必须配备高密度的时序图与状态机转移图，降低认知负荷；
+4. **1:1 机械锚定**：将理论概念精确对齐到 PalBot 的 Python 模块、类名、函数名与字段；
+5. **常见陷阱与 FAQ**：沉淀真实踩坑经验与边界防御机制。
