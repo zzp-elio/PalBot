@@ -34,9 +34,11 @@ from palbot.input import drain_queue_steer, drain_queued_inputs
 from palbot.session import append_items, load_history
 
 try:
-    from palbot.tools import set_workspace
+    from palbot.tools import set_permission_mode, set_sandbox_terminal, set_workspace
 except ImportError:  # pragma: no cover
     set_workspace = None
+    set_permission_mode = None
+    set_sandbox_terminal = None
 
 TUI_CSS = """
 Screen {
@@ -669,6 +671,10 @@ def main() -> None:
     config = load_config()
     if set_workspace is not None:
         set_workspace(config.workspace_dir)
+    if set_permission_mode is not None:
+        set_permission_mode(config.permission_mode)
+    if set_sandbox_terminal is not None:
+        set_sandbox_terminal(config.sandbox_terminal)
     client = OpenAI(api_key=config.api_key, base_url=config.base_url)
 
     session_path = Path(os.environ.get("PALBOT_SESSION_PATH", "~/.palbot/main.jsonl")).expanduser()

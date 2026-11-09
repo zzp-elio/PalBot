@@ -13,7 +13,7 @@
 | **[专题二](02-turn-atomicity-wire.md)** | **[通信协议清洗与回合原子性（Wire Protocol & Atomicity）](02-turn-atomicity-wire.md)** | 解决中转站代理池切换报 400、消息 ID 剥离、Prompt Cache 命中与回合原子落盘 | [`src/palbot/wire.py`](../../src/palbot/wire.py)<br>[`src/palbot/agent.py`](../../src/palbot/agent.py) |
 | **[专题三](03-async-input-steer.md)** | **[多线程异步输入与中途插话控制流（Async Steer & Input Queue）](03-async-input-steer.md)** | 解决模型长耗时时终端阻塞、实现忙碌秒回、中途随时纠错与安全边界注入 | [`src/palbot/input.py`](../../src/palbot/input.py)<br>[`src/palbot/cli.py`](../../src/palbot/cli.py) |
 | **[专题四](04-session-self-healing.md)** | **[单窗口持久化、未配对调用修复与崩溃自愈（Session Resilience）](04-session-self-healing.md)** | 解决单窗口长生命周期记忆、JSONL 追加写、未配对调用修复与坏推理容错 | [`src/palbot/session.py`](../../src/palbot/session.py)<br>[`src/palbot/wire.py`](../../src/palbot/wire.py) |
-| **专题五**（拟） | **工作区沙箱与系统安全护栏（Security Guardrails）** *(待方案定型后编写)* | 解决越界访问逃逸、恶意脚本偷读 .env、命令破坏拦截与子进程环境脱敏 | [`src/palbot/tools.py`](../../src/palbot/tools.py) |
+| **[专题五](05-security-and-permissions.md)** | **[工作区沙箱限制、人机审批与安全防线（Security Guardrails & Human-in-the-Loop）](05-security-and-permissions.md)** | 解决越界访问逃逸、借壳脚本绕过、跨进程借刀杀人、环境变量脱敏与 TUI 审批流 | [`src/palbot/tools.py`](../../src/palbot/tools.py)<br>[`src/palbot/tui/app.py`](../../src/palbot/tui/app.py) |
 
 ---
 

@@ -1,22 +1,103 @@
 """工具：给模型看的 TOOLS 描述 + 真正执行的 TOOL_HANDLERS。
 
 加一个新工具 = 写一个函数 + 在 TOOL_HANDLERS 和 TOOLS 里各加一项。
+所有文件与 Shell 操作均受工作区沙箱与分级权限控制机制约束。
 """
 
+from __future__ import annotations
+
+import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
+
+from palbot.sandbox import is_seatbelt_available, wrap_seatbelt
+from palbot.security import (
+    ApprovalMemory,
+    CommandClassifier,
+    PermissionEffect,
+    validate_workspace_path,
+)
 
 MAX_OUTPUT_CHARS = 10_000  # 工具输出太长会撑爆上下文，超过就截断
 SHELL_TIMEOUT = 30  # 秒
 
 
-def safe_path(path: str) -> Path:
-    """把路径限制在当前工作目录内，防止模型读写项目外的文件。"""
-    workdir = Path.cwd().resolve()
-    full = (workdir / path).resolve()
-    if not full.is_relative_to(workdir):
-        raise ValueError(f"工具操作路径越界：{path}，请在当前工作目录内操作")
-    return full
+class ToolPermissionError(PermissionError, ValueError):
+    """工具权限拒绝错误。同时继承 PermissionError 和 ValueError 保持兼容。"""
+
+
+# ---------------------------------------------------------------------------
+# 工作区沙箱与权限状态管理
+# ---------------------------------------------------------------------------
+
+_WORKSPACE: Path | None = None
+_PERMISSION_MODE: str = "default"
+_SANDBOX_TERMINAL: bool = False
+_APPROVAL_MEMORY = ApprovalMemory()
+_APPROVAL_HANDLER: Callable[[str], bool] | None = None
+
+
+def set_workspace(path: Path | str) -> None:
+    """显式设置工具沙箱工作区根目录。"""
+    global _WORKSPACE
+    _WORKSPACE = Path(path).expanduser().resolve()
+
+
+def get_workspace() -> Path:
+    """获取当前工具沙箱工作区根目录；未设置时回退至当前进程工作目录。"""
+    return _WORKSPACE if _WORKSPACE is not None else Path.cwd().resolve()
+
+
+def set_permission_mode(mode: str) -> None:
+    """设置权限模式：manual | default | turbo。"""
+    global _PERMISSION_MODE
+    _PERMISSION_MODE = mode.lower()
+
+
+def get_permission_mode() -> str:
+    return _PERMISSION_MODE
+
+
+def set_sandbox_terminal(enabled: bool) -> None:
+    """设置是否开启终端 macOS Seatbelt 物理沙箱。"""
+    global _SANDBOX_TERMINAL
+    _SANDBOX_TERMINAL = enabled
+
+
+def is_sandbox_terminal_enabled() -> bool:
+    return _SANDBOX_TERMINAL
+
+
+def get_approval_memory() -> ApprovalMemory:
+    return _APPROVAL_MEMORY
+
+
+def set_approval_handler(handler: Callable[[str], bool] | None) -> None:
+    """设置交互式审批回调函数，签名: handler(command: str) -> bool。"""
+    global _APPROVAL_HANDLER
+    _APPROVAL_HANDLER = handler
+
+
+def get_approval_handler() -> Callable[[str], bool] | None:
+    return _APPROVAL_HANDLER
+
+
+def get_command_classifier() -> CommandClassifier:
+    return CommandClassifier(mode=_PERMISSION_MODE, memory=_APPROVAL_MEMORY)
+
+
+# ---------------------------------------------------------------------------
+# 路径安全检查与文件工具
+# ---------------------------------------------------------------------------
+
+def safe_path(path: str, workspace_dir: Path | None = None) -> Path:
+    """把路径限制在指定工作区沙箱内，并校验敏感文件访问权限。"""
+    workdir = (workspace_dir or get_workspace()).resolve()
+    try:
+        return validate_workspace_path(path, workdir)
+    except PermissionError as e:
+        raise ToolPermissionError(str(e)) from e
 
 
 def truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
@@ -51,18 +132,86 @@ def edit_file(path: str, old_text: str, new_text: str) -> str:
     return f"已修改 {path}"
 
 
+# ---------------------------------------------------------------------------
+# Shell 命令安全拦截与环境脱敏
+# ---------------------------------------------------------------------------
+
+SENSITIVE_ENV_KEYS = {
+    "PALBOT_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "GITHUB_TOKEN",
+}
+
+
+def sanitize_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """从环境变量中剔除敏感凭证与密钥，防止子进程泄漏。"""
+    source = os.environ if env is None else env
+    clean = {}
+    for k, v in source.items():
+        upper = k.upper()
+        if k in SENSITIVE_ENV_KEYS or upper.endswith(
+            ("_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD")
+        ):
+            continue
+        clean[k] = v
+    return clean
+
+
+def check_command_safety(command: str) -> None:
+    """检查 shell 命令是否满足当前权限模式的要求。"""
+    classifier = get_command_classifier()
+    verdict = classifier.evaluate(command)
+
+    if verdict == PermissionEffect.DENY.value:
+        raise ToolPermissionError("权限拒绝：检测到危险命令或敏感文件访问，已被安全拦截")
+    elif verdict == PermissionEffect.ASK.value:
+        handler = get_approval_handler()
+        if handler is not None:
+            if not handler(command):
+                raise ToolPermissionError("权限拒绝：用户拒绝了该命令的执行")
+        else:
+            # 非交互式环境且处于未授权的变动命令
+            raise ToolPermissionError("权限拦截：操作需要用户审批，当前处于未授权状态")
+
+
 def run_shell(command: str) -> str:
     try:
-        result = subprocess.run(
-            command,
-            shell=True,
-            cwd=Path.cwd(),
-            capture_output=True,
-            text=True,
-            timeout=SHELL_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired:
-        return f"命令超时（{SHELL_TIMEOUT} 秒）：{command}"
+        check_command_safety(command)
+    except ToolPermissionError as e:
+        return str(e)
+
+    workdir = get_workspace()
+    clean_env = sanitize_env()
+
+    if is_sandbox_terminal_enabled() and is_seatbelt_available():
+        cmd_args = wrap_seatbelt(command, workdir, cwd=workdir)
+        try:
+            result = subprocess.run(
+                cmd_args,
+                capture_output=True,
+                text=True,
+                timeout=SHELL_TIMEOUT,
+                env=clean_env,
+            )
+        except subprocess.TimeoutExpired:
+            return f"命令超时（{SHELL_TIMEOUT} 秒）：{command}"
+    else:
+        try:
+            result = subprocess.run(
+                command,
+                shell=True,
+                cwd=workdir,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=SHELL_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            return f"命令超时（{SHELL_TIMEOUT} 秒）：{command}"
+
     return f"exit_code: {result.returncode}\n{result.stdout}{result.stderr}"
 
 

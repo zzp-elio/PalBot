@@ -23,21 +23,8 @@ PalBot 是一个跑在本地的 personal agent：**像一个同事，只有一�
 
 ## 3. 待调研的技术问题
 
-以下问题**调研后再定**，每个决定记录在 `docs/decisions/`。决定之前不要写相关实现。
-
-| 问题 | 重点参考 |
-|---|---|
-| 输入与事件处理、如何做到随时秒回 | Hermes、opencode、DeepSeek dsh-superagent-prototype |
-| 后台任务与完成通知 | Hermes、opencode、nanobot、Codex |
-| 回合中插话 | nanobot、Hermes、Codex、opencode |
-| 任务系统、agent team / 子 agent | DeepSeek dsh-superagent-prototype、Hermes、learn-claude-code |
-| Skills | Hermes、learn-claude-code、nanobot |
-| 记忆 | Hermes、nanobot、learn-claude-code |
-| 上下文压缩与 prompt cache | Hermes、Codex、opencode、learn-claude-code |
-| 定时任务 | Hermes、nanobot、opencode |
-| 权限 | Codex、opencode、learn-claude-code |
-| 崩溃恢复 | DeepSeek dsh-superagent-prototype、Hermes、opencode |
-
+本地可参考的内容在/Users/zzp/zzp/oss-ref/，同时可以联网去检索其他可参考的内容，如果高度相关，那么git clone到/Users/zzp/zzp/oss-ref/。
+每个决定记录在 `docs/decisions/`。决定之前不要写相关实现。
 调研笔记放在 `docs/research/`。
 
 ## 4. 代码规范
