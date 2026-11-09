@@ -50,3 +50,30 @@ def test_unpaired_function_call_repaired(tmp_path):
     # 再次读取：补出的 output 已经持久化在文件里，不会重复补
     second_load = load_history(path)
     assert second_load == first_load
+
+
+def test_append_then_load_multimodal(tmp_path):
+    path = tmp_path / "main.jsonl"
+    multimodal_item = {
+        "type": "message",
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": "分析这张图"},
+            {
+                "type": "input_image",
+                "media_id": "sha256:abcd1234efgh5678",
+                "file_name": "photo.png",
+                "mime_type": "image/png",
+                "size_bytes": 1048576,
+                "width": 1920,
+                "height": 1080,
+                "detail": "auto",
+            },
+        ],
+    }
+    append_items(path, [multimodal_item])
+    loaded = load_history(path)
+    assert len(loaded) == 1
+    assert loaded[0] == multimodal_item
+    # 确认文件大小极其轻量（不到 1KB）
+    assert path.stat().st_size < 1024

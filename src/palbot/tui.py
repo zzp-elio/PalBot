@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import os
 import queue
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -26,19 +27,33 @@ from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Input, Label, Static
+from textual.screen import ModalScreen
+from textual.widgets import Button, Input, Label, Static
 
 from palbot.agent import StreamIncompleteError, agent_loop
 from palbot.config import load_config
 from palbot.input import drain_queue_steer, drain_queued_inputs
+from palbot.media import create_multimodal_message
 from palbot.session import append_items, load_history
 
 try:
-    from palbot.tools import set_permission_mode, set_sandbox_terminal, set_workspace
+    from palbot.tools import (
+        get_approval_memory,
+        get_permission_mode,
+        is_sandbox_terminal_enabled,
+        set_approval_handler,
+        set_permission_mode,
+        set_sandbox_terminal,
+        set_workspace,
+    )
 except ImportError:  # pragma: no cover
-    set_workspace = None
+    get_approval_memory = None
+    get_permission_mode = None
+    is_sandbox_terminal_enabled = None
+    set_approval_handler = None
     set_permission_mode = None
     set_sandbox_terminal = None
+    set_workspace = None
 
 TUI_CSS = """
 Screen {
@@ -162,11 +177,54 @@ Screen {
     color: #71717a;
     padding: 0 1;
 }
+
+ApprovalModal {
+    align: center middle;
+    background: rgba(0, 0, 0, 0.7);
+}
+
+#approval-dialog {
+    width: 76;
+    height: auto;
+    background: #1f2024;
+    border: solid #eab308;
+    padding: 1 2;
+}
+
+#approval-title {
+    color: #facc15;
+    text-style: bold;
+    margin-bottom: 1;
+}
+
+#approval-subtitle {
+    color: #a1a1aa;
+    margin-bottom: 1;
+}
+
+#approval-cmd-box {
+    background: #121214;
+    border: solid #3f3f46;
+    color: #38bdf8;
+    padding: 1;
+    margin-bottom: 1;
+    max-height: 8;
+    overflow-y: scroll;
+}
+
+#approval-actions-row {
+    height: 3;
+    align: center middle;
+}
+
+#approval-actions-row Button {
+    margin: 0 1;
+}
 """
 
 
 def extract_text_content(content: Any) -> str:
-    """从消息或推理中提取纯文本（兼容纯字符串、部件列表与字典嵌套）。"""
+    """从消息或推理中提取纯文本与多模态徽章（兼容纯字符串、部件列表与字典嵌套）。"""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -175,10 +233,21 @@ def extract_text_content(content: Any) -> str:
             if isinstance(part, str):
                 parts.append(part)
             elif isinstance(part, dict):
-                text = part.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "".join(parts)
+                p_type = part.get("type")
+                if p_type == "input_image":
+                    fname = part.get("file_name", "图片")
+                    dim = f" | {part['width']}x{part['height']}" if part.get("width") else ""
+                    size = f" | {part['size_bytes'] // 1024}KB" if part.get("size_bytes") else ""
+                    parts.append(f"\n[bold #f59e0b]🖼️ [图片: {fname}{dim}{size}][/bold #f59e0b]")
+                elif p_type == "input_audio":
+                    fname = part.get("file_name", "音频")
+                    size = f" | {part['size_bytes'] // 1024}KB" if part.get("size_bytes") else ""
+                    parts.append(f"\n[bold #10b981]🎵 [音频: {fname}{size}][/bold #10b981]")
+                else:
+                    text = part.get("text")
+                    if isinstance(text, str):
+                        parts.append(text)
+        return "".join(parts).strip()
     if isinstance(content, dict):
         text = content.get("text")
         if isinstance(text, str):
@@ -343,6 +412,48 @@ class CacheStatsCard(Static):
         )
 
 
+class ApprovalModal(ModalScreen[str]):
+    """交互式权限审批弹窗。"""
+
+    BINDINGS = [
+        Binding("y", "allow_once", "允许本次", show=True),
+        Binding("a", "remember_session", "记住命令", show=True),
+        Binding("n", "deny", "拒绝", show=True),
+        Binding("escape", "deny", "取消", show=False),
+    ]
+
+    def __init__(self, command: str) -> None:
+        super().__init__()
+        self.command = command
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="approval-dialog"):
+            yield Label("⚠️  工具执行安全审批申请", id="approval-title")
+            yield Static("PalBot 请求在终端执行以下命令，请核对：", id="approval-subtitle")
+            yield Static(self.command, id="approval-cmd-box")
+            with Horizontal(id="approval-actions-row"):
+                yield Button("允许本次 [y]", variant="success", id="btn-allow-once")
+                yield Button("记住此类 [a]", variant="primary", id="btn-remember")
+                yield Button("拒绝执行 [n]", variant="error", id="btn-deny")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-allow-once":
+            self.action_allow_once()
+        elif event.button.id == "btn-remember":
+            self.action_remember_session()
+        else:
+            self.action_deny()
+
+    def action_allow_once(self) -> None:
+        self.dismiss("allow_once")
+
+    def action_remember_session(self) -> None:
+        self.dismiss("remember_session")
+
+    def action_deny(self) -> None:
+        self.dismiss("deny")
+
+
 class PalBotApp(App):
     """PalBot 现代双视口 TUI 应用主程序。"""
 
@@ -375,6 +486,49 @@ class PalBotApp(App):
         self._current_reasoning_card: ReasoningCard | None = None
         self._last_cached_tokens: int | None = None
         self._last_total_tokens: int | None = None
+
+        if set_approval_handler is not None:
+            set_approval_handler(self._request_tool_approval)
+
+    def on_unmount(self) -> None:
+        if set_approval_handler is not None:
+            set_approval_handler(None)
+
+    def _request_tool_approval(self, command: str) -> bool:
+        """跨线程安全审批请求。由 worker 线程同步调用，阻塞等待 UI 用户响应。"""
+        event = threading.Event()
+        result_holder: dict[str, str] = {"action": "deny"}
+
+        def on_dismiss(action: str | None) -> None:
+            result_holder["action"] = action or "deny"
+            event.set()
+
+        def show_modal() -> None:
+            self.push_screen(ApprovalModal(command), on_dismiss)
+
+        self.call_from_thread(show_modal)
+        event.wait()
+
+        action = result_holder["action"]
+        if action == "allow_once":
+            return True
+        elif action == "remember_session":
+            first_word = command.strip().split()[0] if command.strip() else ""
+            if first_word and get_approval_memory is not None:
+                get_approval_memory().remember(f"{first_word} *")
+            return True
+        else:
+            return False
+
+    def _refresh_default_status(self) -> None:
+        mode = get_permission_mode() if get_permission_mode is not None else "default"
+        is_sb = bool(is_sandbox_terminal_enabled and is_sandbox_terminal_enabled())
+        sb = "沙箱:开" if is_sb else "沙箱:关"
+        status_line = (
+            f"[dim]● 就绪 | [{mode} · {sb}] | "
+            f"/mode /sandbox · Enter 发送 · ↑/↓ 历史 · Ctrl+C 中断[/dim]"
+        )
+        self._update_status_bar(status_line)
 
     def compose(self) -> ComposeResult:
         # 1. 顶部 Header 状态条（OpenAI Dots Felipe 蓝云贝雷帽吉祥物）
@@ -449,6 +603,7 @@ class PalBotApp(App):
 
         scroll.scroll_end(animate=False)
         inp.focus()
+        self._refresh_default_status()
 
     @on(Input.Submitted, "#prompt-input")
     async def handle_input_submitted(self, event: Input.Submitted) -> None:
@@ -466,6 +621,130 @@ class PalBotApp(App):
             self.exit()
             return
 
+        # 权限模式查看与切换命令
+        if text in ("/mode", "/permissions", "/permission"):
+            mode = get_permission_mode() if get_permission_mode is not None else "default"
+            sb = (
+                "开启 [ON]"
+                if (is_sandbox_terminal_enabled and is_sandbox_terminal_enabled())
+                else "关闭 [OFF]"
+            )
+            notice = (
+                f"🛡️  [bold #38bdf8]权限与物理沙箱状态[/bold #38bdf8]\n"
+                f"· 当前审批模式: [bold yellow]{mode}[/bold yellow] "
+                f"(manual: 全量审批 | default: 敏感审批 | turbo: 全速放行)\n"
+                f"· 终端内核沙箱: [bold green]{sb}[/bold green] "
+                f"(macOS Seatbelt 物理隔离：仅当前工作区可写)\n\n"
+                f"快捷命令:\n"
+                f"· [bold]/turbo[/bold]    切换至全速模式\n"
+                f"· [bold]/default[/bold]  切换至默认安全模式\n"
+                f"· [bold]/manual[/bold]   切换至全量审批模式\n"
+                f"· [bold]/sandbox[/bold]  开启/关闭终端物理沙箱"
+            )
+            await scroll.mount(SystemNoticeCard(notice))
+            scroll.scroll_end(animate=False)
+            self._refresh_default_status()
+            return
+
+        if text.startswith("/mode "):
+            target_mode = text.split(maxsplit=1)[1].strip().lower()
+            if target_mode in ("manual", "default", "turbo"):
+                if set_permission_mode is not None:
+                    set_permission_mode(target_mode)
+                desc = {
+                    "turbo": "全速放行模式（所有命令自动执行，Safety Floor 保底）",
+                    "default": "默认安全模式（只读命令放行，变更及未知命令需审批）",
+                    "manual": "全量审批模式（所有工具与命令均需人工审批）",
+                }[target_mode]
+                await scroll.mount(
+                    SystemNoticeCard(
+                        f"⚡ 已切换权限模式为 [bold yellow]{target_mode}[/bold yellow]：{desc}"
+                    )
+                )
+            else:
+                await scroll.mount(
+                    SystemNoticeCard(
+                        f"⚠️ 未知模式: {target_mode}，可选: manual | default | turbo"
+                    )
+                )
+            scroll.scroll_end(animate=False)
+            self._refresh_default_status()
+            return
+
+        if text == "/turbo":
+            if set_permission_mode is not None:
+                set_permission_mode("turbo")
+            await scroll.mount(
+                SystemNoticeCard(
+                    "⚡ 已切换至 [bold yellow]Turbo[/bold yellow] 模式："
+                    "所有命令自动放行（Safety Floor 绝对底线保底）。"
+                )
+            )
+            scroll.scroll_end(animate=False)
+            self._refresh_default_status()
+            return
+
+        if text == "/default":
+            if set_permission_mode is not None:
+                set_permission_mode("default")
+            await scroll.mount(
+                SystemNoticeCard(
+                    "🛡️ 已切换至 [bold yellow]Default[/bold yellow] 模式："
+                    "只读命令放行，变更与未知命令需人机审批。"
+                )
+            )
+            scroll.scroll_end(animate=False)
+            self._refresh_default_status()
+            return
+
+        if text == "/manual":
+            if set_permission_mode is not None:
+                set_permission_mode("manual")
+            await scroll.mount(
+                SystemNoticeCard(
+                    "🔒 已切换至 [bold yellow]Manual[/bold yellow] 模式："
+                    "所有工具调用一律需要人工审批。"
+                )
+            )
+            scroll.scroll_end(animate=False)
+            self._refresh_default_status()
+            return
+
+        # 终端物理沙箱控制命令
+        if text == "/sandbox" or text.startswith("/sandbox "):
+            parts = text.split(maxsplit=1)
+            current_sb = (
+                is_sandbox_terminal_enabled()
+                if is_sandbox_terminal_enabled is not None
+                else False
+            )
+            if len(parts) == 1:
+                new_state = not current_sb
+            else:
+                arg = parts[1].strip().lower()
+                new_state = arg in ("1", "true", "on", "yes", "enable", "open")
+
+            if set_sandbox_terminal is not None:
+                set_sandbox_terminal(new_state)
+
+            if new_state:
+                await scroll.mount(
+                    SystemNoticeCard(
+                        "📦 终端内核沙箱已 [bold green]开启 [ON][/bold green]："
+                        "激活 macOS Seatbelt 物理写隔离，除工作区外全盘禁止写入。"
+                    )
+                )
+            else:
+                await scroll.mount(
+                    SystemNoticeCard(
+                        "⚠️ 终端内核沙箱已 [bold red]关闭 [OFF][/bold red]："
+                        "子进程将直接使用当前用户常规权限运行。"
+                    )
+                )
+            scroll.scroll_end(animate=False)
+            self._refresh_default_status()
+            return
+
         # 1. 若当前 Agent 处于忙碌状态：将输入送入插话队列，界面立即渲染插话反馈
         if self.is_busy:
             self.input_queue.put(text)
@@ -477,14 +756,24 @@ class PalBotApp(App):
             return
 
         # 2. 若当前处于空闲状态：开启新回合
+        try:
+            user_item = create_multimodal_message(text)
+        except ValueError as e:
+            # 明确的多模态输入错误（如 macOS 悬浮预览受限、剪贴板无图等）
+            await scroll.mount(SystemNoticeCard(str(e)))
+            scroll.scroll_end(animate=True)
+            self._update_status_bar("[dim]● 输入有误 | 就绪[/dim]")
+            return
+        except Exception:
+            user_item = {"role": "user", "content": text}
+
         self.is_busy = True
         self._current_assistant_card = None
         self._current_reasoning_card = None
-
-        user_item = {"role": "user", "content": text}
         self.history.append(user_item)
         append_items(self.session_path, [user_item])
-        await scroll.mount(UserMessageCard(text))
+        display_text = extract_text_content(user_item["content"])
+        await scroll.mount(UserMessageCard(display_text))
         scroll.scroll_end(animate=True)
 
         self._update_status_bar("[bold #38bdf8]● 正在思考并执行任务...[/bold #38bdf8]")
@@ -627,11 +916,20 @@ class PalBotApp(App):
         queued_lines, _ = drain_queued_inputs(self.input_queue)
         if queued_lines:
             combined = "\n".join(queued_lines)
-            user_item = {"role": "user", "content": combined}
+            scroll = self.query_one("#chat-scroll", VerticalScroll)
+            try:
+                user_item = create_multimodal_message(combined)
+            except ValueError as e:
+                scroll.mount(SystemNoticeCard(str(e)))
+                self._update_status_bar("[dim]● 排队指令有误 | 就绪[/dim]")
+                return
+            except Exception:
+                user_item = {"role": "user", "content": combined}
             self.history.append(user_item)
             append_items(self.session_path, [user_item])
             scroll = self.query_one("#chat-scroll", VerticalScroll)
-            scroll.mount(UserMessageCard(combined))
+            display_text = extract_text_content(user_item["content"])
+            scroll.mount(UserMessageCard(display_text))
             self.is_busy = True
             self._update_status_bar("[bold #38bdf8]● 正在执行排队的后续指令...[/bold #38bdf8]")
             self.run_agent_turn_worker()
@@ -647,9 +945,7 @@ class PalBotApp(App):
                     f"tokens ({pct}) | Enter 发送 · ↑/↓ 历史 · Ctrl+C 中断[/dim]"
                 )
             else:
-                self._update_status_bar(
-                    "[dim]● 就绪 | Enter 发送 · ↑/↓ 历史 · 随时插话 · Ctrl+C 中断[/dim]"
-                )
+                self._refresh_default_status()
 
     def action_interrupt_or_quit(self) -> None:
         """Ctrl+C 处理器：忙碌时中断回合，空闲时提示或退出。"""
