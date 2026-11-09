@@ -191,5 +191,32 @@ def build_input(
                 result.append(to_wire(audio_item, store))
             continue
 
+        # 若 function_call_output 混入了 input_audio 块，同理平滑拆解为
+        # 规范的 function_call_output（保留说明文本与图片）和顶级 input_audio 项。
+        output = item.get("output")
+        if item_type == "function_call_output" and isinstance(output, list) and any(
+            isinstance(b, dict) and b.get("type") == "input_audio" for b in output
+        ):
+            non_audio_blocks = [
+                b for b in output if isinstance(b, dict) and b.get("type") != "input_audio"
+            ]
+            audio_blocks = [
+                b for b in output if isinstance(b, dict) and b.get("type") == "input_audio"
+            ]
+
+            fc_copy = {k: v for k, v in item.items() if k != "output"}
+            fc_copy["output"] = non_audio_blocks if non_audio_blocks else "已读取音频文件"
+            result.append(to_wire(fc_copy, store))
+
+            for ab in audio_blocks:
+                audio_item = {
+                    "type": "input_audio",
+                    "media_id": ab.get("media_id"),
+                    "file_path": ab.get("file_path"),
+                    "mime_type": ab.get("mime_type", "audio/wav"),
+                }
+                result.append(to_wire(audio_item, store))
+            continue
+
         result.append(to_wire(item, store))
     return result

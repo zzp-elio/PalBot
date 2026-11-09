@@ -6,8 +6,8 @@
 
 ## 当前焦点
 
-- task-026（done）：TUI 交互式审批弹窗接入、/mode 动态权限与 /sandbox 沙箱开关。已打通人机交互审批弹窗与斜杠热切换命令，并通过全量测试。
-- task-001 ~ task-026 现已全部完成并测试通过。
+- task-001 ~ task-028 现已全部完成并测试通过。
+- 下一步：调研并施工 task-029（多模态双篮子架构：UI 附件解耦、Codex 风格元数据包络与直发大模型）。
 
 ## 任务索引
 
@@ -37,6 +37,9 @@
 - [task-024](docs/tasks/task-024.md) | done | 修复 TUI 历史会话结构化 Content 解析与完整内容恢复
 - [task-025](docs/tasks/task-025.md) | done | 多模态基础：MediaStore 资产管理与 Responses API 图片音频交互
 - [task-026](docs/tasks/task-026.md) | done | TUI 交互式审批弹窗接入、/mode 动态权限与 /sandbox 沙箱开关
+- [task-027](docs/tasks/task-027.md) | done | 支持 Agent 自主读取本地多模态文件与 Tool Result 视觉回传
+- [task-028](docs/tasks/task-028.md) | done | 全面重构权限系统：全工具统一模式匹配、全局沙箱屏障与优雅解耦
+- [task-029](docs/tasks/task-029.md) | todo | 多模态双篮子架构：UI 附件解耦、Codex 风格元数据包络与直发大模型
 
 ## 路线图（尚未建卡）
 
@@ -58,4 +61,5 @@
 - 以后再做：实时显示工具参数
 - 以后再做：插话持久化（排队中的插话在重启后恢复）
 - 以后再做：多模型与多存储的适配器解耦（六边形架构/中间层抽象，待出现第二个真实 SDK 或存储需求时再实施，遵循三次法则）
+- 以后再做：我记得Response API支持什么tool 并行？这个需要调研了解一下。
 - 可能会做的：自进化机制，比如context管理和记忆系统（比如压缩机制、记忆提取、管理或者检索机制等）的自进化（我意思是直接改变程序代码）。

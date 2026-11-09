@@ -371,12 +371,16 @@ class ToolCallCard(Static):
             classes="chat-card tool-card",
         )
 
-    def _format(self, name: str, args: str, res: str | None) -> str:
+    def _format(self, name: str, args: str, res: Any | None) -> str:
         body = f"[bold #93c5fd]🛠️ 工具 · {name}[/bold #93c5fd]"
         if args and args != "{}":
             body += f"\n[dim #94a3b8]↳ 参数: {args}[/dim #94a3b8]"
         if res is not None:
-            preview = res[:200] + ("..." if len(res) > 200 else "")
+            if isinstance(res, (list, dict)):
+                res_text = extract_text_content(res)
+            else:
+                res_text = str(res)
+            preview = res_text[:200] + ("..." if len(res_text) > 200 else "")
             body += f"\n[dim #86efac]↳ 结果: {preview}[/dim #86efac]"
         return body
 
@@ -417,7 +421,7 @@ class ApprovalModal(ModalScreen[str]):
 
     BINDINGS = [
         Binding("y", "allow_once", "允许本次", show=True),
-        Binding("a", "remember_session", "记住命令", show=True),
+        Binding("a", "remember_session", "记住授权", show=True),
         Binding("n", "deny", "拒绝", show=True),
         Binding("escape", "deny", "取消", show=False),
     ]
@@ -425,16 +429,26 @@ class ApprovalModal(ModalScreen[str]):
     def __init__(self, command: str) -> None:
         super().__init__()
         self.command = command
+        self.is_file_op = command.startswith(("read_file ", "write_file ", "edit_file "))
 
     def compose(self) -> ComposeResult:
         with Vertical(id="approval-dialog"):
-            yield Label("⚠️  工具执行安全审批申请", id="approval-title")
-            yield Static("PalBot 请求在终端执行以下命令，请核对：", id="approval-subtitle")
-            yield Static(self.command, id="approval-cmd-box")
-            with Horizontal(id="approval-actions-row"):
-                yield Button("允许本次 [y]", variant="success", id="btn-allow-once")
-                yield Button("记住此类 [a]", variant="primary", id="btn-remember")
-                yield Button("拒绝执行 [n]", variant="error", id="btn-deny")
+            if self.is_file_op:
+                yield Label("⚠️  文件访问安全审批申请", id="approval-title")
+                yield Static("PalBot 正在申请访问以下外部文件，请核对：", id="approval-subtitle")
+                yield Static(self.command, id="approval-cmd-box")
+                with Horizontal(id="approval-actions-row"):
+                    yield Button("允许本次 [y]", variant="success", id="btn-allow-once")
+                    yield Button("记住目录 [a]", variant="primary", id="btn-remember")
+                    yield Button("拒绝执行 [n]", variant="error", id="btn-deny")
+            else:
+                yield Label("⚠️  工具执行安全审批申请", id="approval-title")
+                yield Static("PalBot 请求在终端执行以下命令，请核对：", id="approval-subtitle")
+                yield Static(self.command, id="approval-cmd-box")
+                with Horizontal(id="approval-actions-row"):
+                    yield Button("允许本次 [y]", variant="success", id="btn-allow-once")
+                    yield Button("记住此类 [a]", variant="primary", id="btn-remember")
+                    yield Button("拒绝执行 [n]", variant="error", id="btn-deny")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn-allow-once":
@@ -513,19 +527,30 @@ class PalBotApp(App):
         if action == "allow_once":
             return True
         elif action == "remember_session":
-            first_word = command.strip().split()[0] if command.strip() else ""
-            if first_word and get_approval_memory is not None:
-                get_approval_memory().remember(f"{first_word} *")
+            if get_approval_memory is not None:
+                if command.startswith(("read_file ", "write_file ", "edit_file ")):
+                    parts = command.strip().split(maxsplit=1)
+                    if len(parts) > 1:
+                        get_approval_memory().remember_directory(parts[1])
+                else:
+                    from palbot.security import extract_command_prefix
+
+                    prefix = extract_command_prefix(command)
+                    get_approval_memory().remember_command(prefix)
             return True
         else:
             return False
 
-    def _refresh_default_status(self) -> None:
+    def _status_mode_tag(self) -> str:
         mode = get_permission_mode() if get_permission_mode is not None else "default"
         is_sb = bool(is_sandbox_terminal_enabled and is_sandbox_terminal_enabled())
         sb = "沙箱:开" if is_sb else "沙箱:关"
+        return f"[{mode} · {sb}]"
+
+    def _refresh_default_status(self) -> None:
+        tag = self._status_mode_tag()
         status_line = (
-            f"[dim]● 就绪 | [{mode} · {sb}] | "
+            f"[dim]● 就绪 | {tag} | "
             f"/mode /sandbox · Enter 发送 · ↑/↓ 历史 · Ctrl+C 中断[/dim]"
         )
         self._update_status_bar(status_line)
@@ -900,8 +925,9 @@ class PalBotApp(App):
         scroll.mount(CacheStatsCard(cached, total))
         scroll.scroll_end(animate=False)
         pct = f"{(cached / total * 100):.1f}%" if total > 0 else "0.0%"
+        tag = self._status_mode_tag()
         status_line = (
-            f"[dim]● 就绪 | 缓存: {cached}/{total} tokens ({pct}) | "
+            f"[dim]● 就绪 | {tag} | 缓存: {cached}/{total} tokens ({pct}) | "
             f"Enter 发送 · ↑/↓ 历史 · Ctrl+C 中断[/dim]"
         )
         self._update_status_bar(status_line)
@@ -940,10 +966,13 @@ class PalBotApp(App):
                     if self._last_total_tokens > 0
                     else "0.0%"
                 )
-                self._update_status_bar(
-                    f"[dim]● 就绪 | 缓存: {self._last_cached_tokens}/{self._last_total_tokens} "
-                    f"tokens ({pct}) | Enter 发送 · ↑/↓ 历史 · Ctrl+C 中断[/dim]"
+                tag = self._status_mode_tag()
+                status_text = (
+                    f"[dim]● 就绪 | {tag} | "
+                    f"缓存: {self._last_cached_tokens}/{self._last_total_tokens} tokens ({pct}) | "
+                    f"Enter 发送 · ↑/↓ 历史 · Ctrl+C 中断[/dim]"
                 )
+                self._update_status_bar(status_text)
             else:
                 self._refresh_default_status()
 

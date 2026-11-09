@@ -10,13 +10,14 @@ import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from palbot.sandbox import is_seatbelt_available, wrap_seatbelt
 from palbot.security import (
     ApprovalMemory,
     CommandClassifier,
     PermissionEffect,
-    validate_workspace_path,
+    ToolPolicyEvaluator,
 )
 
 MAX_OUTPUT_CHARS = 10_000  # 工具输出太长会撑爆上下文，超过就截断
@@ -91,27 +92,135 @@ def get_command_classifier() -> CommandClassifier:
 # 路径安全检查与文件工具
 # ---------------------------------------------------------------------------
 
-def safe_path(path: str, workspace_dir: Path | None = None) -> Path:
-    """把路径限制在指定工作区沙箱内，并校验敏感文件访问权限。"""
+def safe_path(
+    path: str,
+    action: str = "read_file",
+    workspace_dir: Path | None = None,
+) -> Path:
+    """校验路径合法性，受物理沙箱与全工具统一权限模式约束。"""
     workdir = (workspace_dir or get_workspace()).resolve()
-    try:
-        return validate_workspace_path(path, workdir)
-    except PermissionError as e:
-        raise ToolPermissionError(str(e)) from e
+    target = Path(path).expanduser()
+    if not target.is_absolute():
+        target = workdir / target
+    resolved = target.resolve()
+
+    # 1. 物理沙箱屏障：若开启沙箱，严格将全工具文件操作限制在工作区内
+    if is_sandbox_terminal_enabled() and not resolved.is_relative_to(workdir):
+        raise ToolPermissionError(f"沙箱拦截：物理沙箱已开启，禁止访问工作区外部路径：{resolved}")
+
+    # 2. 统一权限策略判定 (Mode + Policy)
+    evaluator = ToolPolicyEvaluator(
+        mode=_PERMISSION_MODE,
+        workspace=workdir,
+        memory=_APPROVAL_MEMORY,
+    )
+    verdict = evaluator.evaluate(action, str(resolved))
+
+    if verdict == PermissionEffect.DENY:
+        raise ToolPermissionError(f"权限拒绝：禁止访问敏感凭证或受保护文件：{resolved.name}")
+    elif verdict == PermissionEffect.ASK:
+        handler = get_approval_handler()
+        if handler is not None:
+            prompt = f"{action} {resolved}"
+            if not handler(prompt):
+                raise ToolPermissionError("权限拒绝：用户拒绝了该文件操作")
+        else:
+            raise ToolPermissionError("权限拦截：操作需要用户审批，当前处于未授权状态")
+
+    return resolved
 
 
-def truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+SUPPORTED_IMAGE_EXTS = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".bmp",
+    ".tiff",
+    ".heic",
+    ".heif",
+)
+SUPPORTED_AUDIO_EXTS = (
+    ".wav",
+    ".mp3",
+    ".m4a",
+    ".aac",
+    ".caf",
+    ".ogg",
+    ".flac",
+)
+
+
+def truncate(text: Any, limit: int = MAX_OUTPUT_CHARS) -> Any:
+    if not isinstance(text, str):
+        return text
     if len(text) <= limit:
         return text
     return text[:limit] + f"\n...[已截断，共 {len(text)} 字符]"
 
 
-def read_file(path: str) -> str:
-    return safe_path(path).read_text(encoding="utf-8")
+def read_file(path: str) -> str | list[dict[str, Any]]:
+    full = safe_path(path, action="read_file")
+    if not full.is_file():
+        raise FileNotFoundError(f"文件不存在: {path}")
+
+    ext = full.suffix.lower()
+    if ext in SUPPORTED_IMAGE_EXTS:
+        from palbot.media import MediaStore
+
+        store = MediaStore()
+        ref = store.save_file(full)
+        dim = f"{ref['width']}x{ref['height']}" if ref.get("width") else "未知尺寸"
+        size_kb = ref["size_bytes"] // 1024
+        return [
+            {
+                "type": "input_text",
+                "text": f"已成功读取图片文件 {full.name}（尺寸: {dim}, 大小: {size_kb}KB）",
+            },
+            {
+                "type": "input_image",
+                "media_id": ref["media_id"],
+                "file_name": ref["file_name"],
+                "mime_type": ref["mime_type"],
+                "size_bytes": ref["size_bytes"],
+                "width": ref.get("width"),
+                "height": ref.get("height"),
+                "detail": "auto",
+            },
+        ]
+
+    if ext in SUPPORTED_AUDIO_EXTS:
+        from palbot.media import MediaStore
+
+        store = MediaStore()
+        ref = store.save_file(full)
+        size_kb = ref["size_bytes"] // 1024
+        return [
+            {
+                "type": "input_text",
+                "text": (
+                    f"已成功读取音频文件 {full.name}（大小: {size_kb}KB, "
+                    f"格式: {ref['mime_type']}）"
+                ),
+            },
+            {
+                "type": "input_audio",
+                "media_id": ref["media_id"],
+                "file_name": ref["file_name"],
+                "mime_type": ref["mime_type"],
+                "size_bytes": ref["size_bytes"],
+            },
+        ]
+
+    try:
+        return full.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return full.read_text(encoding="utf-8", errors="replace")
 
 
 def write_file(path: str, content: str) -> str:
-    full = safe_path(path)
+    full = safe_path(path, action="write_file")
     full.parent.mkdir(parents=True, exist_ok=True)
     full.write_text(content, encoding="utf-8")
     return f"已写入 {path}（{len(content)} 字符）"
@@ -120,7 +229,7 @@ def write_file(path: str, content: str) -> str:
 def edit_file(path: str, old_text: str, new_text: str) -> str:
     if not old_text:
         raise ValueError("old_text 不能为空")
-    full = safe_path(path)
+    full = safe_path(path, action="edit_file")
     content = full.read_text(encoding="utf-8")
     count = content.count(old_text)
     if count == 0:
@@ -238,16 +347,27 @@ def _tool(name: str, description: str, params: dict[str, str]) -> dict:
 
 
 TOOLS = [
-    _tool("read_file", "读取工作目录下的文本文件", {"path": "相对路径"}),
+    _tool(
+        "read_file",
+        (
+            "读取指定路径的文件内容，支持代码/文本文件、"
+            "图片文件（png, jpg, webp 等）与音频文件（wav, mp3, m4a 等）"
+        ),
+        {"path": "文件路径（支持工作区相对路径或系统绝对路径）"},
+    ),
     _tool(
         "write_file",
-        "写入（覆盖）工作目录下的文本文件",
-        {"path": "相对路径", "content": "文件内容"},
+        "写入（覆盖）指定路径的文本文件",
+        {"path": "文件路径（支持工作区相对路径或系统绝对路径）", "content": "文件内容"},
     ),
     _tool(
         "edit_file",
         "替换文件中的指定文本（old_text 必须在文件中唯一出现，修改前建议先 read_file）",
-        {"path": "相对路径", "old_text": "要被替换的原文", "new_text": "替换后的新内容"},
+        {
+            "path": "文件路径（支持工作区相对路径或系统绝对路径）",
+            "old_text": "要被替换的原文",
+            "new_text": "替换后的新内容",
+        },
     ),
     _tool("run_shell", "在工作目录执行 shell 命令，返回退出码和输出", {"command": "要执行的命令"}),
 ]

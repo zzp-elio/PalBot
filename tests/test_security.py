@@ -16,6 +16,9 @@ from palbot.security import (
     ApprovalMemory,
     CommandClassifier,
     PermissionEffect,
+    ToolPolicyEvaluator,
+    extract_command_prefix,
+    has_unquoted_shell_operators,
     is_sensitive_path,
     pattern_to_regex,
     split_commands,
@@ -206,3 +209,101 @@ def test_seatbelt_physical_confinement_on_macos(tmp_path):
 
     set_sandbox_terminal(False)
     set_permission_mode("default")
+
+
+def test_split_commands_quote_aware():
+    # 引号内部的分号与 && 不会被误拆
+    cmd = "python -c \"import sys; print('hello; world'); sys.exit(0)\""
+    parts = split_commands(cmd)
+    assert len(parts) == 1
+    assert parts[0] == cmd
+
+    # 引号外部的分号正常切分
+    cmd2 = "python -c \"print('a')\" ; python -c \"print('b')\""
+    parts2 = split_commands(cmd2)
+    assert len(parts2) == 2
+    assert parts2[0] == "python -c \"print('a')\""
+    assert parts2[1] == "python -c \"print('b')\""
+
+
+def test_has_unquoted_shell_operators():
+    # 引号内部的管道符和分号不应触发操作符判定
+    assert not has_unquoted_shell_operators("grep 'foo | bar' file.txt")
+    assert not has_unquoted_shell_operators("python -c \"x = 1; y = 2\"")
+
+    # 引号外部的管道和连词必须判定为存在操作符
+    assert has_unquoted_shell_operators("cat file | grep text")
+    assert has_unquoted_shell_operators("echo a && echo b")
+    assert has_unquoted_shell_operators("echo a ; echo b")
+    assert has_unquoted_shell_operators("make || echo fail")
+
+
+def test_extract_command_prefix():
+    # 多层子命令规范化
+    assert extract_command_prefix("git status") == "git status *"
+    assert extract_command_prefix("git checkout -b feature") == "git checkout *"
+    assert extract_command_prefix("npm run build") == "npm run *"
+    assert extract_command_prefix("uv run pytest") == "uv run *"
+    assert extract_command_prefix("ls -la /tmp") == "ls *"
+    assert extract_command_prefix("") == "*"
+
+
+def test_jsonl_dataset_not_flagged_sensitive(tmp_path):
+    # .jsonl 不应被误判为敏感凭证，正常业务数据集应被放行
+    dataset_file = tmp_path / "dataset.jsonl"
+    dataset_file.write_text('{"question": "hello"}\n')
+    assert not is_sensitive_path(dataset_file)
+
+
+def test_directory_approval_memory(tmp_path):
+    memory = ApprovalMemory()
+    target_dir = tmp_path / "screenshots"
+    target_dir.mkdir()
+    target_file = target_dir / "shot.png"
+
+    # 初始未记住
+    assert not memory.is_directory_remembered(target_file)
+
+    # 记住该目录
+    memory.remember_directory(target_dir)
+    assert memory.is_directory_remembered(target_file)
+    assert memory.is_directory_remembered(target_dir / "sub" / "deep.png")
+
+    # 清除后失效
+    memory.clear()
+    assert not memory.is_directory_remembered(target_file)
+
+
+def test_tool_policy_evaluator_file_tools(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "notes.txt"
+    outside_file.write_text("outside content")
+
+    evaluator = ToolPolicyEvaluator(mode="default", workspace_dir=ws)
+
+    # default 模式：工作区内读写均允许
+    assert evaluator.evaluate("read_file", str(ws / "demo.txt")) == PermissionEffect.ALLOW
+    assert evaluator.evaluate("write_file", str(ws / "demo.txt")) == PermissionEffect.ALLOW
+
+    # default 模式：工作区外只读允许
+    assert evaluator.evaluate("read_file", str(outside_file)) == PermissionEffect.ALLOW
+
+    # default 模式：工作区外写入需要审批 (ASK)
+    assert evaluator.evaluate("write_file", str(outside_file)) == PermissionEffect.ASK
+
+    # 用户审批记住该目录后，外部写入放行 (ALLOW)
+    evaluator.memory.remember_directory(outside_dir)
+    assert evaluator.evaluate("write_file", str(outside_file)) == PermissionEffect.ALLOW
+
+    # turbo 模式：外部写入默认允许
+    turbo_evaluator = ToolPolicyEvaluator(mode="turbo", workspace_dir=ws)
+    assert turbo_evaluator.evaluate("write_file", str(outside_file)) == PermissionEffect.ALLOW
+
+    # 底线防御 (Safety Floor)：无论 turbo 还是记住，敏感凭证一律 DENY
+    sensitive_file = outside_dir / ".env"
+    assert turbo_evaluator.evaluate("read_file", str(sensitive_file)) == PermissionEffect.DENY
+    assert turbo_evaluator.evaluate("write_file", str(sensitive_file)) == PermissionEffect.DENY
+

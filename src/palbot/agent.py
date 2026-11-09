@@ -3,6 +3,7 @@
 import json
 import time
 from collections.abc import Callable
+from typing import Any
 
 import openai
 
@@ -26,14 +27,17 @@ def interrupted_output(started: bool, elapsed: float | None) -> str:
     return "用户中断，该工具未执行"
 
 
-def run_tool(item) -> str:
+def run_tool(item) -> Any:
     """执行一个 function_call；任何错误都变成文本交还给模型，让它自己调整。"""
     handler = TOOL_HANDLERS.get(item.name)
     if handler is None:
         return f"错误：未知工具 {item.name}"
     try:
         args = json.loads(item.arguments or "{}")
-        return truncate(handler(**args))
+        res = handler(**args)
+        if isinstance(res, str):
+            return truncate(res)
+        return res
     except Exception as e:
         return f"错误：{type(e).__name__}: {e}"
 

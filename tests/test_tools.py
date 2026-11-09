@@ -5,9 +5,13 @@ import pytest
 from palbot.tools import (
     ToolPermissionError,
     edit_file,
+    get_approval_memory,
     read_file,
     run_shell,
     safe_path,
+    set_approval_handler,
+    set_permission_mode,
+    set_sandbox_terminal,
     set_workspace,
     truncate,
     write_file,
@@ -20,32 +24,40 @@ def test_write_then_read(tmp_path, monkeypatch):
     assert read_file("sub/hello.txt") == "hi"
 
 
-def test_path_escape_rejected(tmp_path, monkeypatch):
+def test_path_escape_rejected_under_sandbox(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    # ToolPermissionError 继承 ValueError 与 PermissionError，两者均可捕获
-    with pytest.raises(ValueError):
-        safe_path("../outside.txt")
-    with pytest.raises(PermissionError):
-        safe_path("../outside.txt")
+    set_sandbox_terminal(True)
+    try:
+        # 物理沙箱开启下，越界相对路径必须被拦截
+        with pytest.raises(ValueError):
+            safe_path("../outside.txt")
+        with pytest.raises(PermissionError):
+            safe_path("../outside.txt")
+    finally:
+        set_sandbox_terminal(False)
 
 
 def test_workspace_isolation_with_set_workspace(tmp_path):
     ws = tmp_path / "sandbox"
     ws.mkdir()
     set_workspace(ws)
+    set_sandbox_terminal(True)
 
     outside = tmp_path / "outside.txt"
     outside.write_text("secret")
 
-    # 试图读取沙箱外的绝对路径或越界相对路径
-    with pytest.raises(ToolPermissionError, match="路径越界"):
-        safe_path(str(outside))
-    with pytest.raises(ToolPermissionError, match="路径越界"):
-        read_file("../outside.txt")
+    try:
+        # 物理沙箱开启下，试图读取沙箱外的绝对路径或越界相对路径
+        with pytest.raises(ToolPermissionError, match="沙箱拦截"):
+            safe_path(str(outside))
+        with pytest.raises(ToolPermissionError, match="沙箱拦截"):
+            read_file("../outside.txt")
 
-    # 沙箱内部读写完全正常
-    write_file("inside.txt", "ok")
-    assert read_file("inside.txt") == "ok"
+        # 沙箱内部读写完全正常
+        write_file("inside.txt", "ok")
+        assert read_file("inside.txt") == "ok"
+    finally:
+        set_sandbox_terminal(False)
 
 
 def test_sensitive_files_rejected(tmp_path):
@@ -60,8 +72,6 @@ def test_sensitive_files_rejected(tmp_path):
         ".git/config",
         ".git/HEAD",
         "sub/.git/index",
-        "session.jsonl",
-        "chat.jsonl",
         "id_rsa",
         "id_rsa.pub",
         "id_ed25519",
@@ -77,22 +87,34 @@ def test_sensitive_files_rejected(tmp_path):
             write_file(p, "bad")
 
 
+def test_jsonl_business_files_allowed(tmp_path):
+    set_workspace(tmp_path)
+    # 常规业务 jsonl 数据集不应被误杀
+    res = write_file("dataset.jsonl", '{"name": "test"}')
+    assert "已写入" in res
+    assert read_file("dataset.jsonl") == '{"name": "test"}'
+
+
 def test_symlink_escape_rejected(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
     set_workspace(ws)
+    set_sandbox_terminal(True)
 
     secret_outside = tmp_path / "secret.txt"
     secret_outside.write_text("confidential")
 
-    # 构造指向沙箱外的软链接
-    link_outside = ws / "leak_link"
-    os.symlink(secret_outside, link_outside)
+    try:
+        # 构造指向沙箱外的软链接，在物理沙箱开启下被拦截
+        link_outside = ws / "leak_link"
+        os.symlink(secret_outside, link_outside)
 
-    with pytest.raises(ToolPermissionError, match="路径越界"):
-        read_file("leak_link")
+        with pytest.raises(ToolPermissionError, match="沙箱拦截"):
+            read_file("leak_link")
+    finally:
+        set_sandbox_terminal(False)
 
-    # 构造指向沙箱内 .env 的软链接
+    # 构造指向沙箱内 .env 的软链接，即使沙箱关闭也因敏感凭证被底线拦截
     real_env = ws / ".env"
     real_env.write_text("PALBOT_API_KEY=123")
     link_env = ws / "env_link"
@@ -176,3 +198,75 @@ def test_edit_file_multiple_occurrences_raises(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="出现了 2 次"):
         edit_file("hello.txt", "dup", "replaced")
     assert read_file("hello.txt") == "dup\nline2\ndup"
+
+
+def test_turbo_mode_external_file_access(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    set_workspace(ws)
+    set_sandbox_terminal(False)
+    set_permission_mode("turbo")
+
+    outside_file = tmp_path / "outside.txt"
+    try:
+        # Turbo 模式下外部写与读畅通无阻
+        write_file(str(outside_file), "hello outside world")
+        assert read_file(str(outside_file)) == "hello outside world"
+
+        # 但敏感文件（.env）依然硬性拦截（Safety Floor 绝对底线）
+        bad_env = tmp_path / ".env"
+        with pytest.raises(ToolPermissionError, match="权限拒绝"):
+            read_file(str(bad_env))
+    finally:
+        set_permission_mode("default")
+
+
+def test_default_mode_external_write_requires_approval(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    set_workspace(ws)
+    set_sandbox_terminal(False)
+    set_permission_mode("default")
+    get_approval_memory().clear()
+
+    outside_file = tmp_path / "outside.txt"
+
+    # 无 handler 时写外部文件报错需审批
+    set_approval_handler(None)
+    with pytest.raises(ToolPermissionError, match="需要用户审批"):
+        write_file(str(outside_file), "test")
+
+    # 接入 handler 拒绝
+    set_approval_handler(lambda p: False)
+    with pytest.raises(ToolPermissionError, match="用户拒绝"):
+        write_file(str(outside_file), "test")
+
+    # 接入 handler 允许单次
+    set_approval_handler(lambda p: True)
+    write_file(str(outside_file), "approved once")
+    assert outside_file.read_text() == "approved once"
+
+    # 记住外部目录后免审批
+    outside_file2 = tmp_path / "outside2.txt"
+    set_approval_handler(None)  # 取消 handler
+    get_approval_memory().remember_directory(tmp_path)
+    write_file(str(outside_file2), "remembered folder")
+    assert outside_file2.read_text() == "remembered folder"
+
+    get_approval_memory().clear()
+
+
+def test_default_mode_external_read_allowed(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    set_workspace(ws)
+    set_sandbox_terminal(False)
+    set_permission_mode("default")
+
+    # 读取外部非敏感文件自然放行
+    outside = tmp_path / "screenshot.png"
+    outside.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    result = read_file(str(outside))
+    assert isinstance(result, list)
+    assert any("screenshot.png" in str(item) for item in result)
+

@@ -53,19 +53,28 @@ def main() -> None:
         set_sandbox_terminal(config.sandbox_terminal)
 
     def cli_approval_handler(command: str) -> bool:
-        print(f"\n⚠️  [工具执行安全审批申请]\nPalBot 请求在终端执行以下命令：\n  {command}")
+        is_file = command.startswith(("read_file ", "write_file ", "edit_file "))
+        if is_file:
+            print(f"\n⚠️  [文件访问安全审批申请]\nPalBot 正在申请访问以下外部文件：\n  {command}")
+            prompt = "是否允许访问？ [y] 允许本次 / [a] 本会话记住该目录 / [n] 拒绝 (默认 n): "
+        else:
+            print(f"\n⚠️  [工具执行安全审批申请]\nPalBot 请求在终端执行以下命令：\n  {command}")
+            prompt = "是否允许执行？ [y] 允许本次 / [a] 本会话记住此类命令 / [n] 拒绝 (默认 n): "
         try:
-            choice = (
-                input("是否允许执行？ [y] 允许本次 / [a] 本会话记住 / [n] 拒绝 (默认 n): ")
-                .strip()
-                .lower()
-            )
+            choice = input(prompt).strip().lower()
             if choice == "y":
                 return True
             elif choice == "a":
-                first_word = command.strip().split()[0] if command.strip() else ""
-                if first_word and get_approval_memory is not None:
-                    get_approval_memory().remember(f"{first_word} *")
+                if get_approval_memory is not None:
+                    if is_file:
+                        parts = command.split(maxsplit=1)
+                        if len(parts) > 1:
+                            get_approval_memory().remember_directory(parts[1])
+                    else:
+                        from palbot.security import extract_command_prefix
+
+                        prefix = extract_command_prefix(command)
+                        get_approval_memory().remember_command(prefix)
                 return True
             return False
         except (EOFError, KeyboardInterrupt):
