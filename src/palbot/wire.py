@@ -29,30 +29,143 @@ def make_stale_marker(reason: str = "invalid_encrypted_content") -> dict[str, st
 def _hydrate_content_blocks(
     blocks: list[dict[str, Any]], media_store: MediaStore
 ) -> list[dict[str, Any]]:
-    """对内容块列表进行惰性注水，将本地 media_id 展开为符合 OpenAI 规范的 Data URL。"""
-    hydrated: list[dict[str, Any]] = []
-    for block in blocks:
-        b_type = block.get("type")
+    """对内容块列表进行惰性注水，将本地 media_id 展开为符合 OpenAI 规范的 Data URL。
 
-        # 文本块
-        if b_type in ("input_text", "text"):
-            hydrated.append({
-                "type": "input_text",
-                "text": str(block.get("text", "")),
-            })
-            continue
+    对于带有 envelope: True 的多模态块（Codex 规范），生成 XML 标签包络：
+    <image name="[Image #1]" path="...">
+    input_image
+    </image>
+    并遵从注意力末尾偏置：所有媒体包络置于最前，用户提问文本（input_text）置于最后。
+    """
+    has_envelope = any(
+        isinstance(b, dict) and b.get("envelope")
+        for b in blocks
+    )
 
-        # 图片块
-        if b_type in ("input_image", "image"):
-            # 如果已经存在合规的完整 image_url，直接复用
-            if block.get("image_url") and isinstance(block.get("image_url"), str):
+    if not has_envelope:
+        # 兼容传统无包络的内容块（如工具输出回传等），保持原始顺序与格式
+        hydrated: list[dict[str, Any]] = []
+        for block in blocks:
+            b_type = block.get("type")
+
+            # 文本块
+            if b_type in ("input_text", "text"):
                 hydrated.append({
-                    "type": "input_image",
-                    "image_url": block["image_url"],
-                    "detail": block.get("detail", "auto"),
+                    "type": "input_text",
+                    "text": str(block.get("text", "")),
                 })
                 continue
 
+            # 图片块
+            if b_type in ("input_image", "image"):
+                # 如果已经存在合规的完整 image_url，直接复用
+                if block.get("image_url") and isinstance(block.get("image_url"), str):
+                    hydrated.append({
+                        "type": "input_image",
+                        "image_url": block["image_url"],
+                        "detail": block.get("detail", "auto"),
+                    })
+                    continue
+
+                media_id = block.get("media_id")
+                raw_data = None
+                if media_id:
+                    raw_data = media_store.read_bytes(media_id)
+                elif block.get("file_path"):
+                    p = Path(block["file_path"])
+                    if p.is_file():
+                        raw_data = p.read_bytes()
+
+                if raw_data:
+                    compressed_bytes, mime = media_store.compress_image_if_needed(raw_data)
+                    b64_str = base64.b64encode(compressed_bytes).decode("utf-8")
+                    hydrated.append({
+                        "type": "input_image",
+                        "image_url": f"data:{mime};base64,{b64_str}",
+                        "detail": block.get("detail", "auto"),
+                    })
+                else:
+                    # 优雅降级：文件丢失时不崩溃，替换为占位文本
+                    name = block.get("file_name", "未知图片")
+                    hydrated.append({
+                        "type": "input_text",
+                        "text": f"[图片缺失或无法读取: {name}]",
+                    })
+                continue
+
+            # 其他未识别块，安全透传
+            hydrated.append(block)
+        return hydrated
+
+    # 有 envelope: True 的 Codex 风格包络处理
+    media_envelope_items: list[dict[str, Any]] = []
+    text_items: list[dict[str, Any]] = []
+    other_items: list[dict[str, Any]] = []
+
+    for block in blocks:
+        b_type = block.get("type")
+
+        if b_type in ("input_text", "text"):
+            text_val = str(block.get("text", "")).strip()
+            if text_val:
+                text_items.append({
+                    "type": "input_text",
+                    "text": text_val,
+                })
+            continue
+
+        if b_type in ("input_image", "image"):
+            label = block.get("label", "[Image #1]")
+            path_str = block.get("file_path") or block.get("file_name", "")
+            img_block = None
+
+            if block.get("image_url") and isinstance(block.get("image_url"), str):
+                img_block = {
+                    "type": "input_image",
+                    "image_url": block["image_url"],
+                    "detail": block.get("detail", "auto"),
+                }
+            else:
+                media_id = block.get("media_id")
+                raw_data = None
+                if media_id:
+                    raw_data = media_store.read_bytes(media_id)
+                elif block.get("file_path"):
+                    p = Path(block["file_path"])
+                    if p.is_file():
+                        raw_data = p.read_bytes()
+
+                if raw_data:
+                    compressed_bytes, mime = media_store.compress_image_if_needed(raw_data)
+                    b64_str = base64.b64encode(compressed_bytes).decode("utf-8")
+                    img_block = {
+                        "type": "input_image",
+                        "image_url": f"data:{mime};base64,{b64_str}",
+                        "detail": block.get("detail", "auto"),
+                    }
+                else:
+                    name = block.get("file_name", "未知图片")
+                    other_items.append({
+                        "type": "input_text",
+                        "text": f"[图片缺失或无法读取: {name}]",
+                    })
+                    continue
+
+            # Codex 规范三段式包络
+            media_envelope_items.append({
+                "type": "input_text",
+                "text": f'<image name="{label}" path="{path_str}">',
+            })
+            media_envelope_items.append(img_block)
+            media_envelope_items.append({
+                "type": "input_text",
+                "text": "</image>",
+            })
+            continue
+
+        if b_type in ("input_audio", "audio"):
+            label = block.get("label", "[Audio #1]")
+            path_str = block.get("file_path") or block.get("file_name", "")
             media_id = block.get("media_id")
             raw_data = None
             if media_id:
@@ -63,25 +176,39 @@ def _hydrate_content_blocks(
                     raw_data = p.read_bytes()
 
             if raw_data:
-                compressed_bytes, mime = media_store.compress_image_if_needed(raw_data)
-                b64_str = base64.b64encode(compressed_bytes).decode("utf-8")
-                hydrated.append({
-                    "type": "input_image",
-                    "image_url": f"data:{mime};base64,{b64_str}",
-                    "detail": block.get("detail", "auto"),
+                b64_str = base64.b64encode(raw_data).decode("utf-8")
+                mime = block.get("mime_type", "audio/wav")
+                fmt = "wav" if mime.endswith("wav") else "mp3"
+                aud_block = {
+                    "type": "input_audio",
+                    "data": b64_str,
+                    "format": fmt,
+                    "input_audio": {
+                        "data": b64_str,
+                        "format": fmt,
+                    },
+                }
+                media_envelope_items.append({
+                    "type": "input_text",
+                    "text": f'<audio name="{label}" path="{path_str}">',
+                })
+                media_envelope_items.append(aud_block)
+                media_envelope_items.append({
+                    "type": "input_text",
+                    "text": "</audio>",
                 })
             else:
-                # 优雅降级：文件丢失时不崩溃，替换为占位文本
-                name = block.get("file_name", "未知图片")
-                hydrated.append({
+                name = block.get("file_name", "未知音频")
+                other_items.append({
                     "type": "input_text",
-                    "text": f"[图片缺失或无法读取: {name}]",
+                    "text": f"[音频缺失或无法读取: {name}]",
                 })
             continue
 
-        # 其他未识别块，安全透传
-        hydrated.append(block)
-    return hydrated
+        other_items.append(block)
+
+    # 严格遵从注意力末尾偏置：媒体包络在前，提问文字在最后
+    return media_envelope_items + other_items + text_items
 
 
 def to_wire(item: dict[str, Any], media_store: MediaStore | None = None) -> dict[str, Any]:
@@ -167,7 +294,8 @@ def build_input(
         # 此处自动平滑拆解为规范的 message 项与顶级 input_audio 项。
         content = item.get("content")
         if isinstance(content, list) and any(
-            isinstance(b, dict) and b.get("type") == "input_audio" for b in content
+            isinstance(b, dict) and b.get("type") == "input_audio" and not b.get("envelope")
+            for b in content
         ):
             non_audio_blocks = [
                 b for b in content if isinstance(b, dict) and b.get("type") != "input_audio"

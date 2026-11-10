@@ -1,7 +1,7 @@
 ---
 id: task-029
 title: 多模态双篮子架构：UI 附件解耦、Codex 风格元数据包络与直发大模型
-status: todo
+status: done
 depends_on: [task-025, task-027, task-028]
 created: 2026-11-09
 ---

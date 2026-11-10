@@ -3,10 +3,12 @@
 import json
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import openai
 
+from palbot.media import create_multimodal_message
 from palbot.stream import TurnAssembler
 from palbot.tools import TOOL_HANDLERS, TOOLS, truncate
 from palbot.wire import build_input, make_stale_marker
@@ -205,3 +207,38 @@ def agent_loop(
     limit_notice = "（已达到工具调用轮数上限，本回合停止）"
     on_text(limit_notice, None)
     return limit_notice
+
+
+def step(
+    client,
+    model: str,
+    text: str,
+    history: list[dict[str, Any]],
+    on_item: Callable[[dict[str, Any]], None],
+    on_text: Callable[[str, str | None], None],
+    on_delta: Callable[[str], None],
+    *,
+    cache_key: str,
+    attachments: list[Path | str] | None = None,
+    drain_steer: Callable[[], list[str]] | None = None,
+    on_reasoning_delta: Callable[[str], None] | None = None,
+    on_reasoning_done: Callable[[], None] | None = None,
+    on_usage: Callable[[int, int], None] | None = None,
+) -> str:
+    """执行单个交互回合：组装多模态用户消息，追加至 history 并驱动 agent_loop。"""
+    user_item = create_multimodal_message(text, attachments=attachments)
+    history.append(user_item)
+    on_item(user_item)
+    return agent_loop(
+        client,
+        model,
+        history,
+        on_item,
+        on_text,
+        on_delta,
+        cache_key=cache_key,
+        drain_steer=drain_steer or (lambda: []),
+        on_reasoning_delta=on_reasoning_delta,
+        on_reasoning_done=on_reasoning_done,
+        on_usage=on_usage,
+    )

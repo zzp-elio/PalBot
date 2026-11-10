@@ -39,7 +39,7 @@
 - [task-026](docs/tasks/task-026.md) | done | TUI 交互式审批弹窗接入、/mode 动态权限与 /sandbox 沙箱开关
 - [task-027](docs/tasks/task-027.md) | done | 支持 Agent 自主读取本地多模态文件与 Tool Result 视觉回传
 - [task-028](docs/tasks/task-028.md) | done | 全面重构权限系统：全工具统一模式匹配、全局沙箱屏障与优雅解耦
-- [task-029](docs/tasks/task-029.md) | todo | 多模态双篮子架构：UI 附件解耦、Codex 风格元数据包络与直发大模型
+- [task-029](docs/tasks/task-029.md) | done | 多模态双篮子架构：UI 附件解耦、Codex 风格元数据包络与直发大模型
 
 ## 路线图（尚未建卡）
 

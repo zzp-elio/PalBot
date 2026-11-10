@@ -113,10 +113,10 @@ def test_create_multimodal_message(tmp_path: Path):
     assert msg_img["role"] == "user"
     assert isinstance(msg_img["content"], list)
     assert len(msg_img["content"]) == 2
-    assert msg_img["content"][0] == {"type": "input_text", "text": "请识别这张头像"}
-    assert msg_img["content"][1]["type"] == "input_image"
-    assert msg_img["content"][1]["file_name"] == "avatar.jpg"
-    assert msg_img["content"][1]["detail"] == "auto"
+    assert msg_img["content"][0]["type"] == "input_image"
+    assert msg_img["content"][0]["file_name"] == "avatar.jpg"
+    assert msg_img["content"][0]["detail"] == "auto"
+    assert msg_img["content"][1] == {"type": "input_text", "text": "请识别这张头像"}
 
     # 4. 准备一段本地音频
     wav_path = tmp_path / "voice.wav"
@@ -128,34 +128,34 @@ def test_create_multimodal_message(tmp_path: Path):
     msg_audio = create_multimodal_message(f"/audio {wav_path} 这是我录的声音", media_store=store)
     assert msg_audio["role"] == "user"
     assert len(msg_audio["content"]) == 2
-    assert msg_audio["content"][0] == {"type": "input_text", "text": "这是我录的声音"}
-    assert msg_audio["content"][1]["type"] == "input_audio"
-    assert msg_audio["content"][1]["file_name"] == "voice.wav"
+    assert msg_audio["content"][0]["type"] == "input_audio"
+    assert msg_audio["content"][0]["file_name"] == "voice.wav"
+    assert msg_audio["content"][1] == {"type": "input_text", "text": "这是我录的声音"}
 
-    # 6. 隐式路径输入
-    msg_implicit = create_multimodal_message(f"{img_path} 看看这个", media_store=store)
+    # 6. 双篮子附件输入
+    msg_implicit = create_multimodal_message("看看这个", attachments=[img_path], media_store=store)
     assert msg_implicit["role"] == "user"
     assert len(msg_implicit["content"]) == 2
-    assert msg_implicit["content"][0] == {"type": "input_text", "text": "看看这个"}
-    assert msg_implicit["content"][1]["type"] == "input_image"
+    assert msg_implicit["content"][0]["type"] == "input_image"
+    assert msg_implicit["content"][1] == {"type": "input_text", "text": "看看这个"}
 
-    # 7. macOS 终端拖拽截图（单引号包裹且文件名含空格）
+    # 7. 双篮子单附件无附加文字
     screenshot_path = tmp_path / "截屏2026-11-09 21.00.06.png"
     screenshot_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 30)
-    dragged_str = f"'{screenshot_path}'"
-    msg_dragged = create_multimodal_message(dragged_str, media_store=store)
+    msg_dragged = create_multimodal_message("", attachments=[screenshot_path], media_store=store)
     assert msg_dragged["role"] == "user"
     assert len(msg_dragged["content"]) == 1
     assert msg_dragged["content"][0]["type"] == "input_image"
     assert msg_dragged["content"][0]["file_name"] == "截屏2026-11-09 21.00.06.png"
 
-    # 8. 拖拽文件同时伴随提示词
-    dragged_with_prompt = f"'{screenshot_path}' 帮我看下这个截图"
-    msg_dragged_prompt = create_multimodal_message(dragged_with_prompt, media_store=store)
+    # 8. 双篮子附件同时伴随提示词
+    msg_dragged_prompt = create_multimodal_message(
+        "帮我看下这个截图", attachments=[screenshot_path], media_store=store
+    )
     assert msg_dragged_prompt["role"] == "user"
     assert len(msg_dragged_prompt["content"]) == 2
-    assert msg_dragged_prompt["content"][0] == {"type": "input_text", "text": "帮我看下这个截图"}
-    assert msg_dragged_prompt["content"][1]["type"] == "input_image"
+    assert msg_dragged_prompt["content"][0]["type"] == "input_image"
+    assert msg_dragged_prompt["content"][1] == {"type": "input_text", "text": "帮我看下这个截图"}
 
     # 9. /paste 剪贴板获取图片成功
     from unittest.mock import patch
@@ -164,9 +164,9 @@ def test_create_multimodal_message(tmp_path: Path):
         msg_paste = create_multimodal_message("/paste 分析下剪贴板", media_store=store)
         assert msg_paste["role"] == "user"
         assert len(msg_paste["content"]) == 2
-        assert msg_paste["content"][0] == {"type": "input_text", "text": "分析下剪贴板"}
-        assert msg_paste["content"][1]["type"] == "input_image"
-        assert msg_paste["content"][1]["file_name"] == "clipboard.png"
+        assert msg_paste["content"][0]["type"] == "input_image"
+        assert msg_paste["content"][0]["file_name"] == "clipboard.png"
+        assert msg_paste["content"][1] == {"type": "input_text", "text": "分析下剪贴板"}
 
     # 10. /paste 剪贴板为空时抛出友好提示
     with patch("PIL.ImageGrab.grabclipboard", return_value=None):
@@ -180,5 +180,5 @@ def test_create_multimodal_message(tmp_path: Path):
         "截屏2026-11-09 21.00.06.png"
     )
     with pytest.raises(ValueError, match="macOS 正在悬浮预览的临时截屏"):
-        create_multimodal_message(f"'{nsird_path}'", media_store=store)
+        create_multimodal_message("", attachments=[nsird_path], media_store=store)
 

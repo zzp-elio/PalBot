@@ -18,6 +18,14 @@ DEFAULT_MEDIA_DIR = Path.home() / ".palbot" / "media"
 INLINE_IMAGE_BYTE_BUDGET = 1_000_000  # 1MB 软上限（参考 nanobot 与 letta-code）
 MAX_IMAGE_DIMENSION = 1500  # 最大长边限制
 
+SUPPORTED_IMAGE_EXTS = (
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic", ".heif"
+)
+SUPPORTED_AUDIO_EXTS = (
+    ".wav", ".mp3", ".m4a", ".aac", ".caf", ".ogg", ".flac"
+)
+SUPPORTED_MEDIA_EXTS = SUPPORTED_IMAGE_EXTS + SUPPORTED_AUDIO_EXTS
+
 IMAGE_MIME_EXT_MAP = {
     "image/jpeg": ".jpg",
     "image/png": ".png",
@@ -306,109 +314,166 @@ class MediaStore:
 
 
 def create_multimodal_message(
-    text: str, media_store: MediaStore | None = None
+    text: str,
+    attachments: list[Path | str] | None = None,
+    media_store: MediaStore | None = None,
 ) -> dict[str, Any]:
-    """解析用户输入文本，支持终端拖拽文件路径、带引号与空格路径、/image、/audio 等。"""
+    """组装多模态用户消息（双篮子架构）：附件归附件，文本归文本。
+
+    1. 强类型双篮子模式（优先）：显式传入 attachments 与 text，零正则、零切词。
+    2. 显式命令快捷模式：/image <filepath> [prompt], /audio, /paste
+    3. 纯文本模式：无 attachments 且非显式命令，纯文本原样返回。
+    """
     store = media_store or MediaStore()
+
+    # 1. 强类型双篮子模式：调用方（如 TUI/Agent）显式传入了 attachments 附件列表
+    if attachments:
+        prompt_text = text.strip()
+        media_blocks: list[dict[str, Any]] = []
+        img_idx = 0
+        aud_idx = 0
+
+        for att in attachments:
+            cand_str = str(att)
+            p = Path(att).expanduser()
+            if not p.is_file() and isinstance(att, str) and r"\ " in att:
+                p_cand = Path(att.replace(r"\ ", " ")).expanduser()
+                if p_cand.is_file():
+                    p = p_cand
+            if "NSIRD_screencaptureui" in cand_str or "TemporaryItems" in cand_str:
+                desktop_candidate = Path.home() / "Desktop" / p.name
+                if desktop_candidate.is_file():
+                    p = desktop_candidate
+                else:
+                    msg = (
+                        "检测到你拖拽的是 macOS 正在悬浮预览的临时截屏（受系统沙箱保护无法读取）。"
+                        "请等待右下角缩略图收起到桌面后从桌面拖拽，"
+                        "或使用 Cmd+Ctrl+Shift+4 截屏后输入 /paste 粘贴！"
+                    )
+                    raise ValueError(msg)
+            if not p.is_file():
+                raise ValueError(f"指定的附件文件不存在: {att}")
+
+            ref = store.save_file(p)
+            kind = ref.get("kind")
+            if kind == "image":
+                img_idx += 1
+                media_blocks.append({
+                    "type": "input_image",
+                    "media_id": ref["media_id"],
+                    "file_name": ref["file_name"],
+                    "file_path": str(p.resolve() if p.exists() else p),
+                    "mime_type": ref["mime_type"],
+                    "size_bytes": ref["size_bytes"],
+                    "width": ref.get("width"),
+                    "height": ref.get("height"),
+                    "detail": "auto",
+                    "label": f"[Image #{img_idx}]",
+                    "envelope": True,
+                })
+            elif kind == "audio":
+                aud_idx += 1
+                media_blocks.append({
+                    "type": "input_audio",
+                    "media_id": ref["media_id"],
+                    "file_name": ref["file_name"],
+                    "file_path": str(p.resolve() if p.exists() else p),
+                    "mime_type": ref["mime_type"],
+                    "size_bytes": ref["size_bytes"],
+                    "label": f"[Audio #{aud_idx}]",
+                    "envelope": True,
+                })
+            else:
+                raise ValueError(
+                    f"不支持的媒体附件格式: '{p.name}'。"
+                    "仅支持图片格式（PNG, JPEG 等）与音频格式（WAV, MP3 等）。"
+                )
+
+        content: list[dict[str, Any]] = list(media_blocks)
+        if prompt_text:
+            content.append({"type": "input_text", "text": prompt_text})
+        return {"role": "user", "content": content}
+
     stripped = text.strip()
     if not stripped:
         return {"role": "user", "content": text}
 
-    supported_img_exts = (
-        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic", ".heif"
-    )
-    supported_audio_exts = (
-        ".wav", ".mp3", ".m4a", ".aac", ".caf", ".ogg", ".flac"
-    )
-
-    # 1. 使用 shlex 处理带引号、转义空格的终端路径输入
-    tokens: list[str] = []
-    try:
-        import shlex
-        tokens = shlex.split(stripped)
-    except Exception:
-        clean_whole = stripped.strip("'\"")
-        if Path(clean_whole).expanduser().is_file():
-            tokens = [clean_whole]
-        else:
+    # 2. 显式命令快捷模式：/image, /audio, /paste
+    if stripped.startswith(("/image", "/audio", "/paste", "/clip", "/clipboard")):
+        tokens: list[str] = []
+        try:
+            import shlex
+            tokens = shlex.split(stripped)
+        except Exception:
             tokens = stripped.split()
 
-    if not tokens:
-        return {"role": "user", "content": text}
+        if tokens:
+            # 显式命令：/image <filepath> [prompt]
+            if tokens[0] == "/image" and len(tokens) > 1:
+                filepath = tokens[1].strip("'\"")
+                prompt = " ".join(tokens[2:]).strip()
+                p = Path(filepath).expanduser()
+                ref = store.save_file(filepath)
+                content = []
+                content.append({
+                    "type": "input_image",
+                    "media_id": ref["media_id"],
+                    "file_name": ref["file_name"],
+                    "file_path": str(p.resolve() if p.exists() else filepath),
+                    "mime_type": ref["mime_type"],
+                    "size_bytes": ref["size_bytes"],
+                    "width": ref.get("width"),
+                    "height": ref.get("height"),
+                    "detail": "auto",
+                    "label": "[Image #1]",
+                    "envelope": True,
+                })
+                if prompt:
+                    content.append({"type": "input_text", "text": prompt})
+                return {"role": "user", "content": content}
 
-    # 2. 显式命令：/image <filepath> [prompt]
-    if tokens[0] == "/image" and len(tokens) > 1:
-        filepath = tokens[1].strip("'\"")
-        prompt = " ".join(tokens[2:]).strip()
-        ref = store.save_file(filepath)
-        content: list[dict[str, Any]] = []
-        if prompt:
-            content.append({"type": "input_text", "text": prompt})
-        content.append({
-            "type": "input_image",
-            "media_id": ref["media_id"],
-            "file_name": ref["file_name"],
-            "mime_type": ref["mime_type"],
-            "size_bytes": ref["size_bytes"],
-            "width": ref.get("width"),
-            "height": ref.get("height"),
-            "detail": "auto",
-        })
-        return {"role": "user", "content": content}
+            # 显式命令：/audio <filepath> [prompt]
+            if tokens[0] == "/audio" and len(tokens) > 1:
+                filepath = tokens[1].strip("'\"")
+                prompt = " ".join(tokens[2:]).strip()
+                p = Path(filepath).expanduser()
+                ref = store.save_file(filepath)
+                content = []
+                content.append({
+                    "type": "input_audio",
+                    "media_id": ref["media_id"],
+                    "file_name": ref["file_name"],
+                    "file_path": str(p.resolve() if p.exists() else filepath),
+                    "mime_type": ref["mime_type"],
+                    "size_bytes": ref["size_bytes"],
+                    "label": "[Audio #1]",
+                    "envelope": True,
+                })
+                if prompt:
+                    content.append({"type": "input_text", "text": prompt})
+                return {"role": "user", "content": content}
 
-    # 3. 显式命令：/audio <filepath> [prompt]
-    if tokens[0] == "/audio" and len(tokens) > 1:
-        filepath = tokens[1].strip("'\"")
-        prompt = " ".join(tokens[2:]).strip()
-        ref = store.save_file(filepath)
-        content: list[dict[str, Any]] = []
-        if prompt:
-            content.append({"type": "input_text", "text": prompt})
-        content.append({
-            "type": "input_audio",
-            "media_id": ref["media_id"],
-            "file_name": ref["file_name"],
-            "mime_type": ref["mime_type"],
-            "size_bytes": ref["size_bytes"],
-        })
-        return {"role": "user", "content": content}
+            # 显式命令：/paste 或 /clipboard [prompt] 从系统剪贴板读取图片
+            if tokens[0] in ("/paste", "/clip", "/clipboard"):
+                prompt = " ".join(tokens[1:]).strip()
+                from PIL import ImageGrab
 
-    # 4. 显式命令：/paste 或 /clipboard [prompt] 从系统剪贴板读取图片
-    if tokens[0] in ("/paste", "/clip", "/clipboard"):
-        prompt = " ".join(tokens[1:]).strip()
-        from PIL import ImageGrab
+                try:
+                    clip_data = ImageGrab.grabclipboard()
+                except Exception as e:
+                    raise ValueError(f"读取系统剪贴板失败: {e}") from e
 
-        try:
-            clip_data = ImageGrab.grabclipboard()
-        except Exception as e:
-            raise ValueError(f"读取系统剪贴板失败: {e}") from e
+                if clip_data is None:
+                    raise ValueError(
+                        "当前剪贴板中没有图片。请使用 Cmd+Ctrl+Shift+4（Mac）或 "
+                        "Win+Shift+S（Windows）截屏到剪贴板，或复制图片后再使用 /paste 发送。"
+                    )
 
-        if clip_data is None:
-            raise ValueError(
-                "当前剪贴板中没有图片。请使用 Cmd+Ctrl+Shift+4（Mac）或 Win+Shift+S（Windows）"
-                "截屏到剪贴板，或复制图片后再使用 /paste 发送。"
-            )
-
-        clip_blocks: list[dict[str, Any]] = []
-        if isinstance(clip_data, Image.Image):
-            buf = io.BytesIO()
-            clip_data.save(buf, format="PNG")
-            ref = store.save_file(buf.getvalue(), filename="clipboard.png")
-            clip_blocks.append({
-                "type": "input_image",
-                "media_id": ref["media_id"],
-                "file_name": ref["file_name"],
-                "mime_type": ref["mime_type"],
-                "size_bytes": ref["size_bytes"],
-                "width": ref.get("width"),
-                "height": ref.get("height"),
-                "detail": "auto",
-            })
-        elif isinstance(clip_data, list):
-            for item in clip_data:
-                p = Path(item).expanduser()
-                if p.is_file() and p.suffix.lower() in supported_img_exts:
-                    ref = store.save_file(p)
+                clip_blocks: list[dict[str, Any]] = []
+                if isinstance(clip_data, Image.Image):
+                    buf = io.BytesIO()
+                    clip_data.save(buf, format="PNG")
+                    ref = store.save_file(buf.getvalue(), filename="clipboard.png")
                     clip_blocks.append({
                         "type": "input_image",
                         "media_id": ref["media_id"],
@@ -418,88 +483,36 @@ def create_multimodal_message(
                         "width": ref.get("width"),
                         "height": ref.get("height"),
                         "detail": "auto",
+                        "label": "[Image #1]",
+                        "envelope": True,
                     })
+                elif isinstance(clip_data, list):
+                    for idx_c, item in enumerate(clip_data, 1):
+                        p = Path(item).expanduser()
+                        if p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTS:
+                            ref = store.save_file(p)
+                            clip_blocks.append({
+                                "type": "input_image",
+                                "media_id": ref["media_id"],
+                                "file_name": ref["file_name"],
+                                "file_path": str(p.resolve() if p.exists() else p),
+                                "mime_type": ref["mime_type"],
+                                "size_bytes": ref["size_bytes"],
+                                "width": ref.get("width"),
+                                "height": ref.get("height"),
+                                "detail": "auto",
+                                "label": f"[Image #{idx_c}]",
+                                "envelope": True,
+                            })
 
-        if not clip_blocks:
-            raise ValueError("剪贴板中的内容不是支持的图片格式。")
+                if not clip_blocks:
+                    raise ValueError("剪贴板中的内容不是支持的图片格式。")
 
-        content: list[dict[str, Any]] = []
-        if prompt:
-            content.append({"type": "input_text", "text": prompt})
-        content.extend(clip_blocks)
-        return {"role": "user", "content": content}
+                content = list(clip_blocks)
+                if prompt:
+                    content.append({"type": "input_text", "text": prompt})
+                return {"role": "user", "content": content}
 
-    # 5. 终端拖拽输入识别：扫描所有 tokens，找出存在的图片或音频路径
-    text_parts: list[str] = []
-    media_blocks: list[dict[str, Any]] = []
-
-    for t in tokens:
-        candidate = t.strip("'\"")
-        matched = False
-        try:
-            p = Path(candidate).expanduser()
-
-            # 特殊检测：如果是 macOS 悬浮截图预览路径（NSIRD_screencaptureui）
-            if "NSIRD_screencaptureui" in candidate or "TemporaryItems" in candidate:
-                desktop_candidate = Path.home() / "Desktop" / p.name
-                if desktop_candidate.is_file():
-                    p = desktop_candidate
-                    candidate = str(p)
-                else:
-                    msg = (
-                        "检测到你拖拽的是 macOS 正在悬浮预览的临时截屏（受系统沙箱保护无法读取）。"
-                        "请等待右下角缩略图收起到桌面后从桌面拖拽，"
-                        "或使用 Cmd+Ctrl+Shift+4 截屏后输入 /paste 粘贴！"
-                    )
-                    raise ValueError(msg)
-
-            if p.is_file():
-                ext = p.suffix.lower()
-                if ext in supported_img_exts:
-                    ref = store.save_file(p)
-                    media_blocks.append({
-                        "type": "input_image",
-                        "media_id": ref["media_id"],
-                        "file_name": ref["file_name"],
-                        "mime_type": ref["mime_type"],
-                        "size_bytes": ref["size_bytes"],
-                        "width": ref.get("width"),
-                        "height": ref.get("height"),
-                        "detail": "auto",
-                    })
-                    matched = True
-                elif ext in supported_audio_exts:
-                    ref = store.save_file(p)
-                    media_blocks.append({
-                        "type": "input_audio",
-                        "media_id": ref["media_id"],
-                        "file_name": ref["file_name"],
-                        "mime_type": ref["mime_type"],
-                        "size_bytes": ref["size_bytes"],
-                    })
-                    matched = True
-        except PermissionError as err:
-            err_msg = (
-                f"文件读取被操作系统拒绝（权限不足）：{candidate}。"
-                f"若是 macOS 截屏预览，请从桌面拖拽或使用 /paste 发送。"
-            )
-            raise ValueError(err_msg) from err
-        except ValueError:
-            raise
-        except Exception:
-            pass
-
-        if not matched:
-            text_parts.append(t)
-
-    if media_blocks:
-        content = []
-        prompt_text = " ".join(text_parts).strip()
-        if prompt_text:
-            content.append({"type": "input_text", "text": prompt_text})
-        content.extend(media_blocks)
-        return {"role": "user", "content": content}
-
-    # 6. 纯文本输入
+    # 3. 纯文本模式：无 attachments 且非显式命令
     return {"role": "user", "content": text}
 

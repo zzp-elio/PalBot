@@ -33,7 +33,11 @@ from textual.widgets import Button, Input, Label, Static
 from palbot.agent import StreamIncompleteError, agent_loop
 from palbot.config import load_config
 from palbot.input import drain_queue_steer, drain_queued_inputs
-from palbot.media import create_multimodal_message
+from palbot.media import (
+    SUPPORTED_AUDIO_EXTS,
+    SUPPORTED_MEDIA_EXTS,
+    create_multimodal_message,
+)
 from palbot.session import append_items, load_history
 
 try:
@@ -178,6 +182,32 @@ Screen {
     padding: 0 1;
 }
 
+#attachment-tray {
+    height: auto;
+    max-height: 3;
+    padding: 0 1;
+    margin-bottom: 0;
+    align: left middle;
+    display: none;
+}
+
+.attachment-pill {
+    height: 1;
+    min-width: 6;
+    margin-right: 1;
+    margin-top: 0;
+    margin-bottom: 0;
+    background: #1e293b;
+    color: #38bdf8;
+    border: none;
+    padding: 0 1;
+}
+
+.attachment-pill:hover {
+    background: #334155;
+    color: #f87171;
+}
+
 ApprovalModal {
     align: center middle;
     background: rgba(0, 0, 0, 0.7);
@@ -238,11 +268,11 @@ def extract_text_content(content: Any) -> str:
                     fname = part.get("file_name", "图片")
                     dim = f" | {part['width']}x{part['height']}" if part.get("width") else ""
                     size = f" | {part['size_bytes'] // 1024}KB" if part.get("size_bytes") else ""
-                    parts.append(f"\n[bold #f59e0b]🖼️ [图片: {fname}{dim}{size}][/bold #f59e0b]")
+                    parts.append(f"[bold #f59e0b]🖼️ [图片: {fname}{dim}{size}][/bold #f59e0b]\n")
                 elif p_type == "input_audio":
                     fname = part.get("file_name", "音频")
                     size = f" | {part['size_bytes'] // 1024}KB" if part.get("size_bytes") else ""
-                    parts.append(f"\n[bold #10b981]🎵 [音频: {fname}{size}][/bold #10b981]")
+                    parts.append(f"[bold #10b981]🎵 [音频: {fname}{size}][/bold #10b981]\n")
                 else:
                     text = part.get("text")
                     if isinstance(text, str):
@@ -500,6 +530,8 @@ class PalBotApp(App):
         self._current_reasoning_card: ReasoningCard | None = None
         self._last_cached_tokens: int | None = None
         self._last_total_tokens: int | None = None
+        self.pending_attachments: list[Path] = []
+        self._handling_input_change: bool = False
 
         if set_approval_handler is not None:
             set_approval_handler(self._request_tool_approval)
@@ -578,6 +610,7 @@ class PalBotApp(App):
 
         # 3. 底部常驻 Docked Composer 与状态栏
         with Vertical(id="composer-container"):
+            yield Horizontal(id="attachment-tray")
             with Horizontal(id="composer-input-row"):
                 yield Label("❯", id="prompt-symbol")
                 yield HistoryInput(
@@ -630,16 +663,122 @@ class PalBotApp(App):
         inp.focus()
         self._refresh_default_status()
 
+    def _refresh_attachment_tray(self) -> None:
+        """刷新多模态待发附件托盘显示。"""
+        try:
+            tray = self.query_one("#attachment-tray", Horizontal)
+        except Exception:
+            return
+        tray.remove_children()
+        if not self.pending_attachments:
+            tray.styles.display = "none"
+            return
+        tray.styles.display = "block"
+        for p in self.pending_attachments:
+            ext = p.suffix.lower()
+            icon = "🎵" if ext in SUPPORTED_AUDIO_EXTS else "🖼️"
+            btn = Button(
+                f"{icon} {p.name} ✕",
+                classes="attachment-pill",
+            )
+            btn.can_focus = False
+            btn.attachment_path = p
+            tray.mount(btn)
+
+    @on(Button.Pressed, ".attachment-pill")
+    def handle_remove_attachment(self, event: Button.Pressed) -> None:
+        """点击待发附件胶囊卡片上的 ✕ 移除附件。"""
+        target_path = getattr(event.button, "attachment_path", None)
+        if target_path and target_path in self.pending_attachments:
+            self.pending_attachments.remove(target_path)
+            self._refresh_attachment_tray()
+            self.query_one("#prompt-input").focus()
+
     @on(Input.Submitted, "#prompt-input")
     async def handle_input_submitted(self, event: Input.Submitted) -> None:
-        text = event.value.strip()
-        if not text:
-            return
-
-        inp = self.query_one("#prompt-input", HistoryInput)
-        inp.record_history(text)
+        raw_text = event.value.strip()
         event.input.value = ""
         scroll = self.query_one("#chat-scroll", VerticalScroll)
+
+        # 1. 纯路径直接回车：将文件放入待发附件托盘（双篮子之附件篮子）
+        cand_path = raw_text.strip("'\" ")
+        try:
+            p = Path(cand_path).expanduser()
+            if not p.is_file() and r"\ " in cand_path:
+                p_cand = Path(cand_path.replace(r"\ ", " ")).expanduser()
+                if p_cand.is_file():
+                    p = p_cand
+            if p.is_file() and p.suffix.lower() in SUPPORTED_MEDIA_EXTS:
+                if p not in self.pending_attachments:
+                    self.pending_attachments.append(p)
+                self._refresh_attachment_tray()
+                icon = "🎵" if p.suffix.lower() in SUPPORTED_AUDIO_EXTS else "🖼️"
+                self._update_status_bar(
+                    f"[#38bdf8]● 已暂存附件: {icon} {p.name}（请输入指令后按 Enter 发送）[/#38bdf8]"
+                )
+                return
+        except Exception:
+            pass
+
+        # 1.1 多文件同时拖拽（Finder 一次性拖入多个媒体文件）
+        try:
+            import shlex
+            tokens = shlex.split(raw_text)
+            if len(tokens) > 1:
+                cand_paths: list[Path] = []
+                for t in tokens:
+                    tp = Path(t).expanduser()
+                    if not tp.is_file() and r"\ " in t:
+                        tp_cand = Path(t.replace(r"\ ", " ")).expanduser()
+                        if tp_cand.is_file():
+                            tp = tp_cand
+                    if tp.is_file() and tp.suffix.lower() in SUPPORTED_MEDIA_EXTS:
+                        cand_paths.append(tp)
+                    else:
+                        break
+                if len(cand_paths) == len(tokens):
+                    for cp in cand_paths:
+                        if cp not in self.pending_attachments:
+                            self.pending_attachments.append(cp)
+                    self._refresh_attachment_tray()
+                    n = len(cand_paths)
+                    self._update_status_bar(
+                        f"[#38bdf8]● 已暂存 {n} 个附件（输入指令后按 Enter 发送）[/#38bdf8]"
+                    )
+                    return
+        except Exception:
+            pass
+
+        # 2. /image 或 /attach 命令（无附加提问时仅作为附件暂存）
+        if raw_text.startswith(("/image ", "/attach ", "/audio ")):
+            parts = raw_text.split(maxsplit=2)
+            if len(parts) == 2:
+                raw_arg = parts[1].strip("'\" ")
+                p = Path(raw_arg).expanduser()
+                if not p.is_file() and r"\ " in raw_arg:
+                    p_cand = Path(raw_arg.replace(r"\ ", " ")).expanduser()
+                    if p_cand.is_file():
+                        p = p_cand
+                if p.is_file() and p.suffix.lower() in SUPPORTED_MEDIA_EXTS:
+                    if p not in self.pending_attachments:
+                        self.pending_attachments.append(p)
+                    self._refresh_attachment_tray()
+                    icon = "🎵" if p.suffix.lower() in SUPPORTED_AUDIO_EXTS else "🖼️"
+                    msg = f"[#38bdf8]● 已暂存: {icon} {p.name}（输入指令后按 Enter 发送）[/#38bdf8]"
+                    self._update_status_bar(msg)
+                    return
+
+        attachments = list(self.pending_attachments)
+        self.pending_attachments.clear()
+        self._refresh_attachment_tray()
+
+        if not raw_text and not attachments:
+            return
+
+        text = raw_text
+        inp = self.query_one("#prompt-input", HistoryInput)
+        if text:
+            inp.record_history(text)
 
         # 退出命令快速响应
         if text in ("/exit", "/quit"):
@@ -772,8 +911,9 @@ class PalBotApp(App):
 
         # 1. 若当前 Agent 处于忙碌状态：将输入送入插话队列，界面立即渲染插话反馈
         if self.is_busy:
-            self.input_queue.put(text)
-            await scroll.mount(InterjectionCard(text))
+            interject_text = text if text else (" ".join(p.name for p in attachments))
+            self.input_queue.put(interject_text)
+            await scroll.mount(InterjectionCard(interject_text))
             scroll.scroll_end(animate=True)
             self._update_status_bar(
                 "[bold #c084fc]⚡ 已捕获插话，将在本轮操作收尾处交由模型消化...[/bold #c084fc]"
@@ -782,7 +922,10 @@ class PalBotApp(App):
 
         # 2. 若当前处于空闲状态：开启新回合
         try:
-            user_item = create_multimodal_message(text)
+            if attachments:
+                user_item = create_multimodal_message(text, attachments=attachments)
+            else:
+                user_item = create_multimodal_message(text)
         except ValueError as e:
             # 明确的多模态输入错误（如 macOS 悬浮预览受限、剪贴板无图等）
             await scroll.mount(SystemNoticeCard(str(e)))
