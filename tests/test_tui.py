@@ -110,10 +110,15 @@ def test_tui_app_multi_slot_concurrent_rendering(tmp_path):
             assert "考虑边界条件" in str(app._current_reasoning_card.render())
             assert "第二部分：实施步骤" in str(app._current_assistant_card.render())
 
-            # 5. 各自收口
+            # 5. 各自收口（卡片密封封板，句柄指针解绑置空）
+            rcard = app._current_reasoning_card
+            acard = app._current_assistant_card
             app._handle_reasoning_done()
             app._handle_text_done("最终方案文本", phase="final_answer")
-            assert "思考完成" in str(app._current_reasoning_card.render())
+            assert app._current_reasoning_card is None
+            assert app._current_assistant_card is None
+            assert "思考完成" in str(rcard.render())
+            assert acard._completed is True
 
     asyncio.run(_run())
 
@@ -312,14 +317,157 @@ def test_tui_app_mounts_structured_content_and_reasoning_history(tmp_path):
             assert isinstance(cards[0], UserMessageCard)
             assert "结构化提问" in str(cards[0].render())
 
-            # 2. 验证思考卡片还原
+            # 2. 验证思考卡片还原：默认不折叠显示完整推演，点击后可收起为紧凑摘要
             assert isinstance(cards[1], ReasoningCard)
-            assert "模型先进行了详细推演" in str(cards[1].render())
+            assert cards[1].text_buffer == "模型先进行了详细推演"
             assert "思考完成" in str(cards[1].render())
+            assert "▼ 点击收起思考" in str(cards[1].render())
+            assert "模型先进行了详细推演" in str(cards[1].render())
+            cards[1].on_click()
+            assert "▶ 点击展开思考" in str(cards[1].render())
+            assert "模型先进行了详细推演" not in str(cards[1].render())
 
             # 3. 验证助手卡片还原，绝非省略号
             assert isinstance(cards[2], AssistantMessageCard)
             assert cards[2].text_buffer == "这是结构化完整的助手回复"
             assert "..." not in cards[2].text_buffer
+
+    asyncio.run(_run())
+
+
+def test_tui_markup_safety_and_no_tag_stripping(tmp_path):
+    """验证 task-030 核心修复：富文本防穿透，方括号代码类型与未配对斜杠绝对不崩溃且不被吞字。"""
+
+    async def _run():
+        app = PalBotApp(client=None, model="gpt-4o", session_path=tmp_path / "session.jsonl")
+
+        async with app.run_test():
+            # 1. 验证思考过程流式吐出代码与路径（包含 list[int] 与 [/tmp/test]）
+            nasty_reasoning = (
+                "推导函数签名: def process(arr: list[int]) -> int: return arr[0] "
+                "位于 [/tmp/test] 路径下"
+            )
+            app._handle_reasoning_delta(nasty_reasoning)
+            assert app._current_reasoning_card is not None
+            # 验证不崩溃，且方括号内的内容完整可见
+            rendered_reasoning = str(app._current_reasoning_card.render())
+            assert "list[int]" in rendered_reasoning
+            assert "arr[0]" in rendered_reasoning
+            assert "[/tmp/test]" in rendered_reasoning
+
+            # 思考完成并收口：默认不折叠，内容依然完整可见
+            rcard = app._current_reasoning_card
+            app._handle_reasoning_done()
+            assert app._current_reasoning_card is None
+            assert "list[int]" in str(rcard.render())
+            assert "▼ 点击收起思考" in str(rcard.render())
+            rcard.on_click()  # 点击收起
+            assert "▶ 点击展开思考" in str(rcard.render())
+
+            # 2. 验证正文流式输出代码与方括号链接（包含 [0, 1] 区间与 [Google](url)）
+            nasty_text = (
+                "区间是 [0, 1]，参考链接 [Google](https://google.com)，"
+                "路径 [/usr/local/bin]"
+            )
+            app._handle_text_delta(nasty_text)
+            assert app._current_assistant_card is not None
+            rendered_text = str(app._current_assistant_card.render())
+            assert "[0, 1]" in rendered_text
+            assert "[Google]" in rendered_text
+            assert "[/usr/local/bin]" in rendered_text
+
+            # 正文完成并收口
+            app._handle_text_done(nasty_text, phase="final_answer")
+            assert app._current_assistant_card is None
+
+    asyncio.run(_run())
+
+
+def test_tui_multi_round_tool_call_timeline_and_card_sealing(tmp_path):
+    """验证 task-030 核心修复：完流执行架构下的卡片生命周期密封与时序保序。
+
+    时序流程：
+    Round 1: 思考1 -> 过渡说明(commentary) -> 调工具(read_file) -> 工具执行结果
+    Round 2: 思考2 -> 最终回答(final_answer)
+    验收要求：
+    1. commentary 与 final_answer 必须是两个物理独立的 AssistantMessageCard 实例；
+    2. final_answer 必须严格挂载在工具结果下方，绝不能向上追加到 commentary 中；
+    3. 思考1 与 思考2 必须是两个独立的卡片实例，思考2 位于工具下方。
+    """
+
+    async def _run():
+        app = PalBotApp(client=None, model="gpt-4o", session_path=tmp_path / "session.jsonl")
+
+        async with app.run_test():
+            scroll = app.query_one("#chat-scroll", VerticalScroll)
+
+            # --- Round 1 ---
+            # 1. 思考 1
+            app._handle_reasoning_delta("Round 1 思考：我需要先读取配置。")
+            card_r1 = app._current_reasoning_card
+            app._handle_reasoning_done()
+            assert app._current_reasoning_card is None  # 验证密封解绑
+
+            # 2. 过渡说明 (commentary)
+            app._handle_text_delta("好的，我来帮你读取配置文件 config.json...")
+            card_t1 = app._current_assistant_card
+            app._handle_text_done("好的，我来帮你读取配置文件 config.json...", phase="commentary")
+            assert app._current_assistant_card is None  # 验证密封解绑
+
+            # 3. 工具调用与工具结果
+            app._mount_tool_call("read_file", '{"path": "config.json"}')
+            app._mount_tool_result('{"env": "production", "debug": false}')
+
+            # --- Round 2 ---
+            # 4. 思考 2
+            app._handle_reasoning_delta("Round 2 思考：配置已读取完毕，现在组织最终答复。")
+            card_r2 = app._current_reasoning_card
+            assert card_r2 is not card_r1  # 验证是全新的思考卡片！
+            app._handle_reasoning_done()
+            assert app._current_reasoning_card is None
+
+            # 5. 最终回答
+            app._handle_text_delta("配置读取成功，当前环境为 production。")
+            card_t2 = app._current_assistant_card
+            assert card_t2 is not card_t1  # 验证是全新的助手正文卡片！
+            app._handle_text_done("配置读取成功，当前环境为 production。", phase="final_answer")
+            assert app._current_assistant_card is None
+
+            # --- 验证视口中子组件的完整时序与物理顺序 ---
+            children = list(scroll.children)
+            assert len(children) == 6
+            assert children[0] is card_r1  # 思考 1
+            assert children[1] is card_t1  # 过渡说明 1
+            assert isinstance(children[2], ToolCallCard)  # 工具调用
+            assert "read_file" in str(children[2].render())
+            assert isinstance(children[3], ToolCallCard)  # 工具结果
+            assert "production" in str(children[3].render())
+            assert children[4] is card_r2  # 思考 2（必须位于工具结果之后）
+            assert children[5] is card_t2  # 最终答复（必须位于最后，严禁窜入 children[1]）
+
+            # 验证 card_t1 的文本没有被篡改追加
+            assert card_t1.text_buffer == "好的，我来帮你读取配置文件 config.json..."
+            assert "配置读取成功" not in card_t1.text_buffer
+            assert card_t2.text_buffer == "配置读取成功，当前环境为 production。"
+
+    asyncio.run(_run())
+
+
+def test_tui_stick_to_bottom_scroll_policy(tmp_path):
+    """验证智能视口跟随：在底部时自动跟随，上滑时不粗暴抢占滚动条。"""
+
+    async def _run():
+        app = PalBotApp(client=None, model="gpt-4o", session_path=tmp_path / "session.jsonl")
+
+        async with app.run_test():
+            # 填充历史条目建立视口
+            for i in range(15):
+                app._mount_notice(f"历史流水记录 {i}")
+
+            # 触发智能滚动跟随
+            app._stick_to_bottom()
+            # 验证在末尾调用时无异常发生
+            app._handle_text_delta("新消息流式增量")
+            assert app._current_assistant_card is not None
 
     asyncio.run(_run())

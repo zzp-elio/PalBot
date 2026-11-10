@@ -40,6 +40,7 @@
 - [task-027](docs/tasks/task-027.md) | done | 支持 Agent 自主读取本地多模态文件与 Tool Result 视觉回传
 - [task-028](docs/tasks/task-028.md) | done | 全面重构权限系统：全工具统一模式匹配、全局沙箱屏障与优雅解耦
 - [task-029](docs/tasks/task-029.md) | done | 多模态双篮子架构：UI 附件解耦、Codex 风格元数据包络与直发大模型
+- [task-030](docs/tasks/task-030.md) | done | TUI 渲染引擎重构：卡片生命周期密封、富文本防穿透与流式解耦优化
 
 ## 路线图（尚未建卡）
 

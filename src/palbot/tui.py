@@ -15,6 +15,7 @@ import hashlib
 import os
 import queue
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 from rich.console import Group
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.text import Text
 from textual import events, on, work
 from textual.app import App, ComposeResult
@@ -335,8 +337,9 @@ class UserMessageCard(Static):
     """用户输入消息卡片。"""
 
     def __init__(self, content: str) -> None:
-        body = f"[bold #38bdf8]❯ 你[/bold #38bdf8]\n{content}"
-        super().__init__(body, classes="chat-card user-card")
+        header = Text.from_markup("[bold #38bdf8]❯ 你[/bold #38bdf8]\n")
+        body = Text(content)
+        super().__init__(Text.assemble(header, body), classes="chat-card user-card")
 
 
 PALBOT_BADGE = (
@@ -350,22 +353,39 @@ class AssistantMessageCard(Static):
 
     def __init__(self, initial_text: str = "") -> None:
         self.text_buffer = initial_text
-        body = self.text_buffer if self.text_buffer else "..."
-        super().__init__(f"{PALBOT_BADGE}\n{body}", classes="chat-card assistant-card")
+        self._completed = False
+        self._last_paint_time: float = 0.0
+        super().__init__("", classes="chat-card assistant-card")
+        self._render_view()
+
+    def _render_view(self) -> None:
+        header = Text.from_markup(f"{PALBOT_BADGE}\n")
+        if self._completed:
+            if self.text_buffer.strip():
+                try:
+                    self.update(Group(header, Markdown(self.text_buffer)))
+                except Exception:
+                    body = Text(self.text_buffer)
+                    self.update(Text.assemble(header, body))
+            else:
+                self.update(Text.assemble(header, Text("...")))
+        else:
+            body = Text(self.text_buffer if self.text_buffer else "...")
+            self.update(Text.assemble(header, body))
 
     def append_delta(self, delta: str) -> None:
         self.text_buffer += delta
-        self.update(f"{PALBOT_BADGE}\n{self.text_buffer}")
+        now = time.monotonic()
+        # 首个 token、较长文本块或时间间隔达到 30ms（约 30 FPS）时刷新重绘
+        if len(delta) > 5 or (now - self._last_paint_time >= 0.03):
+            self._last_paint_time = now
+            self._render_view()
 
     def mark_completed(self, final_text: str | None = None) -> None:
         if final_text is not None:
             self.text_buffer = final_text
-        if self.text_buffer.strip():
-            try:
-                header = Text.from_markup(f"{PALBOT_BADGE}\n")
-                self.update(Group(header, Markdown(self.text_buffer)))
-            except Exception:
-                self.update(f"{PALBOT_BADGE}\n{self.text_buffer}")
+        self._completed = True
+        self._render_view()
 
 
 class ReasoningCard(Static):
@@ -373,23 +393,49 @@ class ReasoningCard(Static):
 
     def __init__(self, initial_text: str = "") -> None:
         self.text_buffer = initial_text
-        super().__init__(self._format_body(False), classes="chat-card reasoning-card")
+        self._completed = False
+        self._expanded = True  # 默认不折叠，保持完整思考过程可见
+        self._last_paint_time: float = 0.0
+        super().__init__("", classes="chat-card reasoning-card")
+        self._render_view()
 
-    def _format_body(self, completed: bool) -> str:
-        tag = (
-            "[dim #fbbf24]⚡ 推理思考完成[/dim #fbbf24]"
-            if completed
-            else "[bold #fbbf24]⚡ 正在推理思考...[/bold #fbbf24]"
-        )
-        content = self.text_buffer or "[dim]正在分析推演中...[/dim]"
-        return f"{tag}\n[dim]{content}[/dim]"
+    def _render_view(self) -> None:
+        if not self._completed:
+            tag = Text.from_markup("[bold #fbbf24]⚡ 正在推理思考...[/bold #fbbf24]\n")
+            body = Text(
+                self.text_buffer if self.text_buffer else "正在分析推演中...",
+                style="dim",
+            )
+            self.update(Text.assemble(tag, body))
+        else:
+            char_count = len(self.text_buffer)
+            expand_hint = "▼ 点击收起思考" if self._expanded else "▶ 点击展开思考"
+            tag_markup = (
+                f"[dim #fbbf24]⚡ 推理思考完成 ({char_count} 字 · {expand_hint})[/dim #fbbf24]"
+            )
+            if self._expanded:
+                tag = Text.from_markup(f"{tag_markup}\n")
+                body = Text(self.text_buffer, style="dim")
+                self.update(Text.assemble(tag, body))
+            else:
+                self.update(Text.from_markup(tag_markup))
+
+    def on_click(self) -> None:
+        """点击切换思考过程展开/折叠。"""
+        if self._completed:
+            self._expanded = not self._expanded
+            self._render_view()
 
     def append_delta(self, delta: str) -> None:
         self.text_buffer += delta
-        self.update(self._format_body(False))
+        now = time.monotonic()
+        if len(delta) > 5 or (now - self._last_paint_time >= 0.03):
+            self._last_paint_time = now
+            self._render_view()
 
     def mark_completed(self) -> None:
-        self.update(self._format_body(True))
+        self._completed = True
+        self._render_view()
 
 
 class ToolCallCard(Static):
@@ -402,16 +448,19 @@ class ToolCallCard(Static):
         )
 
     def _format(self, name: str, args: str, res: Any | None) -> str:
-        body = f"[bold #93c5fd]🛠️ 工具 · {name}[/bold #93c5fd]"
+        safe_name = escape(name)
+        body = f"[bold #93c5fd]🛠️ 工具 · {safe_name}[/bold #93c5fd]"
         if args and args != "{}":
-            body += f"\n[dim #94a3b8]↳ 参数: {args}[/dim #94a3b8]"
+            safe_args = escape(args)
+            body += f"\n[dim #94a3b8]↳ 参数: {safe_args}[/dim #94a3b8]"
         if res is not None:
             if isinstance(res, (list, dict)):
                 res_text = extract_text_content(res)
             else:
                 res_text = str(res)
             preview = res_text[:200] + ("..." if len(res_text) > 200 else "")
-            body += f"\n[dim #86efac]↳ 结果: {preview}[/dim #86efac]"
+            safe_preview = escape(preview)
+            body += f"\n[dim #86efac]↳ 结果: {safe_preview}[/dim #86efac]"
         return body
 
 
@@ -419,8 +468,9 @@ class InterjectionCard(Static):
     """插话排队反馈卡片。"""
 
     def __init__(self, content: str) -> None:
+        safe_content = escape(content)
         super().__init__(
-            f"[bold #c084fc]↳ [已排队插话][/bold #c084fc] {content}",
+            f"[bold #c084fc]↳ [已排队插话][/bold #c084fc] {safe_content}",
             classes="chat-card interjection-card",
         )
 
@@ -1016,6 +1066,15 @@ class PalBotApp(App):
 
     # --- UI 线程更新调度器 ---
 
+    def _stick_to_bottom(self) -> None:
+        """智能视口跟随：仅当滚动条在视口底部附近时自动滚到底部，尊重用户向上翻看历史的自由。"""
+        try:
+            scroll = self.query_one("#chat-scroll", VerticalScroll)
+            if scroll.scroll_y >= max(0, scroll.max_scroll_y - 3):
+                scroll.scroll_end(animate=False)
+        except Exception:
+            pass
+
     def _handle_reasoning_delta(self, delta: str) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         if self._current_reasoning_card is None:
@@ -1023,11 +1082,13 @@ class PalBotApp(App):
             scroll.mount(self._current_reasoning_card)
         else:
             self._current_reasoning_card.append_delta(delta)
-        scroll.scroll_end(animate=False)
+        self._stick_to_bottom()
 
     def _handle_reasoning_done(self) -> None:
         if self._current_reasoning_card is not None:
             self._current_reasoning_card.mark_completed()
+            self._current_reasoning_card = None
+        self._stick_to_bottom()
 
     def _handle_text_delta(self, delta: str) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
@@ -1036,7 +1097,7 @@ class PalBotApp(App):
             scroll.mount(self._current_assistant_card)
         else:
             self._current_assistant_card.append_delta(delta)
-        scroll.scroll_end(animate=False)
+        self._stick_to_bottom()
 
     def _handle_text_done(self, text: str, phase: str | None) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
@@ -1044,29 +1105,30 @@ class PalBotApp(App):
             self._current_assistant_card = AssistantMessageCard(text)
             scroll.mount(self._current_assistant_card)
         self._current_assistant_card.mark_completed(text)
-        scroll.scroll_end(animate=False)
+        self._current_assistant_card = None
+        self._stick_to_bottom()
 
     def _mount_tool_call(self, name: str, args: str) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         scroll.mount(ToolCallCard(name, args))
-        scroll.scroll_end(animate=False)
+        self._stick_to_bottom()
 
     def _mount_tool_result(self, result: str) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         scroll.mount(ToolCallCard("执行结果", "", result))
-        scroll.scroll_end(animate=False)
+        self._stick_to_bottom()
 
     def _mount_notice(self, notice: str) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         scroll.mount(SystemNoticeCard(notice))
-        scroll.scroll_end(animate=False)
+        self._stick_to_bottom()
 
     def _handle_usage(self, cached: int, total: int) -> None:
         self._last_cached_tokens = cached
         self._last_total_tokens = total
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         scroll.mount(CacheStatsCard(cached, total))
-        scroll.scroll_end(animate=False)
+        self._stick_to_bottom()
         pct = f"{(cached / total * 100):.1f}%" if total > 0 else "0.0%"
         tag = self._status_mode_tag()
         status_line = (
@@ -1079,8 +1141,12 @@ class PalBotApp(App):
         self.query_one("#status-bar", Label).update(text)
 
     def _on_turn_completed(self) -> None:
-        self._current_assistant_card = None
-        self._current_reasoning_card = None
+        if self._current_assistant_card is not None:
+            self._current_assistant_card.mark_completed()
+            self._current_assistant_card = None
+        if self._current_reasoning_card is not None:
+            self._current_reasoning_card.mark_completed()
+            self._current_reasoning_card = None
         # 检查队列中是否有尚未消化的遗留输入
         queued_lines, _ = drain_queued_inputs(self.input_queue)
         if queued_lines:
