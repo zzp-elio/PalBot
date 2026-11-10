@@ -21,6 +21,23 @@ class StreamIncompleteError(Exception):
     """流未收到 response.completed 就结束（包括收到 failed 或 incomplete）。"""
 
 
+class StreamFailedError(StreamIncompleteError):
+    """流收到明确的失败或截断事件。"""
+
+    def __init__(self, kind: str, code: str | None, message: str) -> None:
+        self.kind = kind
+        self.code = code
+        self.message = message
+        if kind == "incomplete" and code == "max_output_tokens":
+            title = "回复被截断（达到最大输出长度）"
+        elif kind == "incomplete":
+            title = "回复不完整"
+        else:
+            title = "上游模型响应流失败"
+        details = " / ".join(part for part in (kind, code, message) if part)
+        super().__init__(f"{title}：{details}")
+
+
 def interrupted_output(started: bool, elapsed: float | None) -> str:
     """Ctrl+C 打断工具时，给没有结果的调用补的文字。"""
     if started:
@@ -119,16 +136,26 @@ def agent_loop(
         try:
             for event in stream:
                 assembler.feed(event)
+                if assembler.completed or assembler.failure is not None:
+                    break
         except (KeyboardInterrupt, openai.APIError):
             for msg in assembler.settle_interrupt():
                 history.append(msg)
                 on_item(msg)
             raise
+        finally:
+            # 提前遇到终止事件时不再读取后续数据，需及时释放 SDK 的网络连接。
+            close_stream = getattr(stream, "close", None)
+            if callable(close_stream):
+                close_stream()
 
         if not assembler.completed:
             for msg in assembler.settle_interrupt():
                 history.append(msg)
                 on_item(msg)
+            if assembler.failure is not None:
+                failure = assembler.failure
+                raise StreamFailedError(failure.kind, failure.code, failure.message)
             raise StreamIncompleteError("流未收到 response.completed 就结束")
 
         if on_usage is not None:

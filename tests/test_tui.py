@@ -471,3 +471,49 @@ def test_tui_stick_to_bottom_scroll_policy(tmp_path):
             assert app._current_assistant_card is not None
 
     asyncio.run(_run())
+
+
+def test_tui_restores_refusal_from_saved_session(tmp_path):
+    from palbot.session import append_items, load_history
+
+    async def _run():
+        session_file = tmp_path / "session.jsonl"
+        refusal = {
+            "type": "message", "role": "assistant", "status": "completed",
+            "content": [{"type": "refusal", "refusal": "抱歉，不能帮你做这件事。"}],
+        }
+        append_items(session_file, [refusal])
+        restored = load_history(session_file)
+        app = PalBotApp(client=None, model="fake", history=restored, session_path=session_file)
+
+        async with app.run_test():
+            cards = list(app.query_one("#chat-scroll", VerticalScroll).children)
+            assert len(cards) == 1
+            assert isinstance(cards[0], AssistantMessageCard)
+            assert cards[0].text_buffer == "（模型拒绝回答）抱歉，不能帮你做这件事。"
+            assert restored == [refusal]
+
+    asyncio.run(_run())
+
+
+def test_tui_displays_escaped_stream_failure_details(tmp_path, monkeypatch):
+    from palbot.agent import StreamFailedError
+
+    def fail_turn(*args, **kwargs):
+        raise StreamFailedError("failed", "rate_limit_exceeded", "[red]请求太频繁[/red]")
+
+    monkeypatch.setattr("palbot.tui.agent_loop", fail_turn)
+
+    async def _run():
+        app = PalBotApp(client=object(), model="fake", session_path=tmp_path / "session.jsonl")
+        async with app.run_test():
+            app.is_busy = True
+            worker = app.run_agent_turn_worker()
+            await worker.wait()
+            notices = list(app.query(SystemNoticeCard))
+            assert len(notices) == 1
+            notice = str(notices[0].render())
+            assert "rate_limit_exceeded" in notice
+            assert "[red]请求太频繁[/red]" in notice
+
+    asyncio.run(_run())

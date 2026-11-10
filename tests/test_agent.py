@@ -325,6 +325,27 @@ def test_invalid_encrypted_content_retries_and_marks_stale():
     assert types == ["user"]
 
 
+def test_invalid_encrypted_content_twice_retries_only_once():
+    def bad_request():
+        return openai.BadRequestError(
+            "bad", response=httpx2.Response(400, request=httpx2.Request("POST", "https://x")),
+            body={"code": "invalid_encrypted_content", "message": "bad"},
+        )
+
+    client = FakeClient(outputs=[bad_request(), bad_request()])
+    history, saved = [], []
+    with pytest.raises(openai.BadRequestError):
+        agent_loop(
+            client, "fake", history, saved.append, lambda text, phase: None,
+            lambda delta: None, cache_key="k", drain_steer=lambda: [],
+        )
+
+    assert len(client.calls) == 2
+    assert len(saved) == 1
+    assert saved[0]["type"] == "reasoning_stale"
+    assert history == saved
+
+
 def test_new_reasoning_after_stale_marker_included_in_next_input(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     history = [

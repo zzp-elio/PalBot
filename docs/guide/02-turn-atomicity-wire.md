@@ -1,7 +1,7 @@
-# 专题二：通信协议清洗与回合原子性（Wire Protocol & Atomicity）
+# 专题二：通信协议清洗与回合提交边界
 
 > **文档定位**：PalBot 底层线缆协议与请求事务核心解析。  
-> 本文深入剖析：**大模型请求为何频频遭遇 400 拒答**、**中转站跨节点为何导致加密推理密文失效**、**Prompt Cache 命中率为何暴跌归零**，以及 PalBot 如何通过**协议海关清洗（Wire Adapter）**、**墓碑标记自愈（Tombstone）**与**回合级原子事务**化险为夷。  
+> 本文介绍 PalBot 的协议清洗、推理失效标记和回合提交时机。这里的回合级提交不提供磁盘事务。
 > **涉及核心源码**：[`src/palbot/wire.py`](../../src/palbot/wire.py)、[`src/palbot/agent.py`](../../src/palbot/agent.py)。
 
 ---
@@ -150,7 +150,7 @@ OpenAI 提供了提示词缓存（Prompt Caching），能对完全相同的前�
 
 ---
 
-## 3. 如何做到（How）—— 清洗流水线、墓碑自愈与原子落盘
+## 3. 如何做到（How）—— 清洗流水线、墓碑自愈与回合提交
 
 为了彻底根除上述痛点，PalBot 设计了自包含的三重防护网：
 
@@ -164,7 +164,7 @@ flowchart TD
     API --> Success{"请求是否成功?"}
     Success -- "成功 (获得 SSE 流)" --> Stream["TurnAssembler 内存解复用"]
     Stream --> Completed{"收到 response.completed ?"}
-    Completed -- "是" --> AtomicCommit["回合级原子落盘: 一次性写入磁盘"]
+    Completed -- "是" --> AtomicCommit["按顺序逐条提交完成项"]
     Completed -- "异常断流/Ctrl+C" --> Settle["安全清理: 剔除未决工具，仅存合法文本"]
     
     Success -- "抛出 400 BadRequestError" --> CheckCode{"e.code == 'invalid_encrypted_content' ?"}
@@ -277,27 +277,31 @@ create_kwargs = {
 
 ---
 
-### 机制 4：回合级原子提交（Turn Atomicity）
+### 机制 4：回合成功后的提交
 
 在传统的流式处理中，“边收边存”是万恶之源：如果流在接收正文到一半时断网，磁盘上就会存下不完整的脏数据；如果工具参数只收到一半被 Ctrl+C 打断，磁盘上就会留下一条没有 output 的孤儿工具调用。
 
-在 PalBot 中，我们确立了一条铁律：**流式传输期间纯内存，只有在收到 `response.completed` 时才执行回合级原子落盘！**
+在 PalBot 中，收流期间只在内存中装配；收到 `response.completed` 后才按顺序提交完整项，并执行工具。这里的“回合级”指提交时机：`on_item` 逐条追加文件，**不是具有崩溃回滚能力的磁盘原子事务**。
 
 ```python
 # src/palbot/agent.py
 for event in stream:
     assembler.feed(event)  # 仅在内存 slots 中分拣拼装
+    if assembler.completed or assembler.failure is not None:
+        break
 
-# 只有确认收到 completed 事件，且未发生异常退出：
+# 仅确认 completed 后执行以下成功分支：
 for item in assembler.done_items:
     history.append(item)
-    on_item(item)  # 回合原子落盘：整轮产生的所有项按 0, 1, 2 升序一次性写入磁盘！
+    on_item(item)  # 逐条按 output_index 顺序追加
 ```
 
-如果中途被打断（如用户按了 `Ctrl+C`），控制流进入 `assembler.settle_interrupt()`：
-- 彻底丢弃 reasoning（因为思考未闭合且未行动，避免留残破密文）；
-- 丢弃尚未完成的孤儿 `function_call`；
-- 仅将已完成的消息或带 `interrupted: True` 的半截正文安全写入。
+如果流中途被打断、失败或截断，控制流进入 `assembler.settle_interrupt()`：
+- 丢弃全部 reasoning，即使已经收到 done；
+- 丢弃全部尚未执行的 `function_call`，即使已经收到 done；
+- 按槽位顺序保存已完成消息的原快照或带 `interrupted: True` 的半截正文；不执行工具。
+
+`create()` 抛出 `invalid_encrypted_content` 时仍只追加一次标记并重试一次；流内出现该错误时只报错，不追加标记或重试。具体证据见[调研笔记](../research/responses-stream-termination.md)。
 
 ---
 
@@ -311,7 +315,7 @@ for item in assembler.done_items:
 | **推理失效墓碑构造器** | [`src/palbot/wire.py`](../../src/palbot/wire.py) | `make_stale_marker()` | 构造带自解释理由的 `reasoning_stale` 标记字典 |
 | **400 密文失效自愈拦截** | [`src/palbot/agent.py`](../../src/palbot/agent.py) | `except openai.BadRequestError` | 捕获 `invalid_encrypted_content`，追加墓碑并重试 |
 | **Prompt Cache 锁定** | [`src/palbot/cli.py`](../../src/palbot/cli.py)<br>[`src/palbot/agent.py`](../../src/palbot/agent.py) | `cache_key` 参数 | 基于会话路径锁定网关缓存，节省 80% 计费 |
-| **回合级原子落盘** | [`src/palbot/agent.py`](../../src/palbot/agent.py) | `for item in assembler.done_items:` | `completed` 到达后一次性批量写入磁盘 |
+| **回合成功后提交** | [`src/palbot/agent.py`](../../src/palbot/agent.py) | `for item in assembler.done_items:` | `completed` 到达后逐条提交，不提供磁盘事务 |
 
 ---
 
@@ -320,4 +324,4 @@ for item in assembler.done_items:
 一个成熟的 Personal Agent 必须在通信层做到**“外圆内方”**：
 1. **对内（Local Session）**：保持高密度的富状态（保留打断标记、保留思考全貌、保持 Append-Only 只追加不改写）；
 2. **对外（Wire Protocol）**：保持高度的洁癖与自愈力（剥离内部 ID、过滤本地标记、墓碑自愈断臂求生、锁定缓存 Key）；
-3. **事务边界（Turn Atomicity）**：网络流未盖棺定论（`completed`）之前，绝不向磁盘写半个字节，从根本上免疫脏状态。
+3. **提交边界**：成功时等 `completed` 后逐条提交；非成功终止后按规则保存部分正文。实际写盘不是崩溃原子事务。

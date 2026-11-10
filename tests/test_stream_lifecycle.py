@@ -22,7 +22,8 @@ from openai.types.responses import (
     ResponseReasoningItem,
 )
 
-from palbot.agent import StreamIncompleteError, agent_loop
+import palbot.agent as agent_module
+from palbot.agent import StreamFailedError, StreamIncompleteError, agent_loop
 from palbot.stream import TurnAssembler
 from palbot.wire import build_input, make_stale_marker
 
@@ -439,4 +440,200 @@ def test_case_interleaved_deltas_render_sequentially():
     assert len(saved) == 2
     assert saved[0]["id"] == "msg_1"
     assert saved[1]["id"] == "msg_2"
+
+
+@pytest.mark.parametrize("include_added", [True, False])
+def test_reasoning_interrupted_before_done_is_not_saved(include_added):
+    events = []
+    if include_added:
+        events.append(SimpleNamespace(
+            type="response.output_item.added",
+            item=SimpleNamespace(type="reasoning"),
+            output_index=0,
+        ))
+    events.extend([
+        SimpleNamespace(type="response.reasoning_summary_text.delta", delta="思考中"),
+        SimpleNamespace(type="response.reasoning_summary_text.delta", delta="的内容"),
+        KeyboardInterrupt(),
+    ])
+    saved = []
+    history = [{"role": "user", "content": "你好"}]
+
+    with pytest.raises(KeyboardInterrupt):
+        agent_loop(
+            FakeStreamClient([events]), "fake", history, saved.append,
+            lambda text, phase: None, lambda delta: None,
+            cache_key="k", drain_steer=lambda: [],
+        )
+
+    assert saved == []
+    assert len(history) == 1
+
+
+def test_interrupt_sorts_completed_and_partial_messages_by_output_index():
+    assembler = TurnAssembler(on_delta=lambda delta: None, on_text=lambda text, phase: None)
+    message = ResponseOutputMessage(
+        id="msg_done", type="message", role="assistant", status="completed",
+        content=[{"type": "output_text", "text": "后面的完整消息", "annotations": []}],
+    )
+    assembler.feed(delta_ev("前面的半截", output_index=1))
+    assembler.feed(done_ev(message, output_index=2))
+
+    settled = assembler.settle_interrupt()
+
+    assert settled[0] == {
+        "role": "assistant", "content": "前面的半截", "interrupted": True,
+    }
+    assert settled[1] == message.model_dump(exclude_none=True)
+
+
+@pytest.mark.parametrize(
+    ("event", "kind", "code", "message"),
+    [
+        (SimpleNamespace(type="error", code="rate_limit_exceeded", message="请求过快"),
+         "error", "rate_limit_exceeded", "请求过快"),
+        (SimpleNamespace(
+            type="response.failed",
+            response=SimpleNamespace(
+                error=SimpleNamespace(code="server_error", message="上游故障")
+            ),
+        ), "failed", "server_error", "上游故障"),
+        (SimpleNamespace(
+            type="response.incomplete",
+            response=SimpleNamespace(incomplete_details=SimpleNamespace(reason="max_output_tokens")),
+        ), "incomplete", "max_output_tokens", ""),
+    ],
+)
+def test_terminal_failure_preserves_details_and_never_runs_tools(
+    monkeypatch, event, kind, code, message
+):
+    executed = []
+    monkeypatch.setattr(agent_module, "run_tool", lambda call: executed.append(call))
+    call = ResponseFunctionToolCall(
+        type="function_call", call_id="c1", name="read_file", arguments="{}",
+    )
+    events = [done_ev(call, output_index=0), delta_ev("已经收到", output_index=1), event]
+    history = []
+    saved = []
+
+    with pytest.raises(StreamFailedError) as exc_info:
+        agent_loop(
+            FakeStreamClient([events]), "fake", history, saved.append,
+            lambda text, phase: None, lambda delta: None,
+            cache_key="k", drain_steer=lambda: [],
+        )
+
+    error = exc_info.value
+    assert isinstance(error, StreamIncompleteError)
+    assert (error.kind, error.code, error.message) == (kind, code, message)
+    assert code in str(error)
+    if kind == "incomplete":
+        assert "回复被截断（达到最大输出长度）" in str(error)
+    assert executed == []
+    assert saved == [{"role": "assistant", "content": "已经收到", "interrupted": True}]
+    assert history == saved
+
+
+def test_stream_invalid_encrypted_content_does_not_retry_or_mark_stale():
+    client = FakeStreamClient([[
+        SimpleNamespace(type="error", code="invalid_encrypted_content", message="无效密文"),
+    ]])
+    history = []
+    saved = []
+    with pytest.raises(StreamFailedError) as exc_info:
+        agent_loop(
+            client, "fake", history, saved.append, lambda text, phase: None,
+            lambda delta: None, cache_key="k", drain_steer=lambda: [],
+        )
+
+    assert exc_info.value.code == "invalid_encrypted_content"
+    assert len(client.calls) == 1
+    assert history == []
+    assert saved == []
+
+
+def test_completed_breaks_before_later_api_error_and_executes_tools(monkeypatch):
+    call = ResponseFunctionToolCall(
+        type="function_call", call_id="c1", name="read_file", arguments="{}",
+    )
+    answer = ResponseOutputMessage(
+        id="m1", type="message", role="assistant", status="completed",
+        content=[{"type": "output_text", "text": "完成", "annotations": []}],
+    )
+    api_error = openai.APIError(
+        "完成后的连接错误", request=httpx2.Request("POST", "https://example.test"), body=None,
+    )
+    client = FakeStreamClient([
+        [done_ev(call, 0), completed_ev(), api_error],
+        [done_ev(answer, 0), completed_ev()],
+    ])
+    executed = []
+    monkeypatch.setattr(agent_module, "run_tool", lambda item: executed.append(item) or "ok")
+    monkeypatch.setattr(
+        TurnAssembler, "settle_interrupt", lambda self: pytest.fail("成功后不能按中断结算")
+    )
+    saved = []
+
+    reply = agent_loop(
+        client, "fake", [], saved.append, lambda text, phase: None, lambda delta: None,
+        cache_key="k", drain_steer=lambda: [],
+    )
+
+    assert reply == "完成"
+    assert executed == [call]
+    assert [item.get("type") for item in saved] == [
+        "function_call", "function_call_output", "message",
+    ]
+
+
+def test_refusal_is_streamed_and_saved_in_original_format():
+    message = ResponseOutputMessage(
+        id="m1", type="message", role="assistant", status="completed",
+        content=[{"type": "refusal", "refusal": "抱歉"}],
+    )
+    events = [
+        SimpleNamespace(type="response.refusal.delta", output_index=0, delta="抱歉"),
+        done_ev(message, 0), completed_ev(),
+    ]
+    deltas, shown, saved = [], [], []
+    agent_loop(
+        FakeStreamClient([events]), "fake", [], saved.append,
+        lambda text, phase: shown.append(text), deltas.append,
+        cache_key="k", drain_steer=lambda: [],
+    )
+
+    assert deltas == ["抱歉"]
+    assert shown == ["（模型拒绝回答）抱歉"]
+    assert saved[0]["content"] == [{"type": "refusal", "refusal": "抱歉"}]
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_terminal_event_closes_stream(failed):
+    class TrackedStream:
+        def __init__(self):
+            self.closed = False
+
+        def __iter__(self):
+            if failed:
+                yield SimpleNamespace(type="error", code="test", message="失败")
+            else:
+                yield completed_ev()
+
+        def close(self):
+            self.closed = True
+
+    stream = TrackedStream()
+    client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kwargs: stream))
+    if failed:
+        with pytest.raises(StreamFailedError):
+            agent_loop(
+                client, "fake", [], lambda item: None, lambda text, phase: None,
+                lambda delta: None, cache_key="k", drain_steer=lambda: [],
+            )
+    else:
+        agent_loop(
+            client, "fake", [], lambda item: None, lambda text, phase: None,
+            lambda delta: None, cache_key="k", drain_steer=lambda: [],
+        )
+    assert stream.closed
 

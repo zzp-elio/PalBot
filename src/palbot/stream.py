@@ -2,9 +2,8 @@
 
 为什么需要基于 output_index 的槽位隔离（参考 Pi 和 Hermes）：
 1. 在 Responses API 协议规范中，服务端以 output_index（0, 1...）区分推送归属；
-2. 在并行工具调用、或者网络分片缓冲抖动时，不同 output_index 的事件可能交错到达；
-3. 通过在内存中维护 output_index 槽位映射，并于结算时按 output_index 升序排序，
-   能 100% 防御网络乱序与数据交错，保证最终落盘和回传给 API 的顺序与官方协议严格一致。
+2. 不同 output_index 的事件可能交错到达，需要分别保存各项增量；
+3. 在内存中维护 output_index 槽位，结算时按编号排序，避免不同项的文本相互混淆。
 4. 支持对 reasoning summary 流式增量（response.reasoning_summary_text.delta）的解复用，
    实现思考过程的逐字呼吸感流式渲染与平滑过渡。
 纯内存操作，不碰磁盘 I/O。
@@ -13,6 +12,8 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+
+REFUSAL_PREFIX = "（模型拒绝回答）"
 
 
 @dataclass
@@ -24,8 +25,31 @@ class OutputSlot:
     item: dict[str, Any] | None = None
     raw_call: Any = None
     text_buffer: str = ""
+    reasoning_buffer: str = ""
     pending_buffer: str = ""
     rendered: bool = False
+
+
+@dataclass(frozen=True)
+class StreamFailure:
+    """流终止事件中的失败原因。"""
+
+    kind: str
+    code: str | None
+    message: str
+
+
+def _message_text(item: dict[str, Any]) -> str:
+    """从完成快照提取显示文本，保留正文与拒答的顺序。"""
+    parts: list[str] = []
+    for part in item.get("content", []) or []:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "output_text":
+            parts.append(part.get("text") or "")
+        elif part.get("type") == "refusal" and part.get("refusal"):
+            parts.append(f"{REFUSAL_PREFIX}{part['refusal']}")
+    return "".join(parts)
 
 
 class TurnAssembler:
@@ -48,16 +72,17 @@ class TurnAssembler:
         self.slots: dict[int, OutputSlot] = {}
         self.done_items: list[dict[str, Any]] = []
         self.calls: list[Any] = []
-        self.partial_text: str = ""
         self.last_text: str = ""
         self.completed: bool = False
+        self.failure: StreamFailure | None = None
         self.usage_cached_tokens: int = 0
         self.usage_input_tokens: int = 0
         self._active_index: int = 0
         self.active_render_slot: int | None = None
 
     def _get_or_create_slot(
-        self, output_index: int | None, *, is_new_item: bool = False
+        self, output_index: int | None, *, is_new_item: bool = False,
+        item_type: str | None = None,
     ) -> OutputSlot:
         """获取或创建指定 output_index 的插槽。
 
@@ -68,8 +93,12 @@ class TurnAssembler:
         if output_index is not None:
             idx = output_index
         else:
-            if is_new_item and self.slots and self.slots[self._active_index].item is not None:
-                self._active_index = len(self.slots)
+            current = self.slots.get(self._active_index)
+            if is_new_item and current is not None and (
+                current.item is not None
+                or (item_type is not None and current.item_type not in (None, item_type))
+            ):
+                self._active_index = max(self.slots) + 1
             idx = self._active_index
 
         self._active_index = idx
@@ -82,14 +111,29 @@ class TurnAssembler:
         ev_type = getattr(event, "type", None)
         output_index = getattr(event, "output_index", None)
 
-        if ev_type in (
+        if ev_type == "response.output_item.added":
+            item = getattr(event, "item", None)
+            if item is not None:
+                item_type = (
+                    item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+                )
+                slot = self._get_or_create_slot(
+                    output_index, is_new_item=True, item_type=item_type,
+                )
+                slot.item_type = item_type
+
+        elif ev_type in (
             "response.reasoning_summary_text.delta",
             "response.reasoning_text.delta",
         ):
             delta = getattr(event, "delta", "")
             if delta:
-                slot = self._get_or_create_slot(output_index)
-                slot.text_buffer += delta
+                slot = self._get_or_create_slot(
+                    output_index, is_new_item=True, item_type="reasoning",
+                )
+                if slot.item_type is None:
+                    slot.item_type = "reasoning"
+                slot.reasoning_buffer += delta
                 if self.on_reasoning_delta is not None:
                     self.on_reasoning_delta(delta)
 
@@ -97,16 +141,19 @@ class TurnAssembler:
             if self.on_reasoning_delta is not None:
                 self.on_reasoning_delta("\n")
 
-        elif ev_type == "response.output_text.delta":
+        elif ev_type in ("response.output_text.delta", "response.refusal.delta"):
             delta = getattr(event, "delta", "")
             if delta:
-                slot = self._get_or_create_slot(output_index)
+                slot = self._get_or_create_slot(
+                    output_index, is_new_item=True, item_type="message",
+                )
+                if slot.item_type is None:
+                    slot.item_type = "message"
                 slot.text_buffer += delta
                 if self.active_render_slot is None:
                     self.active_render_slot = slot.index
 
                 if slot.index == self.active_render_slot:
-                    self.partial_text += delta
                     self.on_delta(delta)
                 else:
                     # 异槽交错到达：暂存入 pending_buffer 避让屏幕
@@ -124,7 +171,9 @@ class TurnAssembler:
             )
             item_type = getattr(item, "type", None) or item_dict.get("type")
 
-            slot = self._get_or_create_slot(output_index, is_new_item=True)
+            slot = self._get_or_create_slot(
+                output_index, is_new_item=True, item_type=item_type,
+            )
             slot.item_type = item_type
             slot.item = item_dict
 
@@ -150,11 +199,7 @@ class TurnAssembler:
                 self._flush_pending_slots()
 
             elif item_type == "message":
-                text = "".join(
-                    part.get("text") or ""
-                    for part in item_dict.get("content", [])
-                    if isinstance(part, dict) and part.get("type") == "output_text"
-                )
+                text = _message_text(item_dict)
                 if text:
                     self.last_text = text
 
@@ -169,12 +214,31 @@ class TurnAssembler:
                         slot.rendered = True
                         self.on_text(text, item_dict.get("phase"))
                     slot.text_buffer = ""
-                    self.partial_text = ""
                     self.active_render_slot = None
                     self._flush_pending_slots()
                 else:
                     # 异槽先于活跃槽到达 done，推迟到排空时再渲染 on_text
                     pass
+
+        elif ev_type in ("error", "response.failed", "response.incomplete"):
+            if ev_type == "error":
+                self.failure = StreamFailure(
+                    kind="error", code=getattr(event, "code", None),
+                    message=getattr(event, "message", "") or "",
+                )
+            elif ev_type == "response.failed":
+                response = getattr(event, "response", None)
+                error = getattr(response, "error", None)
+                self.failure = StreamFailure(
+                    kind="failed", code=getattr(error, "code", None),
+                    message=getattr(error, "message", "") or "",
+                )
+            else:
+                response = getattr(event, "response", None)
+                details = getattr(response, "incomplete_details", None)
+                self.failure = StreamFailure(
+                    kind="incomplete", code=getattr(details, "reason", None), message="",
+                )
 
         elif ev_type == "response.completed":
             self.completed = True
@@ -212,21 +276,15 @@ class TurnAssembler:
             if slot.pending_buffer:
                 self.active_render_slot = slot.index
                 self.on_delta(slot.pending_buffer)
-                self.partial_text += slot.pending_buffer
                 slot.pending_buffer = ""
 
             if slot.item is not None:
                 if slot.item_type == "message" and not slot.rendered:
-                    text = "".join(
-                        part.get("text") or ""
-                        for part in slot.item.get("content", [])
-                        if isinstance(part, dict) and part.get("type") == "output_text"
-                    )
+                    text = _message_text(slot.item)
                     if text:
                         slot.rendered = True
                         self.on_text(text, slot.item.get("phase"))
                     slot.text_buffer = ""
-                    self.partial_text = ""
                 self.active_render_slot = None
             elif slot.text_buffer:
                 self.active_render_slot = slot.index
@@ -242,18 +300,12 @@ class TurnAssembler:
         4. 保留已完成的 message，以及打断时的未完成消息文本
            （按槽位升序包装为带 interrupted 标记的消息）。
         """
-        sorted_indexes = sorted(self.slots.keys())
-        settled_messages: list[dict[str, Any]] = [
-            self.slots[i].item
-            for i in sorted_indexes
-            if self.slots[i].item is not None and self.slots[i].item_type == "message"
-        ]
-        has_partial = False
-        for i in sorted_indexes:
-            slot = self.slots[i]
-            if slot.item_type == "reasoning":
-                continue
-            if slot.text_buffer and (slot.item is None or slot.item_type != "message"):
+        settled_messages: list[dict[str, Any]] = []
+        for index in sorted(self.slots):
+            slot = self.slots[index]
+            if slot.item_type == "message" and slot.item is not None:
+                settled_messages.append(slot.item)
+            elif slot.item_type in (None, "message") and slot.text_buffer:
                 settled_messages.append(
                     {
                         "role": "assistant",
@@ -261,13 +313,4 @@ class TurnAssembler:
                         "interrupted": True,
                     }
                 )
-                has_partial = True
-        if not has_partial and self.partial_text:
-            settled_messages.append(
-                {
-                    "role": "assistant",
-                    "content": self.partial_text,
-                    "interrupted": True,
-                }
-            )
         return settled_messages

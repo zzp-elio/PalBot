@@ -76,11 +76,11 @@ uv run python scripts/probe_responses_stream.py \
 | 抓包事件序号与类型 | 携带数据与 output_index | 裸跑直出的灾难与痛点 | PalBot `TurnAssembler` 的核心逻辑 |
 |---|---|---|---|
 | **`[000]~[001]`**<br>`response.created`<br>`response.in_progress` | `idx=-`<br>会话与流元数据 | 此时客户端可能误以为没有输出，挂起超时 | 初始化内部状态，保持监听，不触发多余 UI 动作 |
-| **`[002]~[003]`**<br>`output_item.added`<br>`output_item.done` | `idx=0`<br>`type="reasoning"`<br>包含 `summary` 与 `encrypted_content` | **1. 字符粘连**：思考打印完后光标停留在行末，后续正文直接连在思考后面变成一团；<br>**2. 状态污染**：若直接存入 `history`，在没有收到 completed 之前发生中断，磁盘会留下残破密文，下次请求必报 `400 invalid_encrypted_content` | **1. 独立槽位**：分配 `slots[0]` 存放思考项；<br>**2. 终端平滑**：收到 `done` 时触发 `on_reasoning_done()`，**终端强制打印换行**；<br>**3. 纯内存隔离**：此时绝不写盘，等待整流 completed |
+| **`[002]~[003]`**<br>`output_item.added`<br>`output_item.done` | `idx=0`<br>`type="reasoning"`<br>包含 `summary` 与 `encrypted_content` | **1. 字符粘连**：思考打印完后光标停留在行末，后续正文直接连在思考后面变成一团；<br>**2. 状态污染**：若直接存入 `history`，在没有收到 completed 之前发生中断，可能留下不应回传的密文 | **1. 独立槽位**：分配 `slots[0]` 存放思考项；<br>**2. 终端平滑**：收到 `done` 时触发 `on_reasoning_done()`；<br>**3. 纯内存隔离**：此时不写盘，等待终止后结算 |
 | **`[004]~[019]`**<br>`output_item.added`<br>`output_text.delta` | `idx=1`<br>`type="message"`<br>`phase="commentary"`<br>逐字 delta（'简', '要' ...） | **1. 缺少身份前缀**：用户分不清这段话是思考、还是给用户的解释、还是最终答案；<br>**2. 异槽交错灾难**：如果 `idx=1` 和其他槽位交替推字，终端出现“字字交叉打架”乱码 | **1. 槽位缓冲**：放入 `slots[1].text_buffer`；<br>**2. 状态机前缀**：检测到首字，终端打印 `PalBot> ` 前缀并进入打字机流式渲染；<br>**3. 活跃槽位锁**：锁定 `active_render_slot = 1`，排斥异槽干扰 |
 | **`[020]`**<br>`output_item.done` | `idx=1`<br>`status="completed"` | 传统做法此时直接落盘。若后续 `idx=2` 工具流中断，已落盘的正文无法回滚，造成状态脏写 | 固化 `slots[1].item` 权威快照，触发 `on_text()` 换行收尾，**依然只留在内存中，暂不写盘** |
-| **`[021]~[023]`**<br>`output_item.added`<br>`arguments.delta`<br>`output_item.done` | `idx=2`<br>`type="function_call"`<br>`name="read_file"`<br>`args='{"path": "tools.py"}'` | **边收边执行的不可撤销副作用**：若在参数接收一半时发生网络断开或用户 Ctrl+C，已执行的本地命令（如删文件、改代码）无法回滚；且会话中留下没有 output 的悬空调用，下次必报 `400 Missing function call output` | **严禁边收边执行**：仅在 `slots[2]` 中安全拼装参数字符串并反序列化为 `raw_call`；流未收到 completed 前，**绝不调用本地工具** |
-| **`[024]`**<br>`response.completed` | `idx=-`<br>`usage: {input_tokens: ...}` | 裸跑流程缺乏明确的原子事务边界，异常时难以判定哪些项已生效 | **回合级原子提交点（Commit Point）**：<br>1. 按 0, 1, 2 升序一次性将全部完成项追加写入磁盘（`on_item`）；<br>2. 打印缓存命中统计；<br>3. 将完整的 `calls` 交付给本地工具调度器执行 |
+| **`[021]~[023]`**<br>`output_item.added`<br>`arguments.delta`<br>`output_item.done` | `idx=2`<br>`type="function_call"`<br>`name="read_file"`<br>`args='{"path": "tools.py"}'` | **边收边执行的不可撤销副作用**：若在参数接收一半时发生网络断开或用户 Ctrl+C，已执行的本地命令无法回滚 | **不边收边执行**：不累加参数 delta；在 `output_item.done` 保存完整 `raw_call`，只有收到 completed 才允许调用工具 |
+| **`[024]`**<br>`response.completed` | `idx=-`<br>`usage: {input_tokens: ...}` | 需要明确哪些项可以提交、工具何时可以执行 | **回合成功后的提交点**：<br>1. 按 0, 1, 2 升序逐条调用 `on_item` 追加完成项；<br>2. 报告缓存用量；<br>3. 将完整的 `calls` 交付给工具调度器。逐条追加不是磁盘原子事务 |
 
 ---
 
@@ -107,7 +107,7 @@ flowchart TD
         S2_done["slots[2] = OutputSlot(<br/>  index=2,<br/>  item_type='function_call',<br/>  item={'type': 'function_call', 'name': 'read_file', ...},<br/>  raw_call=ResponseFunctionToolCall(...)<br/>)"]
     end
 
-    subgraph Commit["阶段 4：收到 completed 原子提取 ([024])"]
+    subgraph Commit["阶段 4：收到 completed 后提取 ([024])"]
         Extract["sorted_indexes = sorted(self.slots.keys())  # [0, 1, 2]<br/>self.done_items = [slots[0].item, slots[1].item, slots[2].item]<br/>self.calls = [slots[2].raw_call]"]
     end
 
@@ -225,25 +225,10 @@ PalBot> 文件读取完毕，tools.py 包含了工具注册表与核心实现。
 
 任何工业级系统都必须明确：**在各种非正常情况下，系统表现如何？**
 
-### 分支 A：用户在“思考中途”按下 Ctrl+C
-- **发生时机**：在 `[002]` 与 `[003]` 之间，用户按下了 `Ctrl+C`；
-- **底层执行**：Python 主线程捕获 `KeyboardInterrupt`，触发 [`settle_interrupt()`](../../src/palbot/stream.py)：
-  ```python
-  def settle_interrupt(self) -> list[dict[str, Any]]:
-      # 1. 彻底过滤掉 reasoning：因为该思考未闭合，且未产生任何实际行动
-      settled = [
-          self.slots[i].item
-          for i in sorted(self.slots)
-          if self.slots[i].item_type == "message"
-      ]
-      # 2. 如果正文有半截文字，包装为合法消息保留；思考文字绝不进入 partial_text
-      if self.partial_text:
-          settled.append({"role": "assistant", "content": self.partial_text, "interrupted": True})
-      return settled
-  ```
-- **结果保障**：
-  1. 磁盘上**绝对不保存残破的推理项**，100% 避免下一次请求触发 `400 invalid_encrypted_content`；
-  2. 终端打印 `\n（已中断本回合）`，干净回到 `你> ` 提示符。
+### 分支 A：流在思考中途被中断
+- `output_item.added` 确定槽位类型；推理增量进入 `reasoning_buffer`，正文增量进入 `text_buffer`。缺少 added 的推理增量也会把槽位标记为 reasoning。
+- [`settle_interrupt()`](../../src/palbot/stream.py) 按 `output_index` 排序：已完成正文保留 done 快照，未完成正文保留增量并标记 `interrupted`，推理与工具调用全部丢弃。
+- 这描述的是流接收层的结算行为。当前 TUI 的 Ctrl+C **还不会真正停止后台线程**，该交互留给 task-032；不能把这里的结算测试当作 TUI 中断已完成的证据。
 
 ### 分支 B：用户在“中途说明与工具之间”按下 Ctrl+C
 - **发生时机**：在 `[020]` 与 `[023]` 之间（说明正文已收完，工具参数刚吐了一半时）用户打断；
@@ -265,6 +250,12 @@ PalBot> 文件读取完毕，tools.py 包含了工具注册表与核心实现。
     ```
   - **结果保障**：系统优雅降级，绝对不会因为中转站缺失某些微事件而死锁挂起。
 
+### 分支 D：流失败、截断或模型拒答
+
+- `error`、`response.failed`、`response.incomplete` 都停止收流，结算已收到的正文，不执行工具；错误码、消息或截断原因交给调用方显示。没有终止事件的断流也按非成功处理。
+- `response.refusal.delta` 通过正文回调显示；完成快照中的拒答以「（模型拒绝回答）」标识，历史原样保存为 `refusal`，TUI 重新加载时也显示该标识。
+- 流内出现 `invalid_encrypted_content` 不重试；只有 `create()` 抛出该 400 时沿用原有的一次重试。参考实现和验证范围见[调研证据](../research/responses-stream-termination.md)。
+
 ---
 
 ## 6. 源码 1:1 机械锚定表
@@ -280,7 +271,7 @@ PalBot> 文件读取完毕，tools.py 包含了工具注册表与核心实现。
 | **思考结束强制换行** | [`src/palbot/cli.py`](../../src/palbot/cli.py) | `on_reasoning_done` | 负责 `print()` 换行，阻断后续正文粘连 |
 | **正文流式刷屏** | [`src/palbot/cli.py`](../../src/palbot/cli.py) | `on_delta` / `on_text` | 负责终端打印 `PalBot> ` 与正文完成收尾 |
 | **中断丢弃推理与孤儿工具** | [`src/palbot/stream.py`](../../src/palbot/stream.py) | `TurnAssembler.settle_interrupt` | 实现分支 A 与分支 B 的安全自愈 |
-| **回合级原子落盘** | [`src/palbot/agent.py`](../../src/palbot/agent.py) | `agent_loop` 内 `for item in assembler.done_items:` | E8 收到时一次性原子写入磁盘 |
+| **回合成功后提交** | [`src/palbot/agent.py`](../../src/palbot/agent.py) | `agent_loop` 内 `for item in assembler.done_items:` | 收到 completed 后逐条调用写盘回调 |
 
 ---
 
@@ -288,5 +279,5 @@ PalBot> 文件读取完毕，tools.py 包含了工具注册表与核心实现。
 
 一个健壮的 Agent 流式引擎必须遵守三条铁律：
 1. **数据与呈现解耦**：流分拣层（`TurnAssembler`）只管按 `output_index` 在内存中归类分拣；渲染层（`cli.py`）只管在回调触发时打理光标状态机；
-2. **流中纯内存，收盘才写盘**：任何 delta 到达时都绝不写磁盘，唯有收到权威闭合事件（`response.completed`）才批量原子落盘；
-3. **中断必须清洗状态**：打断时坚决剔除思考密文与未决工具，只保留人类已见的正文，保证对话历史的自愈性。
+2. **流中纯内存，终止后结算**：成功时按 done 快照写入；失败或中断时只保留允许的正文。持久化逐条追加，并非磁盘事务；
+3. **中断必须清洗状态**：打断时剔除所有推理与未执行工具调用，保留已收到的正文。

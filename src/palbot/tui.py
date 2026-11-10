@@ -41,6 +41,7 @@ from palbot.media import (
     create_multimodal_message,
 )
 from palbot.session import append_items, load_history
+from palbot.stream import REFUSAL_PREFIX
 
 try:
     from palbot.tools import (
@@ -275,12 +276,19 @@ def extract_text_content(content: Any) -> str:
                     fname = part.get("file_name", "音频")
                     size = f" | {part['size_bytes'] // 1024}KB" if part.get("size_bytes") else ""
                     parts.append(f"[bold #10b981]🎵 [音频: {fname}{size}][/bold #10b981]\n")
+                elif p_type == "refusal":
+                    refusal = part.get("refusal")
+                    if isinstance(refusal, str) and refusal:
+                        parts.append(f"{REFUSAL_PREFIX}{refusal}")
                 else:
                     text = part.get("text")
                     if isinstance(text, str):
                         parts.append(text)
         return "".join(parts).strip()
     if isinstance(content, dict):
+        if content.get("type") == "refusal" and isinstance(content.get("refusal"), str):
+            refusal = content["refusal"]
+            return f"{REFUSAL_PREFIX}{refusal}" if refusal else ""
         text = content.get("text")
         if isinstance(text, str):
             return text
@@ -1056,8 +1064,8 @@ class PalBotApp(App):
                 on_reasoning_done=on_reasoning_done,
                 on_usage=on_usage,
             )
-        except StreamIncompleteError:
-            self.call_from_thread(self._mount_notice, "上游模型响应流异常中断。")
+        except StreamIncompleteError as e:
+            self.call_from_thread(self._mount_notice, escape(str(e)))
         except Exception as e:
             self.call_from_thread(self._mount_notice, f"请求异常：{type(e).__name__}: {e}")
         finally:
