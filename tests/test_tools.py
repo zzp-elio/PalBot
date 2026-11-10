@@ -221,39 +221,66 @@ def test_turbo_mode_external_file_access(tmp_path):
         set_permission_mode("default")
 
 
-def test_default_mode_external_write_requires_approval(tmp_path):
+def test_default_mode_external_write_allowed_when_sandbox_off(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
     set_workspace(ws)
     set_sandbox_terminal(False)
     set_permission_mode("default")
-    get_approval_memory().clear()
 
     outside_file = tmp_path / "outside.txt"
 
-    # 无 handler 时写外部文件报错需审批
+    # 沙箱关闭时，Default 模式不限制工作区，允许正常读写外部普通文件
+    write_file(str(outside_file), "freely written outside")
+    assert outside_file.read_text() == "freely written outside"
+
+
+def test_manual_mode_file_write_requires_approval(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    set_workspace(ws)
+    set_sandbox_terminal(False)
+    set_permission_mode("manual")
+    get_approval_memory().clear()
+
+    target_file = ws / "test.txt"
+
+    # 无 handler 时写文件报错需审批
     set_approval_handler(None)
     with pytest.raises(ToolPermissionError, match="需要用户审批"):
-        write_file(str(outside_file), "test")
+        write_file(str(target_file), "test")
 
     # 接入 handler 拒绝
     set_approval_handler(lambda p: False)
     with pytest.raises(ToolPermissionError, match="用户拒绝"):
-        write_file(str(outside_file), "test")
+        write_file(str(target_file), "test")
 
-    # 接入 handler 允许单次
+    # 接入 handler 允许
     set_approval_handler(lambda p: True)
-    write_file(str(outside_file), "approved once")
-    assert outside_file.read_text() == "approved once"
+    write_file(str(target_file), "approved once")
+    assert target_file.read_text() == "approved once"
 
-    # 记住外部目录后免审批
-    outside_file2 = tmp_path / "outside2.txt"
-    set_approval_handler(None)  # 取消 handler
-    get_approval_memory().remember_directory(tmp_path)
-    write_file(str(outside_file2), "remembered folder")
-    assert outside_file2.read_text() == "remembered folder"
-
+    set_permission_mode("default")
+    set_approval_handler(None)
     get_approval_memory().clear()
+
+
+def test_sandbox_on_strictly_blocks_external_file_access(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    set_workspace(ws)
+    set_sandbox_terminal(True)  # 物理沙箱开启
+    set_permission_mode("default")
+
+    outside_file = tmp_path / "outside.txt"
+    try:
+        # 沙箱开启时，物理层绝对禁止访问工作区外
+        with pytest.raises(ToolPermissionError, match="沙箱拦截"):
+            write_file(str(outside_file), "should fail")
+        with pytest.raises(ToolPermissionError, match="沙箱拦截"):
+            read_file(str(outside_file))
+    finally:
+        set_sandbox_terminal(False)
 
 
 def test_default_mode_external_read_allowed(tmp_path):
@@ -269,4 +296,25 @@ def test_default_mode_external_read_allowed(tmp_path):
     result = read_file(str(outside))
     assert isinstance(result, list)
     assert any("screenshot.png" in str(item) for item in result)
+
+
+def test_user_approves_in_manual_mode_but_sandbox_denies(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    set_workspace(ws)
+    set_sandbox_terminal(True)  # 开启物理沙箱（第二层）
+    set_permission_mode("manual")  # manual 模式（第一层）
+
+    outside_file = tmp_path / "outside.txt"
+    # 用户在第一层（Mode）点了批准
+    set_approval_handler(lambda p: True)
+
+    try:
+        # 第一层虽然被用户批准通过，但第二层物理沙箱依然坚决 DENY 拦截！
+        with pytest.raises(ToolPermissionError, match="沙箱拦截"):
+            write_file(str(outside_file), "content")
+    finally:
+        set_sandbox_terminal(False)
+        set_permission_mode("default")
+        set_approval_handler(None)
 

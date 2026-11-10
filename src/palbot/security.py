@@ -392,17 +392,9 @@ class ToolPolicyEvaluator:
             return PermissionEffect.ALLOW
 
         elif tool_name in ("write_file", "edit_file"):
-            resolved = Path(resource).expanduser()
-            if not resolved.is_absolute():
-                resolved = self.workspace / resolved
-            resolved = resolved.resolve()
-            # 工作区内写操作直接放行
-            if resolved.is_relative_to(self.workspace):
-                return PermissionEffect.ALLOW
-            # 工作区外写操作：若在记忆的外部目录中放行，否则 ask
-            if self.memory.is_directory_remembered(resolved):
-                return PermissionEffect.ALLOW
-            return PermissionEffect.ASK
+            # 写操作：非敏感文件在 Default 模式下直接放行
+            # 空间范围由物理沙箱控制，Mode 纯负责行为安全策略
+            return PermissionEffect.ALLOW
 
         return PermissionEffect.ASK
 

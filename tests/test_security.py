@@ -284,26 +284,25 @@ def test_tool_policy_evaluator_file_tools(tmp_path):
 
     evaluator = ToolPolicyEvaluator(mode="default", workspace_dir=ws)
 
-    # default 模式：工作区内读写均允许
+    # default 模式：纯看操作类型与安全底线，不越界判断工作区（空间由沙箱负责）
+    # 无论工作区内还是外部，普通文件读写均 ALLOW
     assert evaluator.evaluate("read_file", str(ws / "demo.txt")) == PermissionEffect.ALLOW
     assert evaluator.evaluate("write_file", str(ws / "demo.txt")) == PermissionEffect.ALLOW
-
-    # default 模式：工作区外只读允许
     assert evaluator.evaluate("read_file", str(outside_file)) == PermissionEffect.ALLOW
-
-    # default 模式：工作区外写入需要审批 (ASK)
-    assert evaluator.evaluate("write_file", str(outside_file)) == PermissionEffect.ASK
-
-    # 用户审批记住该目录后，外部写入放行 (ALLOW)
-    evaluator.memory.remember_directory(outside_dir)
     assert evaluator.evaluate("write_file", str(outside_file)) == PermissionEffect.ALLOW
 
-    # turbo 模式：外部写入默认允许
+    # manual 模式：变动与读写均需审批 (ASK)
+    manual_evaluator = ToolPolicyEvaluator(mode="manual", workspace_dir=ws)
+    assert manual_evaluator.evaluate("read_file", str(outside_file)) == PermissionEffect.ASK
+    assert manual_evaluator.evaluate("write_file", str(outside_file)) == PermissionEffect.ASK
+
+    # turbo 模式：写操作全速放行 (ALLOW)
     turbo_evaluator = ToolPolicyEvaluator(mode="turbo", workspace_dir=ws)
     assert turbo_evaluator.evaluate("write_file", str(outside_file)) == PermissionEffect.ALLOW
 
-    # 底线防御 (Safety Floor)：无论 turbo 还是记住，敏感凭证一律 DENY
+    # 底线防御 (Safety Floor)：无论 turbo 还是 default，敏感凭证一律 DENY
     sensitive_file = outside_dir / ".env"
     assert turbo_evaluator.evaluate("read_file", str(sensitive_file)) == PermissionEffect.DENY
     assert turbo_evaluator.evaluate("write_file", str(sensitive_file)) == PermissionEffect.DENY
+    assert evaluator.evaluate("write_file", str(sensitive_file)) == PermissionEffect.DENY
 

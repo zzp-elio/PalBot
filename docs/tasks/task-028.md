@@ -38,20 +38,15 @@ created: 2026-11-09
 ### 1. `src/palbot/security.py`：扩展路径安全判定与引号感知命令切分
 - **修复 `split_commands(command: str) -> list[str]`**：
   引入带引号状态机的切分逻辑，只在单双引号外部识别 `;`、`&&`、`||`，保护包含分号的脚本命令（如 `python -c "a=1; b=2"` 或 `bash -c '...'`）不被切碎。
-- **重构路径与敏感凭证检查机制**：
-  - 精准化敏感文件过滤：移除对全局 `.jsonl` 的无差别拦截，改为只防护 `main.jsonl`（或会话持久化专属路径）；保留 `.env` 变体、私钥 `id_rsa*` 等高危模式。
-  - 新增 `check_path_safety(path: Path | str, action: str = "read", mode: str = "default", workspace: Path | str | None = None, memory: ApprovalMemory | None = None) -> tuple[str, Path]`：
-    - 返回 `(verdict, resolved_path)`，其中 `verdict` 为 `"allow" | "ask" | "deny"`；
-    - 若命中敏感凭证（Safety Floor），任何模式下均绝对返回 `"deny"`；
-    - 若路径位于当前工作区内部：
-      - `action == "read"`：`default` 与 `turbo` 返回 `"allow"`，`manual` 返回 `"ask"`；
-      - `action in ("write", "edit")`：`turbo` 与 `default` 返回 `"allow"`，`manual` 返回 `"ask"`；
-    - 若路径位于当前工作区外部（`external_directory`）：
-      - 检查 `memory.is_path_remembered(resolved_path)`，若已记住直接 `"allow"`；
-      - 若 `mode == "turbo"`：直接返回 `"allow"`；
-      - 若 `mode in ("default", "manual")`：返回 `"ask"`。
-- **扩展 `ApprovalMemory`**：
-  - 增加 `remember_path(pattern: str)` 与 `is_path_remembered(path: Path)`，支持会话内记忆已授权的外部目录。
+- **重构路径与敏感凭证检查机制（彻底正交解耦）**：
+  - 精准化敏感文件过滤：移除对全局 `.jsonl` 的无差别拦截，保留真实 `.env` 变体与私钥 `id_rsa*` 等高危凭据（Safety Floor）；
+  - 核心统一评估引擎 `ToolPolicyEvaluator.evaluate(tool_name, resource)`：
+    - 若命中敏感凭证（Safety Floor），任何模式下均绝对返回 `DENY`；
+    - Mode 纯粹根据动作性质与命令模式评估风险，**绝不越界插手工作区空间范围判断**：
+      - `turbo`：全量工具直接放行 (`ALLOW`)；
+      - `default`：非敏感文件读写直接放行 (`ALLOW`)；终端单命令只读白名单放行，复合操作符与未知写命令唤起审批 (`ASK`)；
+      - `manual`：所有变动与执行操作均需人工审批 (`ASK`)；
+    - 空间范围约束下沉至物理沙箱（`is_sandbox_terminal_enabled`）：沙箱开启时在物理层和内核层圈死于工作区内，沙箱关闭时完全解禁。
 
 ### 2. `src/palbot/tools.py`：文件工具接入动态权限模式与审批流
 - **重构 `safe_path(path: str, action: str = "read") -> Path`**：

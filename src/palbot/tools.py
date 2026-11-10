@@ -97,18 +97,17 @@ def safe_path(
     action: str = "read_file",
     workspace_dir: Path | None = None,
 ) -> Path:
-    """校验路径合法性，受物理沙箱与全工具统一权限模式约束。"""
+    """校验路径合法性，严格遵循双层正交架构：
+    第一层：应用层 Mode（manual / default / turbo 模式匹配与人机审批，与工作区无关）；
+    第二层：内核层 Sandbox（若开启沙箱，物理拦截一切跨出工作区的操作）。
+    """
     workdir = (workspace_dir or get_workspace()).resolve()
     target = Path(path).expanduser()
     if not target.is_absolute():
         target = workdir / target
     resolved = target.resolve()
 
-    # 1. 物理沙箱屏障：若开启沙箱，严格将全工具文件操作限制在工作区内
-    if is_sandbox_terminal_enabled() and not resolved.is_relative_to(workdir):
-        raise ToolPermissionError(f"沙箱拦截：物理沙箱已开启，禁止访问工作区外部路径：{resolved}")
-
-    # 2. 统一权限策略判定 (Mode + Policy)
+    # 第一层：应用层权限策略判定 (Mode + Policy)
     evaluator = ToolPolicyEvaluator(
         mode=_PERMISSION_MODE,
         workspace=workdir,
@@ -126,6 +125,10 @@ def safe_path(
                 raise ToolPermissionError("权限拒绝：用户拒绝了该文件操作")
         else:
             raise ToolPermissionError("权限拦截：操作需要用户审批，当前处于未授权状态")
+
+    # 第二层：物理/内核沙箱屏障（第一层通过后，若沙箱开启则严格限制在工作区内）
+    if is_sandbox_terminal_enabled() and not resolved.is_relative_to(workdir):
+        raise ToolPermissionError(f"沙箱拦截：物理沙箱已开启，禁止访问工作区外部路径：{resolved}")
 
     return resolved
 
