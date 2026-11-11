@@ -1,0 +1,82 @@
+---
+id: task-042
+title: 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
+status: todo
+depends_on: [task-041]
+created: 2026-11-11
+---
+
+开始前先读 AGENTS.md 和 STATE.md。
+
+> ## ⚠️ 本卡只是备忘，不是实施卡
+> **每一项都要先和用户讨论、拍板，再拆成单独的任务卡去做。Codex 不要直接实施本卡里的任何一项**，也不要把本卡改成 doing / done。
+> 某一项拆出新卡后，在本卡对应条目后面注明「→ task-0NN」。全部拆完后，由用户决定本卡的状态。
+
+> 优先级：P2。来源：用户 2026-11-11 的要求（日志）、Mika 的多次审查（S14/S16/S19/S20、task-036 审查的低等级问题）。行号已于 2026-11-11 对 b20cbed 核实（038 提交 3743f07 后已更新受影响的行号），拆卡时以当时的代码为准。
+
+## 为什么做
+
+这些事都不紧急，或者需要先讨论方向，但不记下来就会忘。集中放在一张卡里，避免散落在对话和审查报告里（审查报告在 Mika 的工作区，Codex 看不到）。
+
+## 条目
+
+### 1. 日志系统（用户明确要求，优先讨论）
+
+- **要求**：Agent 运行时的关键事件要落日志，能在事后掌握全流程、及时捕获异常。用户点名**必须记录** `reasoning_stale`（`invalid_encrypted_content`）这类事件。
+- **现状**：PalBot 没有调试日志；`invalid_encrypted_content` 只在 `agent.py:180-186` 被捕获，生成 `wire.py:21-26` 的 `reasoning_stale` 墓碑写进会话历史，然后重试一次。用户观察到它**触发频率很高**（例如 2026-11-11 15:25 的会话里出现过）。
+- **还要查的**：为什么频繁出现。常见原因有三类：中途换了模型或账号 / Key（中转站代理池切换）、请求参数前后不一致、本地历史被改过。先只读查清触发时机，再决定是修复还是只记录。
+- **已有调研**：之前在对话中调研过 OpenCode、Pi、Codex、Hermes、nanobot 的调试日志做法，**结论还没写进 `docs/research/`**，讨论前先补成调研笔记（带 commit 和文件行号）。
+- **讨论方式**：用户要求一层一层讲解（日志写到哪、记哪些事件、级别、轮转、敏感信息怎么处理），拍板后再写决定和任务卡。
+
+### 2. `run_shell` 输出隐藏值的最小长度
+
+- **问题**：`redact_shell_output`（`tools.py:303` 起）对 `.env` 里**所有非空值**按原文替换。如果某个值很短（比如 `1`、`true`、`dev`），输出里所有同样的字符都会被换成 `[已隐藏:NAME]`，输出就乱了。
+- **参考**：Hermes `agent/redact.py:404-415` `_looks_like_opaque_credential`（少于 12 个字符的值不当作密钥，长值再看字符组成）；Codex `codex-rs/secrets/src/sanitizer.rs:15` `redact_secrets` 按已知密钥格式的正则匹配，而不是按值替换。
+- **待定**：最小长度取多少；名字明确是密钥的变量（`*_API_KEY` 等）是否不受长度限制。
+
+### 3. `/permissions`：查看本会话已允许的命令
+
+- task-038 之后「记住」只在本会话内存里。需要讨论是否做一个斜杠命令，列出本会话已允许的完整命令和文件操作，并能撤销某一条。参考 Codex 的会话审批缓存（`core/src/tools/sandboxing.rs:72-115`）、OpenMausBot 的管理界面（`src/components/CommandAllowlistDialog.tsx`）。
+
+### 4. S14：忙碌时插话会丢掉附件
+
+- `tui.py:1016-1020`：Agent 忙碌时，插话只把 `text` 放进 `input_queue`；如果只发了附件没写字，就只发出文件名拼成的字符串（`" ".join(p.name for p in attachments)`）。附件本身没有进入模型输入（`attachments` 在 `:865-866` 已经从 `pending_attachments` 取出并清空）。
+- 待定：忙碌时附件是排队到下一轮，还是插话也支持多模态。
+
+### 5. S16：`tools.py` 模块级全局状态
+
+- `tools.py:66-70`：`_WORKSPACE`、`_PERMISSION_MODE`、`_SANDBOX_TERMINAL`、`_APPROVAL_MEMORY`、`_APPROVAL_HANDLER` 五个模块级可变变量，`set_workspace` 等函数用 `global` 改写。和 AGENTS.md 第 41 行「不使用模块级可变全局状态」冲突。
+- 现在只有一个 UI、一个会话，问题不大；以后接 Telegram / 微信 / QQ 多个渠道时，模式、记忆、沙箱、审批回调需要**按会话隔离**。等真正开始做多渠道时再改（三次法则）。
+
+### 6. S19：`agent.py` 直接 `print`
+
+- `agent.py:202`（`[思考]`）、`:248`（`[缓存]`）、`:276`（`[工具]`）在没有传回调时直接 `print`。多 UI 时应全部改成回调，核心循环不碰终端。和第 5 条一起讨论。
+
+### 7. S20：`.gitignore` 行尾注释无效
+
+- `.gitignore:9`：`.palbot/          # 本地运行时数据（预留）`。gitignore 不支持行尾注释，整行会变成一条带空格和 `#` 的模式，匹配不到 `.palbot/`。修法很小：把注释挪到上一行。
+- `.env.example` 变量偏少的问题已基本解决：现在 `config.py` 和 `cli.py` 读的 `PALBOT_*` 变量（API_KEY、BASE_URL、MODEL、WORKSPACE、PERMISSION_MODE、SANDBOX_TERMINAL、SANDBOX_READ_PATHS、SESSION_PATH）在 `.env.example` 里都有。拆卡时再核对一次即可。
+
+### 8. task-036 审查里剩下的低等级问题（038 没有消解，039~041 也不处理）
+
+- **文件工具在沙箱关闭时可写工作区外，包括 `~/.palbot`**：default 模式下 `write_file` / `edit_file` 对非敏感路径直接放行（决定 009 边界）。`~/.palbot/main.jsonl`（会话历史）、`~/.zshrc` 这类文件都能被改，且不弹窗。task-034 备注也记录了文件工具没有套用 Seatbelt 的私有目录规则（会话目录放进工作区时 `read_file` 仍可读）。待讨论：文件工具是否对 `~/.palbot`、shell 启动文件等加一组私有路径规则（参考 sandbox-runtime `src/sandbox/sandbox-utils.ts:21-37` 的 `DANGEROUS_FILES`），还是维持「沙箱关 = 信任模式」并在文档里写清楚。
+- **`ToolPolicyEvaluator.__init__` 的 `workspace_dir` 别名参数**（038 后在 `security.py:300、303`）在 src 和 tests 里都没有调用方，是兼容残留。038 完成后仍在，拆一张小清理卡。
+
+### 9. Turbo 下拆不开的命令绕过 Safety Floor（task-037/038 复审 L1，原有问题）
+
+- **现象**：`split_shell_segments` 遇到换行、`$(`、反引号等拆不开时返回 `None`，`evaluate` 只对整串做底线检查，而底线规则（`SAFETY_FLOOR_PATTERNS`）按命令开头锚定。Turbo 下直接放行。复审实测（只调判定函数，不执行）：`echo $(diskutil eraseDisk JHFS+ x disk2)`、`'echo a\nmkfs /dev/x'` 在 turbo = ALLOW（default = ASK）；b20cbed 基线同样 ALLOW，不是 038 引入。`ls; mkfs /dev/x` 这种能拆开的命令三种模式都 DENY，没问题。
+- **待定**：二选一或组合——(a) 拆不开时在整串里按命令边界（行首、`;`、`&`、`|`、`\n`、`(`、`` ` ``、`$(` 之后）搜索底线关键词；(b) Turbo 下拆不开的命令降级为 ASK（会让 Turbo 不再「全速」，需用户拍板）。参考 Codex 对 `bash -lc` 的解析（`command_canonicalization.rs`）和 letta-code 的 shell 解析。
+
+## 验收
+
+本卡没有代码验收。每个条目和用户讨论后，二选一：
+
+- 拆成新卡：在条目后注明「→ task-0NN」；
+- 用户决定不做：在条目后注明「不做（日期，原因）」。
+
+所有条目都有去处后，由用户决定把本卡标成 done。
+
+## 备注
+
+- 本卡不改代码、不写决定。需要新决定的条目，在拆出的卡里写。
+- 拆卡顺序建议：1（日志，用户最关心）→ 2（小改动）→ 7（一行修改）→ 其余按需。
