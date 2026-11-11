@@ -4,6 +4,8 @@
 > 本文深入剖析：**为什么传统命令行 Agent 在执行工具时会“假死”**、**Python 信号机制与阻塞 I/O 的深层矛盾**、**中途插话为何绝不能在工具中途随意强插**，以及 PalBot 如何通过**后台守护线程队列**与**安全事务边界注入（Steering Boundary）**实现“干活中途随时吩咐，纠偏随时生效”。  
 > **涉及核心源码**：[`src/palbot/input.py`](../../src/palbot/input.py)、[`src/palbot/agent.py`](../../src/palbot/agent.py)、[`src/palbot/cli.py`](../../src/palbot/cli.py)。
 
+> 本篇讲的是 `--cli` 入口。TUI 通过 [`src/palbot/tui.py`](../../src/palbot/tui.py) 的 `@work(thread=True)` 在 worker 线程运行 Agent，Ctrl+C 由 `TurnControl` 协作式取消。 [决定 005](../decisions/005-当前回合的协作式中断.md)
+
 ---
 
 ## 1. 这是什么（What）—— 随时秒回与中途插话的真实场景
@@ -14,7 +16,7 @@ PalBot 的定位正是“一个永远不关窗口的本地秘书”。但在纯�
 
 ### 【直观对比用例】：传统阻塞 Agent vs PalBot 异步插话通道
 
-假设用户发出指令：“帮我运行单元测试，如果报错就修复它。”模型需要调用 `run_command` 执行耗时 20 秒的测试套件。
+假设用户发出指令：“帮我运行单元测试，如果报错就修复它。”模型需要调用 `run_shell` 执行耗时 20 秒的测试套件。
 
 ```text
 时间线 ─────────────────────────────────────────────────────────────────────────────►
@@ -30,7 +32,7 @@ PalBot 异步通道:  └──── 独立守护线程监听键盘 ───�
 你> 帮我运行单元测试并排查问题
   [思考] 需要执行 pytest 查看测试状态...
 PalBot> 好的，我先运行测试套件。
-  [工具] run_command {"command": "uv run pytest"}
+  [工具] run_shell {"command": "uv run pytest"}
 # —— 此时工具正在本地执行，耗时较长 ——
 # —— 用户在终端键盘直接敲入新指令并按回车：——
 顺便把最终的测试结果整理到 report.md
@@ -68,7 +70,7 @@ PalBot> 好的，我先运行测试套件。
    - 子线程依然在后台肆无忌惮地执行文件读写或外部命令，变成了无法控制的**孤儿僵尸线程**；
    - 用户眼睁睁看着终端提示符回来了，磁盘上的代码却还在被后台疯狂篡改！
 
-**结论**：**Agent 的核心执行循环必须留在主线程**，只有主线程才能在第一时间通过 `try...except KeyboardInterrupt` 精确打断正在运行的子进程工具。
+CLI 把 Agent 循环放在主线程，通过 `KeyboardInterrupt` 触发工具中断。
 
 ---
 
@@ -247,6 +249,6 @@ except KeyboardInterrupt:
 ## 5. 架构设计总结
 
 PalBot 的异步插话设计体现了极简与稳健的平衡：
-1. **主线程主权（Main-Thread Sovereignty）**：将最危险、最需要精确捕获中断信号的 Agent 执行与工具调度留在主线程；
+1. **主线程主权（Main-Thread Sovereignty）**：CLI 将 Agent 执行和工具调度留在主线程，直接处理终端中断；
 2. **边缘守护采集（Peripheral Daemon Collection）**：将最容易发生系统级挂起的终端输入隔离在后台守护线程；
 3. **事务边界开闸（Boundary Injection）**：用户可以随时打字，但系统绝不中途抢跑，唯有在状态完全合法的边界点才进行上下文交割，彻底免疫协议 400 翻车。

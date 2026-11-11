@@ -1,168 +1,121 @@
-# 专题五：工作区沙箱限制、人机审批与安全防线（Security Guardrails & Human-in-the-Loop）
+# 专题五：工具审批、工作区沙箱与密钥保护
 
-> **文档定位**：PalBot 权限控制与安全体系核心技术专论。  
-> 深入剖析 Personal Agent 从“提示词注入”到“操作系统底层越狱”的威胁模型，拆解纯应用层规则的局限性，并详述 PalBot 基于“白名单分流 + TUI 人在回路 + macOS 原生轻量沙箱”的落地架构。  
-> **涉及核心源码**：[`src/palbot/tools.py`](../../src/palbot/tools.py)、[`src/palbot/agent.py`](../../src/palbot/agent.py)、[`src/palbot/tui/app.py`](../../src/palbot/tui/app.py)。
+## 先看导读
 
----
+PalBot 执行工具时有三层检查。**安全底线**在任何模式下都会拒绝命中的操作。接着由**审批模式**决定要不要问你，默认的 `default` 会自动放行已知只读的终端命令，遇到变更、未知命令或无法可靠判断的写法就弹窗。最后是**沙箱**，在操作获准后限制文件访问范围。沙箱默认关闭，因此默认只有前两层在起作用。工作区是 PalBot 当前操作的项目目录。Shell 是运行终端命令的环境，Seatbelt 是 macOS 对 Shell 子进程施加文件访问限制的机制。
 
-## 1. 痛感先行：没有防线时，系统如何被瞬间打穿？
+### 常见命令会怎样
 
-在 Agent 研发初期，很多开发者直觉认为只要在 System Prompt 里写上“请不要删除系统文件、不要访问密钥”，或者在代码里简单判断一下 `path.startswith("workspace")` 即可。
+「询问」表示等待你审批，「自动」表示直接通过审批层，「拒绝」表示触发底线。前三列用当前代码实测，假设没有已有会话授权。最后一列假设 macOS 的 Seatbelt 可用、命令已获准执行，并使用模板推荐的只读工具链路径。文件和分支均为临时测试数据。
 
-但在真实的生产环境与安全推演中，这种脆弱的防线会遭遇 **四大致命翻车现场**：
+| 命令 | manual | default | Turbo | 开启沙箱后 |
+|---|---|---|---|---|
+| `ls` | 询问 | 自动 | 自动 | 可列出工作区。 |
+| `git status` | 询问 | 自动 | 自动 | 可查询工作区仓库。 |
+| `cat .env` | 拒绝 | 拒绝 | 拒绝 | 审批层先拒绝。内核规则也拒绝读取测试用的 `.env`。 |
+| `rm a.txt` | 询问 | 询问 | 自动 | 仍可删除工作区内的普通文件。 |
+| `git branch -D x` | 询问 | 询问 | 自动 | 仍可删除工作区仓库中的测试分支。 |
+| `uv add requests` | 询问 | 询问 | 自动 | 在临时项目中实测可安装，前提是工具链可读且项目可写。 |
+| `curl --version` | 询问 | 询问 | 自动 | 可运行，沙箱也允许网络访问。 |
+| `echo $(printf ok)` | 询问 | 询问 | 自动 | 无害示例可运行。这里的 `$()` 会先运行括号内的命令，再把输出代入。 |
+| `mv drafts .cache/drafts` | 询问 | 询问 | 自动 | 两个位置均在工作区内，普通目录可移动。 |
+| `cat ../outside.txt` | 询问 | 自动 | 自动 | 内核拒绝读取测试用的工作区外文件。 |
 
-```
-                              大模型 Agent 发起攻击/误操作
-                                           │
-         ┌──────────────────┬──────────────┴──────────────┬──────────────────┐
-         ▼                  ▼                             ▼                  ▼
-  【翻车 1: 借壳越狱】   【翻车 2: 绕过正则】          【翻车 3: 借刀杀人】 【翻车 4: 凭据窃取】
-在工作区内写 hack.py,   不用 rm -rf /,               通过 osascript 让   子进程执行环境继承
-用该脚本操作外部敏感文件  用 python -c "shutil..." 删盘   Finder 帮它删除文件   父进程明文 API Key
-```
+除安装依赖沿用 task-039 的真实沙箱联网结果外，最后一列均在临时工作区用 Seatbelt 实测。 [审批与沙箱实测](../research/task-035-shell-permissions.md#task-041-导读验证) · [安装实测](../research/task-034-seatbelt.md#复审后仅豁免-cacertpem)
 
-1. **借壳写脚本穿透（Script Proxy Escape）**：  
-   文件工具强制检查 `path in workspace`。但是，Agent 可以先在工作区内合规地生成一个 `hack.py`，然后在终端执行 `python hack.py`；这个 Python 脚本内部直接调用 `open('/Users/zzp/.ssh/id_rsa')`，直接绕过工具层的路径检查。
-2. **命令等价变形（Equivalence Bypass）**：  
-   安全规则用正则拦截 `rm -rf /`。攻击者改用 `python -c "import shutil; shutil.rmtree('/')"`、`find / -delete`，或者通过 Base64 编码执行：`echo cm0gLXJmIC8= | base64 -d | sh`，黑名单正则瞬间被致盲。
-3. **跨进程“借刀杀人”（Confused Deputy Problem）**：  
-   Agent 自身受限不碰外部文件，但它通过 macOS 的 AppleScript 执行：  
-   `osascript -e 'tell application "Finder" to delete folder "Documents" of home'`。  
-   Agent 没有碰任何文件，它只是向系统的“访达（Finder）”发了 IPC 消息，借系统的特权进程完成了对外部文件的破坏。
-4. **子进程环境变量继承泄漏（Environment Leakage）**：  
-   操作系统启动子进程时，默认全盘拷贝父进程的内存环境。任何合法的构建脚本（如 `npm install`）只要在内部读取 `os.environ`，即可毫秒级偷走 `OPENAI_API_KEY`、`PALBOT_API_KEY`。
+### 弹窗怎么选
 
----
+- **允许本次 [y]** 只放行眼前这次操作。
+- **本会话允许 [a]** 只记去掉首尾空白后一模一样的完整命令。换参数或改动其中一段会重新判断。文件工具按读取或编辑动作和绝对路径记忆。重启或换工作区后失效。
+- **拒绝执行 [n]** 取消这次操作。
 
-## 2. 威胁建模（Threat Modeling）：定义你的假想敌
+### 模式和沙箱怎么选
 
-要破除安全设计的过度复杂化，第一步必须建立清晰的**威胁模型**：
+- 用 `/default` 做日常工作，常见查询直接跑，变更时再确认。
+- 需要逐项确认时用 `/manual`。任务明确、愿意让命令少打断你时可用 `/turbo`。
+- 想限制项目外文件访问时用 `/sandbox on`，例如在陌生项目中执行任务。需要读额外工具链时可配置只读路径。输入 `/mode` 可以查看当前设置。
 
-```
-                                  谁是我们的假想敌？
-                                           │
-                  ┌────────────────────────┴────────────────────────┐
-                  ▼                                                 ▼
-      【假想敌 A: 顶级黑客特工】                           【假想敌 B: 大语言模型本身】
-- 目标: 蓄意渗透、编写 0-day 汇编、逃逸内核           - 目标: 帮用户干活，但偶发幻觉、手滑、被带偏
-- 行为: 精通系统调用、进程注入、动态混淆               - 行为: 99% 正常敲命令，偶尔多打空格成 rm -rf /
-- 防御要求: 必须靠 硬件虚拟机 / 操作系统内核隔离       - 防御要求: 靠 白名单分流 + 人在回路 (HITL) 即可完美化解
-```
+### 它挡不住什么
 
-> **同特权级无防御公理**：  
-> 在单机环境下，只要赋予了进程与用户相同的操作系统权限并允许任意执行代码，纯应用层的黑名单在逻辑上不可能抵御恶意黑客的等价穿透。  
-> **因此，面向 Personal Agent，我们的工程重心是防范“假想敌 B（模型幻觉误操作与审批疲劳）”，而不是为了防范假想敌 A 而把整个开发工具链锁死。**
+沙箱开着时，获准的命令仍可修改工作区内普通文件，网络和进程间通信也仍可用。输出隐藏只替换命中的原值，无法阻止进程使用已继承的环境变量。Turbo 遇到无法拆段的命令时只检查整条文本，详见下方保护边界。旧的 `~/.palbot/permissions/` 已不再使用，可手动删除。
 
----
+## 规则细则
 
-## 3. 开源界 12 款标杆产品的技术路线对齐
+PalBot 的权限设计针对本地助手误执行命令、误读凭证或误写项目外文件的风险。审批模式决定某个工具动作能否自动运行，沙箱开关决定动作获准后能访问哪些文件。两者可以独立切换。
 
-我们在 `/Users/zzp/zzp/oss-ref/` 目录下对 12 款开源产品进行了全量源码审计：
+### 审批模式管动作
 
-1. **Codex (OpenAI)**：物理沙箱模式（`read-only / workspace-write / danger-full-access`）与审批策略（`on-request / never`）严格解耦，Linux 调 `bwrap`，macOS 调 `Seatbelt`；
-2. **opencode (SST)**：开发者体验典范。采用 `allow / ask / deny` 三态规则，通配符匹配（后匹配优先），`.env` 默认硬编码阻断，3 次重复调用触发 `doom_loop` 死循环熔断；
-3. **nanobot (HKUDS)**：最值得借鉴的轻量 Python 实现。在 `nanobot/agent/tools/sandbox.py` 中用纯 Python 拼装 macOS Scheme 规则，利用系统自带 `/usr/bin/sandbox-exec` 封死 Mach 进程查找；
-4. **open-duet**：确立 **Safety Floor（安全底线）**，对毁灭性命令（`rm -r /`, `git push -f`）与未闭合的不可读命令实施永久禁止自动放行；
-5. **hermes-agent**：模块加载时冻结 `_YOLO_MODE_FROZEN` 常量，防止 Agent 内部动态改 `os.environ` 提权；设立连续 3 次被拒触发的熔断器（`denial_breaker`）；
-6. **deepseek-harness**：插件化架构（Cordis）。提供单次授权（`allowed-once`），越权必须带一句话理由（`justification`），实行默认拒绝（Fail-Closed）；
-7. **pi**：首创 Project Trust（项目信任机制），防范恶意代码仓库投毒；
-8. **OpenMausBot**：提出“Bot 读自己记忆/灵魂资产永不弹窗”原则，消除低级打扰。
+[配置](../../src/palbot/config.py)默认使用 `default` 模式，终端沙箱默认关闭。TUI 输入 `/mode` 可查看状态，输入 `/manual`、`/default` 或 `/turbo` 可切换模式，`/sandbox` 控制沙箱开关。
 
----
+| 模式 | Shell | 文件工具 |
+|---|---|---|
+| `manual` | 普通命令先问。本会话精确授权可以跳过询问 | 普通读写先问。本会话精确授权可以跳过询问 |
+| `default` | 已知只读命令可自动执行。变更、未知或无法可靠判断的命令需要审批 | 非敏感路径直接放行，包括工作区外 |
+| `turbo` | 命中安全底线的命令拒绝，其余直接放行 | 敏感路径拒绝，其余直接放行 |
 
-## 4. PalBot 三层渐进式防护架构（1:1 机械锚定）
+文件工具先解析绝对路径，再检查敏感路径、模式和授权。模式本身不按工作区内外区分。开启沙箱后，[safe_path](../../src/palbot/tools.py) 还会拒绝工作区外的文件操作。
 
-结合 PalBot 跑在本地 macOS、作为常驻极客助手的定位，我们构建了“三道同心圆防线”：
-
-```
-                Agent 产生工具调用 (Tool Call)
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────┐
-│ 【防线一：应用层路径与敏感文件守门】                         │
-│  - 模块: src/palbot/tools.py -> safe_path()                 │
-│  - 机制: Path(p).resolve().is_relative_to(workspace_dir)   │
-│  - 规则: *.env*, id_rsa, *.jsonl 直接抛出 PermissionError   │
-└──────────────────────────┬──────────────────────────────────┘
-                           │ 路径合法
-                           ▼
-┌─────────────────────────────────────────────────────────────┐
-│ 【防线二：命令分类与 Textual TUI 人在回路审批】              │
-│  - 模块: src/palbot/security.py (策略引擎)                  │
-│  - 模块: src/palbot/tui/app.py (ApprovalCard 组件)          │
-│                                                             │
-│  [命中白名单: git status, ls, grep] ──> 静默直接跑 (无打扰)   │
-│  [命中底线黑名单: rm -rf /, osascript] ─> 强制阻断抛错       │
-│  [其余写操作/未知命令] ───────────────> TUI 弹卡片交由用户: │
-│                                         [y] 本次允许         │
-│                                         [a] 本会话记住       │
-│                                         [n] 拒绝             │
-└──────────────────────────┬──────────────────────────────────┘
-                           │ 用户按 [y] 或 [a] 同意
-                           ▼
-┌─────────────────────────────────────────────────────────────┐
-│ 【防线三：执行期环境变量脱敏与原生 Seatbelt 外壳 (可选)】    │
-│  - 模块: src/palbot/tools.py -> run_shell()                 │
-│  - 机制 1: 从 child env 剔除 OPENAI_API_KEY / PALBOT_API_KEY│
-│  - 机制 2: (可选沙箱) 包装 /usr/bin/sandbox-exec             │
-│    注入 (deny mach-lookup) 彻底掐死跨进程借刀杀人通信通道   │
-└─────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    A["Shell 或文件工具请求"] --> B{"命中明确拒绝规则？"}
+    B -- 是 --> C["拒绝"]
+    B -- 否 --> D{"当前模式下需要审批且未记住？"}
+    D -- 是 --> E["询问用户"]
+    E -- 拒绝 --> C
+    E -- 允许 --> F["继续"]
+    D -- 否 --> F
+    F --> G{"开启沙箱？"}
+    G -- 是 --> H["Shell 由 Seatbelt 约束<br/>文件工具检查工作区范围"]
+    G -- 否 --> I["按当前进程权限执行"]
 ```
 
-### 1:1 核心代码机械锚定
+#### Shell 审批和安全底线
 
-#### 1. 路径与敏感文件检查 (`src/palbot/tools.py`)
-```python
-def safe_path(path_str: str, workspace_dir: Path) -> Path:
-    target = (workspace_dir / path_str).resolve()
-    # 1. 物理越界防御（防 ../ 和 符号链接穿透）
-    if not target.is_relative_to(workspace_dir):
-        raise PermissionError(f"权限拒绝：路径越界访问工作区外部: {path_str}")
-    
-    # 2. 敏感凭据硬编码拦截
-    filename = target.name.lower()
-    if filename.startswith(".env") or filename in {"id_rsa", "id_ed25519"} or filename.endswith(".pem"):
-        raise PermissionError(f"权限拒绝：禁止访问敏感配置文件或凭证: {path_str}")
-    return target
-```
+default 模式对支持的复合命令按 `&&`、`||`、`;`、`|` 拆段。每段最后命中的规则优先。任一段需要审批时，整条命令需要审批。任一段明确拒绝时，整条拒绝。引号包住的参数也会按去引号后的词检查。重定向、命令替换、未引用的换行和未闭合引号等无法可靠拆段的写法，未命中底线且没有本会话精确授权时需要审批。Git、find 和 rg 等命令的普通放行规则有危险参数例外。 [决定 009](../decisions/009-Shell复合命令审批.md)
 
-#### 2. 环境变量清洗与 Seatbelt 包装 (`src/palbot/tools.py`)
-```python
-def run_shell(command: str, workspace_dir: Path, sandboxed: bool = False) -> str:
-    # 1. 清洗敏感环境变量，防止子进程窃取
-    clean_env = os.environ.copy()
-    clean_env.pop("OPENAI_API_KEY", None)
-    clean_env.pop("PALBOT_API_KEY", None)
+`git branch` 只自动放行白名单里的查询，例如列分支、显示当前分支和指定已知过滤选项。创建分支、修改上游和未知选项都需要审批。Git 通用审批规则仍优先。 [决定 014](../decisions/014-git-branch只读参数白名单.md)
 
-    # 2. 可选的 macOS 内核外壳 (参考 nanobot)
-    if sandboxed and sys.platform == "darwin":
-        seatbelt_profile = f"""
-        (version 1)
-        (deny default)
-        (allow process-exec (subpath "/usr/bin") (subpath "/bin"))
-        (allow file-read* (subpath "/"))
-        (allow file-write* (subpath "{workspace_dir}"))
-        (deny mach-lookup)
-        """
-        full_cmd = ["/usr/bin/sandbox-exec", "-p", seatbelt_profile, "sh", "-c", command]
-    else:
-        full_cmd = ["sh", "-c", command]
+所有模式先按 `SAFETY_FLOOR_PATTERNS` 和 `SENSITIVE_COMMAND_REGEXES` 检查整条命令，再检查能识别的各段和去引号后的文本。底线包含匹配到的递归删除、磁盘清除或分区、格式化、写设备、特定 fork bomb、提权及危险权限修改，也包括命令文本中匹配到的敏感路径。精确匹配范围见 [security.py](../../src/palbot/security.py)。
 
-    return subprocess.run(full_cmd, cwd=workspace_dir, env=clean_env, capture_output=True, text=True).stdout
-```
+#### 本会话允许
 
----
+TUI 通过 [ApprovalModal](../../src/palbot/tui.py) 展示命令或文件操作，按钮为「允许本次 [y]」「本会话允许 [a]」「拒绝执行 [n]」。
 
-## 5. 面试对答与技术陈述指南
+选择「本会话允许」时，Shell 只记去掉首尾空白后一字不差的完整命令，文件工具按解析后的绝对路径和读取或编辑动作记忆。manual 模式也适用。明确拒绝优先于记忆。授权只存内存，重启或切换工作区会清空。旧授权目录的处理见 [决定 011](../decisions/011-审批记忆只记完整命令且仅本会话.md)。
 
-> **面试官**：“很多 Agent 宣称自己有安全机制，但在实操中要么把用户烦死，要么形同虚设。你在 PalBot 里是怎么平衡这一点的？”
+### 沙箱管文件访问范围
 
-**满分回答逻辑**：
-1. **点出业界痛点**：“Anthropic 遥测发现 93% 的审批弹窗会被用户无脑闭眼按 Yes，这叫审批疲劳。如果事事确认，安全就成了形式主义；如果全盘放行，间接提示注入和手滑删库风险不可控。”
-2. **摆出威胁模型**：“在单机环境，根据‘同特权级无防御’公理，纯应用层规则理论上无法防范恶意特工的汇编级逃逸。但个人助手的真实威胁是**大模型的幻觉误删与初级提示注入**。”
-3. **给出架构三板斧**：
-   - **白名单放行**：常见只读操作（`git status`, `ls`）静默执行，解决 93% 的疲劳；
-   - **底线拦截与脱敏**：硬编码阻断 `rm -rf /`，清洗子进程环境变量，绝不在内存和上下文暴露明文 Key；
-   - **人在回路审批**：在 Textual TUI 中以会话记忆卡片（`Allow Once` / `Always for Session`）将写操作决策权交给用户；
-   - **原生轻量沙箱**：利用 macOS 自带的 `sandbox-exec` 封死跨进程通信，零依赖达成内核级绝缘。
+开启沙箱后，macOS 上具备 `sandbox-exec` 时，Shell 子进程使用 [Seatbelt](../../src/palbot/sandbox.py)。文件工具仍在 Python 的 `safe_path()` 中检查工作区范围。Seatbelt 不可用时，Shell 走普通执行路径。
+
+Seatbelt 将 Shell 的 `HOME` 和 `TMPDIR` 指向工作区。系统工具链或工作区外的只读依赖可用 `PALBOT_SANDBOX_READ_PATHS` 配置。规则屏蔽 `~/.palbot`，单独对媒体目录开放读取，并保护实际会话目录。会话目录包含工作区，或自定义会话目录覆盖媒体库时，规则生成会报错，Shell 不会在该配置下启动。规则顺序见 [task-034 的规则表](../tasks/task-034.md#讲解) 和 [决定 007](../decisions/007-Seatbelt沙箱路径策略.md)。
+
+工作区和真实家目录内的 PEM 和 KEY 文件受扩展名规则限制。系统 CA 证书在原有路径许可内仍可读。依赖目录的例外仅匹配 `.venv`、`site-packages` 或 `.cache` 下至少再嵌套一级目录的 `cacert.pem`，并沿用该路径原有的读写许可。规则按文件名判断，无法鉴别内容。 [决定 008](../decisions/008-系统证书与敏感路径.md) · [决定 013](../decisions/013-依赖目录中的证书包.md)
+
+#### 文件工具与 Shell 的敏感路径区别
+
+| 入口 | 实际检查 |
+|---|---|
+| 文件工具 | `is_sensitive_path()` 按不分大小写的文件名及目录段检查。拒绝 `.git`、`.ssh` 目录，`.env`、`.env.*` 和以 `.env` 结尾的名称，常见 `id_rsa`、`id_ed25519`、`id_ecdsa`、`id_dsa` 前缀，以及 `.pem`、`.key`。文件名 `.env.example` 先走模板例外。 |
+| Shell | 文本检测覆盖匹配到的 `.env` 及其变体、`~/.ssh`、常见 SSH 密钥名和 `/etc/passwd`、`/etc/shadow`、`/etc/sudoers` 等。模板豁免不分大小写（task-043）。Shell 文本检测不含 PEM、KEY 或 Git 目录规则。 |
+
+因此 default 模式可自动放行读取 `k.PEM` 或 `.GIT/config` 的普通查询。实际文件访问取决于沙箱和路径。Seatbelt 的 PEM/KEY 规则有其路径与名称范围，工作区内的 Git 元数据也可被 Shell 读取以支持 Git 操作。不要把文件工具的不分大小写规则套到 Seatbelt 上。 [security.py](../../src/palbot/security.py) · [sandbox.py](../../src/palbot/sandbox.py)
+
+### 环境变量和保护边界
+
+Shell 子进程继承 PalBot 环境，开启 Seatbelt 后会覆盖子进程的 `HOME` 和 `TMPDIR`。`run_shell` 返回结果前，会把输出中匹配到的已知非空原值替换为 `[已隐藏:NAME]`。匹配来源包括 `.env` 的原值和对应环境值，以及选定的密钥环境变量名及后缀。替换针对返回的文本，编码后的值、文件写入和网络发送不会被这一层拦截。 [决定 006](../decisions/006-shell环境与工具输出隐藏.md)
+
+- Seatbelt 配置允许网络、Mach 和 IPC。已经继承到子进程的环境值也不受文件规则限制。
+- 沙箱关闭时，default 的文件工具可改写工作区外的非敏感文件，例如用户可写的 `~/.zshrc` 或会话文件。沙箱开启后文件工具检查工作区边界，Shell 的私有目录屏蔽由 Seatbelt 单独执行。
+- Shell 文本检测无法覆盖通配符展开或递归扫描后才出现的敏感文件名。Shell 读取 `.env` 的路径防护依赖沙箱，关闭沙箱时文字匹配只能提供有限保护。 [task-040 的 M3 备注](../tasks/task-040.md#备注)
+- Turbo 遇到拆不开的命令（例如含命令替换或未引用的换行）时，只做整串底线检查。整串未命中就自动放行，内部命令不会逐段检查。同样的命令在 default 和 manual 下，未获本会话精确授权时会询问。 [task-042 第 9 条](../tasks/task-042.md#9-turbo-下拆不开的命令绕过-safety-floortask-037038-复审-l1原有问题)
+- 路径规则不保证挡住沙箱启动前已存在的硬链接。 [task-034 实测](../research/task-034-seatbelt.md)
+
+### 代码位置
+
+| 位置 | 职责 |
+|---|---|
+| [config.py](../../src/palbot/config.py) | 读取模式、沙箱开关和额外只读路径 |
+| [security.py](../../src/palbot/security.py) | 命令拆段、底线、模式、只读参数和精确授权 |
+| [sandbox.py](../../src/palbot/sandbox.py) | 生成 Seatbelt 规则并包装 Shell 命令 |
+| [tools.py](../../src/palbot/tools.py) | 应用审批判定、限制文件路径、执行 Shell 并隐藏输出中的原值 |
+| [tui.py](../../src/palbot/tui.py) | 模式和沙箱命令、审批弹窗、协作式中断入口 |

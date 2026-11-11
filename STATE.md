@@ -6,15 +6,7 @@
 
 ## 当前焦点
 
-- task-001 ~ task-040 已完成；task-032 的 shell 清理缺口已复现并补修。
-- [task-033](docs/tasks/task-033.md) 已按用户确认的方案允许命令使用环境变量，并隐藏 shell 工具输出里的已知值。
-- [task-034](docs/tasks/task-034.md) 已完成 Seatbelt 沙箱本土化和系统证书修复。复审发现的依赖证书误挡已由 [task-039](docs/tasks/task-039.md) 修复。
-- [task-035](docs/tasks/task-035.md) 已完成复合命令审批与弹窗修正；按用户确认，带引号的危险参数需审批，现有安全底线在所有模式下检查可识别的命令段。
-- [task-040](docs/tasks/task-040.md) 已修复 035 复审发现的 M2，default 模式按只读参数白名单判断 `git branch`。
-- [task-036](docs/tasks/task-036.md) 的前缀和持久化审批方案已被 task-038 取代。
-- [task-037](docs/tasks/task-037.md) 已完成 TUI 外部文本的字面渲染。
-- [task-038](docs/tasks/task-038.md) 已完成本会话完整命令及文件动作的精确授权，以及敏感路径不分大小写的检查。
-- [task-043](docs/tasks/task-043.md) 已修复附件和顶栏的字面渲染，并统一 Shell 的 `.env.example` 大小写豁免。
+- task-001 ~ task-041 与 task-043 已完成。当前权限行为见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)。
 
 ## 任务索引
 
@@ -59,7 +51,7 @@
 - [task-043](docs/tasks/task-043.md) | done | 037/038 的小尾巴：附件文件名、顶栏路径不再当 markup 解析；shell 侧 .env.example 豁免不分大小写（P0，排在 039 前）
 - [task-039](docs/tasks/task-039.md) | done | 沙箱里第三方库自带的 CA 证书不再被误挡（.venv、site-packages、.cache 下的 .pem）
 - [task-040](docs/tasks/task-040.md) | done | git branch 改为只读参数白名单（修复长参数缩写绕过危险参数例外）
-- [task-041](docs/tasks/task-041.md) | todo | 文档整批更新（guide/05 重写、testing、STATE 路线图、README、guide 与 research 索引、已完成卡追加备注）
+- [task-041](docs/tasks/task-041.md) | done | 文档整批更新（guide/05 重写、testing、STATE 路线图、README、guide 与 research 索引、已完成卡追加备注）
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
@@ -70,17 +62,16 @@
 - 调研并实现：后台任务，以及完成后主动通知用户
 - 调研并实现：任务系统，能感知多个任务及其进展
 - 调研并实现：agent team / 子 agent，但是我觉得什么事情应该直接交给当前正在跟我对话的这个“主”Agent，什么事情应该使用agent team，这个是一个应该讨论的事情，要不要设计为Agentic的形式让Agent自己判断？
-- 调研并实现：权限控制
+- 权限相关的后续事项见 [task-042](docs/tasks/task-042.md)
 - 调研并实现：记忆系统
 - 调研并实现：Skills
-- 调研并实现：上下文压缩与 prompt cache
+- 调研并实现：上下文压缩
 - 调研并实现：定时任务
 - 调研并实现：聊天渠道和TUI接入（如 Telegram、weixin、qq），并且实现多槽渲染不同的item流
-- 调研并实现：崩溃恢复
+- 调研并实现：崩溃恢复（进程级；会话层的未配对调用修复与逐条落盘已由 005/007 完成）
 - 调研并实现：可以个Agent发语音、图片、视频； Agent可以语音发回来（可能需要接入语音模型）。
-- 以后再做：并行执行工具
+- 以后再做：并行执行工具（含调研 Responses API 的并行工具调用）
 - 以后再做：实时显示工具参数
 - 以后再做：插话持久化（排队中的插话在重启后恢复）
 - 以后再做：多模型与多存储的适配器解耦（六边形架构/中间层抽象，待出现第二个真实 SDK 或存储需求时再实施，遵循三次法则）
-- 以后再做：我记得Response API支持什么tool 并行？这个需要调研了解一下。
 - 可能会做的：自进化机制，比如context管理和记忆系统（比如压缩机制、记忆提取、管理或者检索机制等）的自进化（我意思是直接改变程序代码）。

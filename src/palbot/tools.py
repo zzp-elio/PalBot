@@ -1,7 +1,7 @@
 """工具：给模型看的 TOOLS 描述 + 真正执行的 TOOL_HANDLERS。
 
 加一个新工具 = 写一个函数 + 在 TOOL_HANDLERS 和 TOOLS 里各加一项。
-所有文件与 Shell 操作均受工作区沙箱与分级权限控制机制约束。
+文件与 Shell 操作先按权限模式判断；沙箱默认关闭，开启后 Shell 走 Seatbelt，文件工具限制在工作区内。
 """
 
 from __future__ import annotations

@@ -50,6 +50,9 @@ AGENTS.md / STATE.md      # 静态核心 / 唯一状态来源
 docs/tasks/task-xxx.md    # 任务卡
 docs/decisions/           # 技术决定（一个决定一个文件）
 docs/research/            # 调研笔记
+docs/guide/               # 技术专论（可直接修改，以代码为准）
+docs/testing.md           # 测试说明
+README.md                 # 项目入口与常用命令
 scripts/check_tasks.py    # 任务卡与 STATE.md 一致性检查
 src/palbot/  tests/       # 源码 / 测试
 ```

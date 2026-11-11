@@ -2,7 +2,7 @@
 
 > **文档定位**：PalBot 本地存储持久化与崩溃自愈核心解析。  
 > 本文深入剖析：**为什么全量覆写保存是“删库自杀”行为**、**工具执行中途被强杀（kill -9 / 断电）为何会导致会话永久死锁 400**、**单窗口长生命周期的抗造哲学**，以及 PalBot 如何通过 **Append-Only JSONL 格式**与**启动自愈修复器（`repair_unpaired_calls`）**让会话坚不可摧。  
-> **涉及核心源码**：[`src/palbot/session.py`](../../src/palbot/session.py)、[`src/palbot/cli.py`](../../src/palbot/cli.py)。
+> **涉及核心源码**：[`src/palbot/session.py`](../../src/palbot/session.py)、[`src/palbot/cli.py`](../../src/palbot/cli.py)、[`src/palbot/tui.py`](../../src/palbot/tui.py)。
 
 ---
 
@@ -242,7 +242,7 @@ def repair_unpaired_calls(
 | **会话历史加载与容错** | [`src/palbot/session.py`](../../src/palbot/session.py) | `load_history()` | 逐行容错读取 JSONL，过滤坏行，触发启动自愈 |
 | **孤儿调用扫描与缝合** | [`src/palbot/session.py`](../../src/palbot/session.py) | `repair_unpaired_calls()` | 扫描缺失 output 的 `function_call`，构造补偿项缝合闭环 |
 | **单行原子追加写盘** | [`src/palbot/session.py`](../../src/palbot/session.py) | `append_items()` | 以 `"a"` 模式写入信封包裹的带时区时间戳数据，强制 `flush` |
-| **默认会话路径引导** | [`src/palbot/cli.py`](../../src/palbot/cli.py) | `session_path` 引导配置 | 引导默认指向 `~/.palbot/main.jsonl`，落实单窗口定位 |
+| **默认会话路径引导** | [`src/palbot/tui.py`](../../src/palbot/tui.py)、[`src/palbot/cli.py`](../../src/palbot/cli.py) | `session_path` 引导配置 | 引导默认指向 `~/.palbot/main.jsonl`，落实单窗口定位 |
 
 ---
 

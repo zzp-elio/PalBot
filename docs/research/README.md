@@ -1,6 +1,6 @@
 # 调研笔记
 
-放各参考项目（Hermes、Codex、opencode、nanobot、DeepSeek dsh-superagent-prototype、learn-claude-code）的调研笔记。
+参考项目、版本和证据见各篇。
 
 笔记只是参考资料：规则以 `AGENTS.md` 为准，状态以 `STATE.md` 为准，技术决定以 `docs/decisions/` 为准。
 
@@ -11,3 +11,12 @@
 - [task-034：Seatbelt 路径规则、开源证据与本机实验](task-034-seatbelt.md)
 - [task-035：复合命令审批规则与开源证据](task-035-shell-permissions.md)
 - [task-036：按项目记住审批与开源证据](task-036-approval-memory.md)
+- [Agent 权限与安全实现对照](agent-permissions-and-security.md)
+- [多模态 Agent 设计](multimodal-agent-design.md)
+- [Pi 的 Agent 循环](pi-agent-loop.md)
+- [会话写盘时机](session-write-timing.md)
+- [单窗口会话持久化](single-window-persistence.md)
+- [task-037：Textual 外部文本按字面渲染（决定 012）](task-037-textual-markup.md)
+- [task-038：本会话精确审批（决定 011）](task-038-session-approvals.md)
+- [task-039：依赖目录证书包的实测（决定 013）](task-034-seatbelt.md#m1依赖目录证书包被误挡2026-11-11)
+- [task-040：Git 分支只读白名单的实测（决定 014）](task-035-shell-permissions.md#m2git-长参数缩写2026-11-11)

@@ -94,3 +94,4 @@ oss-ref 里没有基于 Textual 的项目可抄，所以以 Textual 源码行为
 - 见 [决定 012](../decisions/012-TUI外部文本按字面渲染.md) 和 [Textual 调研记录](../research/task-037-textual-markup.md)。
 - 验证：全量 pytest 321 项通过，覆盖 Textual 实际挂载、字面标签和沙箱开关提示。未连接真实模型。
 - task-038 整理同一弹窗时，确认按钮键位也按字面渲染，并保留工具标题、参数和结果各自的样式。
+- 更正（2026-11-11 复审）：证书（M1）和 git branch（M2）修复卡是 task-039、task-040。037 漏掉的附件文件名、顶栏路径见 task-043。

@@ -144,3 +144,4 @@ created: 2026-11-11
 - 审查时补充 `git branch --copy`：它是卡片已列出的 `-c` / `-C` 的长选项，同样可能创建分支，属于现有危险参数范围。
 - 验证：`uv run pytest` 共 262 项通过，`uv run ruff check .` 和 `uv run python scripts/check_tasks.py` 通过；使用假模型、临时文件和 TUI 测试验证审批文字与拒绝操作。已知合并短参数问题也在临时 Git 仓库中复现，证据见 [task-035 调研](../research/task-035-shell-permissions.md)。
 - 复审 M2 发现 Git 长选项缩写也会漏过原规则，已在 [task-040](task-040.md) 按 Letta Code 的只读白名单修复。见 [决定 014](../decisions/014-git-branch只读参数白名单.md)。
+- 审批记忆的演进见 task-036 和 task-038，现行规则见决定 011。

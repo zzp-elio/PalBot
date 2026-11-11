@@ -92,3 +92,4 @@ created: 2026-11-06
 ## 备注
 
 - **未来演进（LLM 审批模型 / Assisted Permissions）**：正如大厂最新趋势（如截图中的 Auto/Preview 和 Assisted Permissions），后续可在路线图中增加“专职审批模型（LLM Judge / Evaluator Agent）”，在工具调用前进行动态语义风险评估，与本卡的静态通配符/沙箱规则无缝衔接。
+- 后续替代：Seatbelt 规则见 task-034 / 决定 007。task-028 移除了 `*.jsonl` 拦截。子进程环境和输出隐藏见 task-033 / 决定 006。会话授权见 task-038 / 决定 011。当前 TUI 文件为 `src/palbot/tui.py`。

@@ -52,3 +52,36 @@
 固定来源：Letta Code `233c0034492b9782c9bec01002226b891e514745` 的 `src/permissions/read-only-shell.ts:395-473` 定义 `isReadOnlyGitBranchArgs`，无参数时返回 true，逐词消费明确的只读选项及其参数，只在出现列表选项后接收模式。`:1137-1147` 在调用该函数前检查 Git 通用限制。PalBot 复用原有拆段和 shlex 词表，用只读判定作为当前段的默认结果，匹配到的 Git 通用审批规则仍优先。这只验证静态词表和测试覆盖的命令，不模拟 Shell 展开或 Git 运行时配置。
 
 实测使用 `git version 2.54.0 (Apple Git-157)`，临时仓库隔离全局和系统 Git 配置。逐条执行 20 个通过白名单的查询及其组合，每次对比 `git branch --list`、`.git/config` 字节和 `git show-ref`，三者均保持一致。测试用例为 `test_allowed_git_branch_commands_preserve_repository_state`。实现见 [决定 014](../decisions/014-git-branch只读参数白名单.md)。
+
+## task-041 导读验证
+
+基于 PalBot `62f1e13` 的行为代码，逐条调用 `ToolPolicyEvaluator.evaluate("run_shell", command)`。没有预置授权，三列顺序为 manual、default、turbo。分类器不执行命令。
+
+```text
+ls                          ask   allow allow
+git status                  ask   allow allow
+cat .env                    deny  deny  deny
+rm a.txt                    ask   ask   allow
+git branch -D x             ask   ask   allow
+uv add requests             ask   ask   allow
+curl --version              ask   ask   allow
+echo $(printf ok)           ask   ask   allow
+mv drafts .cache/drafts     ask   ask   allow
+cat ../outside.txt          ask   allow allow
+echo one\necho two          ask   ask   allow
+```
+
+最后一行的 `\n` 表示实际换行。它和命令替换样本调用 `split_shell_segments()` 均返回 `None`。在 `ToolPolicyEvaluator.evaluate()` 中，此时只有整条命令的底线检查，Turbo 随后返回 ALLOW。default/manual 在无精确授权时返回 ASK。待讨论项见 [task-042](../tasks/task-042.md) 第 9 条。
+
+用 `.env.example` 推荐的只读路径通过 `wrap_seatbelt()` 启动真实 Seatbelt。工作区、文件、分支和外部文件都在同一个临时目录内布置，测试结束后自动清理。`ls`、`git status`、`rm a.txt`、`git branch -D x`、`curl --version`、无害的命令替换和工作区内的目录移动均返回 0。两个测试读取分别返回以下结果：
+
+```text
+cat .env: exit_code=1; cat: .env: Operation not permitted
+cat ../outside.txt: exit_code=1; cat: ../outside.txt: Operation not permitted
+```
+
+实际安装依赖的沙箱结果沿用 [task-039 联网实测](task-034-seatbelt.md#复审后仅豁免-cacertpem)。`curl --version` 只验证程序可启动，网络允许来自 `src/palbot/sandbox.py` 的 `(allow network*)` 规则。
+
+### 决定 014 的 Git 版本说明
+
+原问题复现记录中的 Git 2.49 对应本机 Homebrew Git 2.49.0，task-040 修复后的 20 条只读回归使用 Apple Git 2.54.0（Apple Git-157）。task-041 在同一个临时仓库、禁用系统和全局 Git 配置后，分别使用 `/opt/homebrew/bin/git` 与 `/usr/bin/git` 运行无副作用的 `branch --show-curr` 和 `branch -av`。两版均接受这两个样本，退出码均为 0，输出逐字节一致。前者验证长选项唯一前缀，后者验证合并短选项。结论仅限这些对照样本。决定 014 正文保留 `62f1e13` 的原文。

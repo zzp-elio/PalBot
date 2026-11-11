@@ -15,13 +15,13 @@
    - 每一个测试用例都 1:1 锚定历史上真实踩过的坑（如加密推理 400 崩溃、未配对工具调用、网络乱序串味、Ctrl+C 脏写）。
 3. **自包含与免维护**：
    - 使用 pytest 原生 fixture（如 `tmp_path`、`monkeypatch`、`capsys`）；
-   - 测试执行速度极快（全套 88 个测试耗时约 1 秒）。
+   - 测试数量和用时以 `uv run pytest` 的输出为准。
 
 ---
 
 ## 二、测试文件速查清单与防护场景
 
-全仓目前共 **11 个测试模块**，覆盖从底层协议到上层 CLI 与现代 TUI 的完整链路：
+全仓目前共 **20 个测试模块**，覆盖从底层协议到上层 CLI 与现代 TUI 的完整链路：
 
 | 测试文件 | 测试的核心内容 | 防范的真实翻车场景（痛感） |
 | :--- | :--- | :--- |
@@ -31,11 +31,20 @@
 | **`tests/test_stream_lifecycle.py`** | 8 大极端流生命周期的全流程集成测试（打断、网络断流、上游 503 报错、乱序 3-1-2-0 到达、原子落盘时序） | ① 纯思考中途按 Ctrl+C 导致历史留下半截垃圾数据；<br/>② 上游网络断流导致状态假死（抛 `StreamIncompleteError`）；<br/>③ 流中途写盘导致失败后产生不可逆的脏数据。 |
 | **`tests/test_wire.py`** | 协议适配层（`to_wire`、`build_input`、`LOCAL_KEYS`、墓碑过滤） | ① 将本地字段（如 `interrupted`）发给 API 触发官方网关 `400 Extra inputs`；<br/>② 回传带 `id` 的消息破坏官方父子调用配对；<br/>③ 过滤失效的旧推理项。 |
 | **`tests/test_session.py`** | 会话历史 JSONL 单文件持久化、未配对工具调用的自动安全修补 | ① 进程重启后历史丢失；<br/>② 用户在工具执行中途按 Ctrl+C，导致 `function_call` 缺乏对应的 `output`，下次请求直接触发官方 400 配对报错。 |
-| **`tests/test_tools.py`** | 工作区沙箱限制、读写与编辑工具执行、大文本输出截断（`truncate`） | ① 路径遍历攻击（`../../etc/passwd`）破坏系统文件；<br/>② 读写工作区外任意目录；<br/>③ 工具输出数万行撑爆上下文窗口。 |
+| **`tests/test_tools.py`** | 文件与 Shell 工具、模式审批、沙箱路径检查和输出处理 | 所有模式都拒绝敏感文件。沙箱开启时，文件工具也会拒绝工作区外路径。 |
 | **`tests/test_input.py`** | 后台 daemon 线程异步采集 stdin、线程安全队列、退出命令拦截、插话提取、TTY 硬件回显隔离（`suppress_echo`）、中断/退出安全还原、底层输入缓冲冲刷（`flush_pending_tty_input`） | ① 主线程阻塞在 `input()` 导致无法响应 Ctrl+C；<br/>② 用户在模型忙碌时打字被丢弃；<br/>③ 退出命令 `/exit` 误发给模型；<br/>④ 流式吐字时键盘按键争抢光标导致界面文字撕裂揉碎；<br/>⑤ 程序退出后终端 TTY 损坏失去回显。 |
 | **`tests/test_cli.py`** | 命令行交互终端 REPL、流式打字与整句打印切换、排队输入回放、流式回显抑制与插话捕获反馈集成 | ① 流式打字末尾漏换行导致界面黏连；<br/>② 中断后残留的排队输入被静默吞掉；<br/>③ 用户中途插话缺乏明确确认反馈。 |
 | **`tests/test_config.py`** | 配置加载（`.env` 解析、默认路径推导、工作区目录规范化） | ① 缺失配置静默运行后产生诡异报错；<br/>② API Key 路径未展开或环境变量未生效。 |
 | **`tests/test_smoke.py`** | 极简冒烟测试（包导入、结构完整性） | 环境损坏或模块语法错误在最早阶段被拦截。 |
+| **`tests/test_security.py`** | Shell 拆段、权限模式、底线及精确授权 | 防止只读判断或权限优先级回退。 |
+| **`tests/test_sandbox.py`** | Seatbelt 规则生成、路径转义和规则顺序 | 避免错误规则开放本应保护的路径。 |
+| **`tests/test_sandbox_live.py`** | 在 macOS 的 sandbox-exec 中执行本地命令 | 验证实际文件访问与证书限制，需 macOS 原生沙箱。 |
+| **`tests/test_tui_approval.py`** | TUI 审批弹窗、按键和授权回调 | 防止取消、拒绝和本会话授权被误处理。 |
+| **`tests/test_turn_control.py`** | 取消令牌、关闭流和取消等待审批 | 确保协作式中断能解除阻塞。 |
+| **`tests/test_media.py`** | 媒体识别、压缩和内容寻址存储 | 防止媒体重复保存和错误识别。 |
+| **`tests/test_tools_multimodal.py`** | 文件工具返回图片和音频、写入媒体存储 | 防止多模态读绕过权限或让会话膨胀。 |
+| **`tests/test_wire_multimodal.py`** | 将本地媒体引用装配成 API 输入 | 处理缺失附件并避免把本地字段发给 API。 |
+| **`tests/test_multimodal_dual_basket.py`** | 用户文字与附件独立暂存，提交时合并 | 防止多附件与正文串位或被提前发送。 |
 
 ---
 
@@ -44,12 +53,12 @@
 在本地终端运行：
 
 ```bash
-# 1. 运行全部单元与集成测试（毫秒级极速）
+# 1. 运行全部单元与集成测试
 uv run pytest
 
-# 2. 运行代码规范与类型合规检查
+# 2. 运行代码规范检查
 uv run ruff check .
 
 # 3. 运行任务卡与 STATE.md 强一致性检查
-python3 scripts/check_tasks.py
+uv run python scripts/check_tasks.py
 ```

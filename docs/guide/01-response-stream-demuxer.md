@@ -2,7 +2,7 @@
 
 > **文档定位**：PalBot 底层流式通信核心解析。  
 > 本文以一个**覆盖“思考 ➔ 中途回复 ➔ 工具调用 ➔ 网络乱序 ➔ 中途打断”全部情况的标准端到端真实用例（Canonical Example）**为主线，逐事件剖析底层数据流转、内存插槽状态机与终端渲染逻辑。  
-> **涉及核心源码**：[`src/palbot/stream.py`](../../src/palbot/stream.py)、[`src/palbot/cli.py`](../../src/palbot/cli.py)、[`src/palbot/agent.py`](../../src/palbot/agent.py)。
+> **涉及核心源码**：[`src/palbot/stream.py`](../../src/palbot/stream.py)、[`src/palbot/cli.py`](../../src/palbot/cli.py)（CLI 渲染入口）、[`src/palbot/tui.py`](../../src/palbot/tui.py)（TUI 使用相同回调接口）、[`src/palbot/agent.py`](../../src/palbot/agent.py)。
 
 ---
 
@@ -228,7 +228,7 @@ PalBot> 文件读取完毕，tools.py 包含了工具注册表与核心实现。
 ### 分支 A：流在思考中途被中断
 - `output_item.added` 确定槽位类型；推理增量进入 `reasoning_buffer`，正文和拒答增量按类型和收到的顺序进入 `content_parts`。缺少 added 的推理增量也会把槽位标记为 reasoning。
 - [`settle_interrupt()`](../../src/palbot/stream.py) 按 `output_index` 排序：已完成正文保留 done 快照，未完成正文保留增量并标记 `interrupted`，推理与工具调用全部丢弃。
-- 这描述的是流接收层的结算行为。当前 TUI 的 Ctrl+C **还不会真正停止后台线程**，该交互留给 task-032；不能把这里的结算测试当作 TUI 中断已完成的证据。
+- 这描述的是流接收层的结算行为。TUI 的 Ctrl+C 协作式取消已由 [task-032](../tasks/task-032.md) 实现，见 [决定 005](../decisions/005-当前回合的协作式中断.md)。
 
 ### 分支 B：用户在“中途说明与工具之间”按下 Ctrl+C
 - **发生时机**：在 `[020]` 与 `[023]` 之间（说明正文已收完，工具参数刚吐了一半时）用户打断；
