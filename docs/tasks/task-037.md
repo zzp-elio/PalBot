@@ -1,7 +1,7 @@
 ---
 id: task-037
 title: TUI 卡片不再把外部文本当 markup 解析（修复 MarkupError 崩溃）
-status: todo
+status: done
 depends_on: [task-036]
 created: 2026-11-11
 ---
@@ -49,7 +49,7 @@ textual.markup.MarkupError: Expected markup value (found "&rows=10','https://api
 
 另外，有几处固定文字里本身就带方括号，会被 Textual 当成标签而**静默吞掉**，需要在测试里确认：`InterjectionCard` 的 `[已排队插话]`、`CacheStatsCard` 的 `[提示词缓存]`、`/sandbox` 提示里的 `[ON]` / `[OFF]`（`tui.py:1024-1036`）。
 
-## 参考
+## 参考的 OSS 实现
 
 | 来源 | 位置 | 做法 |
 |---|---|---|
@@ -58,7 +58,7 @@ textual.markup.MarkupError: Expected markup value (found "&rows=10','https://api
 
 oss-ref 里没有基于 Textual 的项目可抄，所以以 Textual 源码行为和 PalBot 已有写法为准。
 
-## 做什么
+## 如何做（技术实现）
 
 1. `ToolCallCard`：`_format()` 改为返回 `rich.text.Text`，用 `Text.assemble((固定前缀, 样式), (外部文本, 样式), ...)` 拼接；工具名、参数、结果预览都作为纯文本段。删掉这里对 `escape()` 的使用。
 2. `InterjectionCard`：同样改成 `Text.assemble`，`[已排队插话]` 作为普通文字显示出来。
@@ -69,7 +69,12 @@ oss-ref 里没有基于 Textual 的项目可抄，所以以 Textual 源码行为
 5. 删掉不再使用的 `from rich.markup import escape`（如果全文件已无用处）。
 6. 不改卡片的 CSS class、挂载顺序和外观颜色。
 
-## 验收
+## 要创建或修改的文件
+
+- `src/palbot/tui.py`、`tests/test_tui.py`、`STATE.md`。
+- 新增决定 012 和对应的调研笔记，记录 Textual 版本、渲染路径和复现证据。决定 011 留给 task-038 的新裁决。
+
+## 验收标准
 
 1. 新增回归测试（`tests/test_tui.py`）：在 Textual `run_test()` 里挂载 `ToolCallCard("run_shell", args)`，其中 `args` 包含上面那段原样字符串（`['https://...&rows=10','https://...&per-page=10']`）；断言不抛异常，并且渲染出的纯文本里包含 `&rows=10` 和 `['https://`。
 2. 同样的字符串作为工具**结果**、`InterjectionCard` 内容、`SystemNoticeCard(str(...))` 内容各测一次，不崩、原文可见。
@@ -78,7 +83,14 @@ oss-ref 里没有基于 Textual 的项目可抄，所以以 Textual 源码行为
 5. `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过。
 6. 手动：`palbot` 里让模型执行一条参数含 `['a=1&b=2']` 的 `run_shell`，TUI 不退出，工具卡片原样显示。
 
+## 不要做的事
+
+- 不改 Agent、权限或沙箱逻辑，不改卡片的 CSS class、顺序和颜色。
+
 ## 备注
 
 - 这是显示层 bug，和 036 的审批记忆无关；但两张卡都改 `tui.py`，所以依赖 036 完成后再做，避免冲突。
-- 完成后在 STATE.md 把本卡和顺延后的 038（M1 证书）、039（M2 git branch）一起更新。
+- 证书和 git branch 修复由 task-038 重新排期。本卡只同步自己的状态。
+- 见 [决定 012](../decisions/012-TUI外部文本按字面渲染.md) 和 [Textual 调研记录](../research/task-037-textual-markup.md)。
+- 验证：全量 pytest 321 项通过，覆盖 Textual 实际挂载、字面标签和沙箱开关提示。未连接真实模型。
+- task-038 整理同一弹窗时，确认按钮键位也按字面渲染，并保留工具标题、参数和结果各自的样式。

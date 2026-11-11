@@ -22,7 +22,6 @@ from typing import Any
 from openai import OpenAI
 from rich.console import Group
 from rich.markdown import Markdown
-from rich.markup import escape
 from rich.text import Text
 from textual import events, on, work
 from textual.app import App, ComposeResult
@@ -470,20 +469,17 @@ class ToolCallCard(Static):
             classes="chat-card tool-card",
         )
 
-    def _format(self, name: str, args: str, res: Any | None) -> str:
-        safe_name = escape(name)
-        body = f"[bold #93c5fd]🛠️ 工具 · {safe_name}[/bold #93c5fd]"
+    def _format(self, name: str, args: str, res: Any | None) -> Text:
+        body = Text.assemble((f"🛠️ 工具 · {name}", "bold #93c5fd"))
         if args and args != "{}":
-            safe_args = escape(args)
-            body += f"\n[dim #94a3b8]↳ 参数: {safe_args}[/dim #94a3b8]"
+            body.append(f"\n↳ 参数: {args}", style="dim #94a3b8")
         if res is not None:
             if isinstance(res, (list, dict)):
                 res_text = extract_text_content(res)
             else:
                 res_text = str(res)
             preview = res_text[:200] + ("..." if len(res_text) > 200 else "")
-            safe_preview = escape(preview)
-            body += f"\n[dim #86efac]↳ 结果: {safe_preview}[/dim #86efac]"
+            body.append(f"\n↳ 结果: {preview}", style="dim #86efac")
         return body
 
 
@@ -491,22 +487,21 @@ class InterjectionCard(Static):
     """插话排队反馈卡片。"""
 
     def __init__(self, content: str) -> None:
-        safe_content = escape(content)
         super().__init__(
-            f"[bold #c084fc]↳ [已排队插话][/bold #c084fc] {safe_content}",
+            Text.assemble(("↳ [已排队插话]", "bold #c084fc"), " ", content),
             classes="chat-card interjection-card",
         )
 
 
 class SystemNoticeCard(Static):
-    """系统提示或警告卡片。"""
+    """系统提示或警告卡片。markup=True 仅用于代码内固定提示。"""
 
     def __init__(self, notice: str, *, markup: bool = False) -> None:
-        safe_notice = notice if markup else escape(notice)
-        super().__init__(
-            f"[bold orange3]! {safe_notice}[/bold orange3]",
-            classes="chat-card system-notice-card",
+        content = (
+            Text(f"! {notice}", style="bold orange3")
+            if not markup else f"[bold orange3]! {notice}[/bold orange3]"
         )
+        super().__init__(content, classes="chat-card system-notice-card")
 
 
 class CacheStatsCard(Static):
@@ -515,7 +510,7 @@ class CacheStatsCard(Static):
     def __init__(self, cached: int, total: int) -> None:
         pct = f"{(cached / total * 100):.1f}%" if total > 0 else "0.0%"
         super().__init__(
-            f"[dim #6ee7b7]⚡ [提示词缓存] 命中 {cached}/{total} tokens ({pct})[/dim #6ee7b7]",
+            Text(f"⚡ [提示词缓存] 命中 {cached}/{total} tokens ({pct})", style="dim #6ee7b7"),
             classes="chat-card cache-card",
         )
 
@@ -913,9 +908,9 @@ class PalBotApp(App):
         if text in ("/mode", "/permissions", "/permission"):
             mode = get_permission_mode() if get_permission_mode is not None else "default"
             sb = (
-                "开启 [ON]"
+                "开启 (ON)"
                 if (is_sandbox_terminal_enabled and is_sandbox_terminal_enabled())
-                else "关闭 [OFF]"
+                else "关闭 (OFF)"
             )
             notice = (
                 f"🛡️  [bold #38bdf8]权限与物理沙箱状态[/bold #38bdf8]\n"
@@ -1022,7 +1017,7 @@ class PalBotApp(App):
             if new_state:
                 await scroll.mount(
                     SystemNoticeCard(
-                        "📦 终端内核沙箱已 [bold green]开启 [ON][/bold green]："
+                        "📦 终端内核沙箱已 [bold green]开启 (ON)[/bold green]："
                         "激活 macOS Seatbelt 物理写隔离，除工作区外全盘禁止写入。",
                         markup=True,
                     )
@@ -1030,7 +1025,7 @@ class PalBotApp(App):
             else:
                 await scroll.mount(
                     SystemNoticeCard(
-                        "⚠️ 终端内核沙箱已 [bold red]关闭 [OFF][/bold red]："
+                        "⚠️ 终端内核沙箱已 [bold red]关闭 (OFF)[/bold red]："
                         "子进程将直接使用当前用户常规权限运行。",
                         markup=True,
                     )

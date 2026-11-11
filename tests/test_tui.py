@@ -36,6 +36,40 @@ from palbot.tui import (
 from palbot.turn_control import TurnControl
 
 
+def test_tui_renders_external_card_text_literally(tmp_path, monkeypatch):
+    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
+    payload = (
+        "['https://example.invalid?query=MemoryQA&rows=10',"
+        "'https://example.invalid?search=MemoryQA&per-page=10']"
+        r" [bold]普通文本[/bold] [/] [link=x] [ ] \["
+    )
+
+    async def _run():
+        app = PalBotApp(session_path=tmp_path / "session.jsonl")
+        async with app.run_test() as pilot:
+            cards = (
+                ToolCallCard("[red]run_shell[/red]", payload),
+                ToolCallCard("执行结果", "", payload),
+                InterjectionCard(payload),
+                SystemNoticeCard(payload),
+            )
+            scroll = app.query_one(VerticalScroll)
+            await scroll.mount(*cards, CacheStatsCard(5, 10))
+            await pilot.pause()
+            for card in cards:
+                assert payload in str(card.render())
+            assert "[red]run_shell[/red]" in str(cards[0].render())
+            assert "[已排队插话]" in str(cards[2].render())
+            assert "[提示词缓存]" in str(app.query_one(CacheStatsCard).render())
+
+            for command, expected in (("/sandbox on", "开启 (ON)"), ("/sandbox off", "关闭 (OFF)")):
+                app.query_one("#prompt-input", Input).value = command
+                await pilot.press("enter")
+                assert expected in str(app.query(SystemNoticeCard).last().render())
+
+    asyncio.run(_run())
+
+
 def test_tui_shows_dotenv_names_but_not_values(tmp_path, monkeypatch):
     monkeypatch.setenv("PALBOT_TUI_VALUE", "fake-tui-token-123")
 
