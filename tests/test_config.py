@@ -39,6 +39,14 @@ def test_load_config_custom_workspace(monkeypatch, tmp_path):
     assert cfg.workspace_dir == custom_dir.resolve()
 
 
+def test_load_config_reads_colon_separated_sandbox_paths(monkeypatch):
+    monkeypatch.setenv("PALBOT_API_KEY", "fake-key")
+    monkeypatch.setenv("PALBOT_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("PALBOT_MODEL", "fake-model")
+    monkeypatch.setenv("PALBOT_SANDBOX_READ_PATHS", "/tool/a:: ~/tool/b :")
+    assert load_config().sandbox_read_paths == ("/tool/a", "~/tool/b")
+
+
 def test_load_environment_preserves_existing_values_and_dotenv_metadata(monkeypatch, tmp_path):
     from openai import OpenAI
 

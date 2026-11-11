@@ -8,3 +8,4 @@
 - [task-032：中断边界与本机 SDK 验证](task-032-interruptibility.md)
 - [开源项目如何停止当前工作和后台任务](oss-stop-and-background-work.md)
 - [task-033：环境变量和工具输出中的密钥](task-033-secret-handling.md)
+- [task-034：Seatbelt 路径规则、开源证据与本机实验](task-034-seatbelt.md)

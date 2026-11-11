@@ -16,6 +16,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from palbot.media import DEFAULT_MEDIA_DIR
 from palbot.sandbox import is_seatbelt_available, wrap_seatbelt
 from palbot.security import (
     ApprovalMemory,
@@ -333,6 +334,8 @@ def run_shell(
     *,
     control: TurnControl | None = None,
     dotenv_data: Mapping[str, str | None] | None = None,
+    sandbox_read_paths: tuple[str, ...] = (),
+    session_path: Path | None = None,
 ) -> str:
     try:
         check_command_safety(command)
@@ -346,7 +349,16 @@ def run_shell(
     command_env = os.environ.copy()
 
     sandboxed = is_sandbox_terminal_enabled() and is_seatbelt_available()
-    cmd_args = wrap_seatbelt(command, workdir, cwd=workdir) if sandboxed else command
+    if sandboxed:
+        actual_session = session_path or Path(
+            os.environ.get("PALBOT_SESSION_PATH", "~/.palbot/main.jsonl")
+        ).expanduser()
+        cmd_args = wrap_seatbelt(
+            command, workdir, cwd=workdir, palbot_home=Path.home() / ".palbot",
+            media_dir=DEFAULT_MEDIA_DIR, extra_read=sandbox_read_paths, session_path=actual_session,
+        )
+    else:
+        cmd_args = command
     process = subprocess.Popen(
         cmd_args,
         shell=not sandboxed,

@@ -280,6 +280,8 @@ def main() -> None:
                     on_reasoning_delta=on_reasoning_delta,
                     on_reasoning_done=on_reasoning_done,
                     dotenv_data=dotenv_data,
+                    sandbox_read_paths=config.sandbox_read_paths,
+                    session_path=session_path,
                 )
         except openai.APIError as e:
             if reasoning_streaming:

@@ -30,6 +30,7 @@ class Config:
     workspace_dir: Path
     permission_mode: str = "default"  # manual | default | turbo
     sandbox_terminal: bool = False     # 是否对终端命令开启 macOS Seatbelt 物理沙箱
+    sandbox_read_paths: tuple[str, ...] = ()
 
 
 def load_config() -> Config:
@@ -51,6 +52,10 @@ def load_config() -> Config:
 
     sandbox_terminal_env = os.environ.get("PALBOT_SANDBOX_TERMINAL", "").lower()
     sandbox_terminal = sandbox_terminal_env in ("1", "true", "yes", "on")
+    sandbox_read_paths = tuple(
+        path.strip() for path in os.environ.get("PALBOT_SANDBOX_READ_PATHS", "").split(os.pathsep)
+        if path.strip()
+    )
 
     return Config(
         api_key=os.environ["PALBOT_API_KEY"],
@@ -59,4 +64,5 @@ def load_config() -> Config:
         workspace_dir=workspace_dir,
         permission_mode=permission_mode,
         sandbox_terminal=sandbox_terminal,
+        sandbox_read_paths=sandbox_read_paths,
     )

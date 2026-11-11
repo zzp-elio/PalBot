@@ -581,6 +581,7 @@ class PalBotApp(App):
         session_path: Path | None = None,
         cache_key: str = "palbot-default",
         dotenv_data: dict[str, str | None] | None = None,
+        sandbox_read_paths: tuple[str, ...] = (),
     ) -> None:
         super().__init__()
         self.client = client
@@ -589,6 +590,7 @@ class PalBotApp(App):
         self.session_path = session_path or Path("~/.palbot/main.jsonl").expanduser()
         self.cache_key = cache_key
         self.dotenv_data = dict(dotenv_data or {})
+        self.sandbox_read_paths = sandbox_read_paths
 
         self.input_queue: queue.Queue[str | None] = queue.Queue()
         self._turn_state = "idle"
@@ -1116,6 +1118,8 @@ class PalBotApp(App):
                 on_usage=on_usage,
                 control=control,
                 dotenv_data=self.dotenv_data,
+                sandbox_read_paths=self.sandbox_read_paths,
+                session_path=self.session_path,
             )
         except TurnInterrupted:
             self.call_from_thread(self._mount_notice, "已中断本回合。")
@@ -1314,6 +1318,7 @@ def main() -> None:
         session_path=session_path,
         cache_key=cache_key,
         dotenv_data=dotenv_data,
+        sandbox_read_paths=config.sandbox_read_paths,
     )
     app.run()
 

@@ -9,12 +9,15 @@
 """
 
 import asyncio
+import json
+import shlex
 import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from openai.types.responses import ResponseOutputMessage
+import pytest
+from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
 from textual.containers import VerticalScroll
 from textual.widgets import Input, Label
 
@@ -45,6 +48,69 @@ def test_tui_shows_dotenv_names_but_not_values(tmp_path, monkeypatch):
             notice = str(app.query_one(SystemNoticeCard).render())
             assert "PALBOT_TUI_VALUE" in notice
             assert "fake-tui-token-123" not in notice
+
+    asyncio.run(_run())
+
+
+def test_tui_passes_sandbox_paths_and_session_to_real_shell(tmp_path, monkeypatch):
+    from palbot.sandbox import is_seatbelt_available
+
+    if not is_seatbelt_available():
+        pytest.skip("需要 macOS 的 sandbox-exec")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    readonly = tmp_path / "toolchain"
+    readonly.mkdir()
+    (readonly / "data.txt").write_text("FAKE_TOOL_DATA")
+    session = workspace / "private-session" / "main.jsonl"
+    session.parent.mkdir()
+    monkeypatch.setattr("palbot.tools._WORKSPACE", workspace)
+    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
+    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", True)
+
+    command = f"cat {shlex.quote(str(readonly / 'data.txt'))}; cat {shlex.quote(str(session))}"
+    call = ResponseFunctionToolCall(
+        type="function_call", call_id="sandbox-tui", name="run_shell",
+        arguments=json.dumps({"command": command}),
+    )
+    answer = ResponseOutputMessage(
+        id="sandbox-tui-answer", type="message", role="assistant", status="completed",
+        content=[{"type": "output_text", "text": "完成", "annotations": []}],
+    )
+
+    class Client:
+        def __init__(self):
+            self.responses = self
+            self.count = 0
+
+        def create(self, **kwargs):
+            self.count += 1
+            item = call if self.count == 1 else answer
+            return iter([
+                SimpleNamespace(type="response.output_item.done", item=item),
+                SimpleNamespace(type="response.completed"),
+            ])
+
+    async def _run():
+        app = PalBotApp(
+            client=Client(), session_path=session, sandbox_read_paths=(str(readonly),),
+        )
+        async with app.run_test() as pilot:
+            app.query_one("#prompt-input", Input).value = "请执行验证"
+            await pilot.press("enter")
+            for _ in range(500):
+                if app.client.count == 2 and not app.is_busy:
+                    break
+                await asyncio.sleep(0.01)
+            assert app.client.count == 2 and not app.is_busy
+            output = next(
+                item["output"] for item in app.history if item.get("type") == "function_call_output"
+            )
+            assert "FAKE_TOOL_DATA" in output
+            assert "Operation not permitted" in output
+            assert len(app.query(ToolCallCard)) == 2
+            assert session.exists()
 
     asyncio.run(_run())
 

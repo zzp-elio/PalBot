@@ -65,6 +65,8 @@ def run_tool(
     control: TurnControl | None = None,
     *,
     dotenv_data: Mapping[str, str | None] | None = None,
+    sandbox_read_paths: tuple[str, ...] = (),
+    session_path: Path | None = None,
 ) -> Any:
     """执行一个 function_call；任何错误都变成文本交还给模型，让它自己调整。"""
     handler = TOOL_HANDLERS.get(item.name)
@@ -75,7 +77,10 @@ def run_tool(
         if control is not None:
             control.raise_if_cancelled()
         if item.name == "run_shell":
-            res = handler(**args, control=control, dotenv_data=dotenv_data)
+            res = handler(
+                **args, control=control, dotenv_data=dotenv_data,
+                sandbox_read_paths=sandbox_read_paths, session_path=session_path,
+            )
         else:
             res = handler(**args)
         if isinstance(res, str):
@@ -129,6 +134,8 @@ def agent_loop(
     on_usage: Callable[[int, int], None] | None = None,
     control: TurnControl | None = None,
     dotenv_data: Mapping[str, str | None] | None = None,
+    sandbox_read_paths: tuple[str, ...] = (),
+    session_path: Path | None = None,
 ) -> str:
     """跑完一个回合，直接往 history 里追加；返回模型最后的文字回复。
 
@@ -268,8 +275,11 @@ def agent_loop(
                     control.raise_if_cancelled()
                 print(f"  [工具] {call.name} {call.arguments}")
                 call_start_time = time.monotonic()
-                if dotenv_data:
-                    tool_output = run_tool(call, control, dotenv_data=dotenv_data)
+                if dotenv_data or sandbox_read_paths or session_path is not None:
+                    tool_output = run_tool(
+                        call, control, dotenv_data=dotenv_data,
+                        sandbox_read_paths=sandbox_read_paths, session_path=session_path,
+                    )
                 elif control is not None:
                     tool_output = run_tool(call, control)
                 else:
@@ -327,6 +337,8 @@ def step(
     on_reasoning_done: Callable[[], None] | None = None,
     on_usage: Callable[[int, int], None] | None = None,
     dotenv_data: Mapping[str, str | None] | None = None,
+    sandbox_read_paths: tuple[str, ...] = (),
+    session_path: Path | None = None,
 ) -> str:
     """执行单个交互回合：组装多模态用户消息，追加至 history 并驱动 agent_loop。"""
     user_item = create_multimodal_message(text, attachments=attachments)
@@ -345,4 +357,6 @@ def step(
         on_reasoning_done=on_reasoning_done,
         on_usage=on_usage,
         dotenv_data=dotenv_data,
+        sandbox_read_paths=sandbox_read_paths,
+        session_path=session_path,
     )

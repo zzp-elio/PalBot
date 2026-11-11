@@ -8,6 +8,7 @@
 
 - task-001 ~ task-033 已完成；task-032 的 shell 清理缺口已复现并补修。
 - [task-033](docs/tasks/task-033.md) 已按用户确认的方案允许命令使用环境变量，并隐藏 shell 工具输出里的已知值。
+- [task-034](docs/tasks/task-034.md) 已完成 Seatbelt 沙箱本土化，并已修复敏感文件规则误挡系统证书的问题；证据见任务卡及调研记录。
 
 ## 任务索引
 
@@ -44,6 +45,7 @@
 - [task-031](docs/tasks/task-031.md) | done | 流中断语义修正与流内错误事件、refusal 处理
 - [task-032](docs/tasks/task-032.md) | done | 协作式中断：Ctrl+C 真正停住回合（取消令牌与界面解耦）
 - [task-033](docs/tasks/task-033.md) | done | Shell 可用的环境变量与工具输出隐藏
+- [task-034](docs/tasks/task-034.md) | done | Seatbelt 沙箱按 nanobot 重写（本土化：~/.palbot 屏蔽、工具链只读路径可配置、内核拒读敏感文件）
 
 ## 路线图（尚未建卡）
 

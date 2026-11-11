@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import threading
 import time
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from openai.types.responses import (
 
 import palbot.agent
 from palbot.agent import StreamIncompleteError, agent_loop, build_input
+from palbot.sandbox import is_seatbelt_available
 from palbot.turn_control import TurnControl, TurnInterrupted
 
 
@@ -107,6 +109,45 @@ def test_shell_exception_text_is_redacted(monkeypatch):
     result = palbot.agent.run_tool(call, dotenv_data={"PALBOT_DEMO_VALUE": "fake-token-123456"})
     assert "[已隐藏:PALBOT_DEMO_VALUE]" in result
     assert "fake-token-123456" not in result
+
+
+@pytest.mark.skipif(not is_seatbelt_available(), reason="需要 macOS 的 sandbox-exec")
+def test_agent_passes_sandbox_paths_and_actual_session_to_shell(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    readonly = tmp_path / "toolchain"
+    readonly.mkdir()
+    (readonly / "data.txt").write_text("FAKE_TOOL_DATA")
+    session_dir = workspace / "private-session"
+    session_dir.mkdir()
+    session = session_dir / "main.jsonl"
+    session.write_text("FAKE_SESSION_CONTENT")
+    monkeypatch.setattr("palbot.tools._WORKSPACE", workspace)
+    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
+    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", True)
+    command = f"cat {shlex.quote(str(readonly / 'data.txt'))}; cat {shlex.quote(str(session))}"
+    call = ResponseFunctionToolCall(
+        type="function_call", call_id="sandbox-call", name="run_shell",
+        arguments=json.dumps({"command": command}),
+    )
+    answer = ResponseOutputMessage(
+        id="sandbox-msg", type="message", role="assistant", status="completed",
+        content=[{"type": "output_text", "text": "完成", "annotations": []}],
+    )
+    client = FakeClient(outputs=[
+        [item_done_event(call), completed_event()],
+        [item_done_event(answer), completed_event()],
+    ])
+    saved = []
+    agent_loop(
+        client, "fake", [], saved.append, lambda *_: None, lambda *_: None,
+        cache_key="k", drain_steer=lambda: [], sandbox_read_paths=(str(readonly),),
+        session_path=session,
+    )
+    result = next(item["output"] for item in saved if item.get("type") == "function_call_output")
+    assert "FAKE_TOOL_DATA" in result
+    assert "FAKE_SESSION_CONTENT" not in result
+    assert "Operation not permitted" in result
 
 
 def test_one_tool_round_then_text(tmp_path, monkeypatch):
