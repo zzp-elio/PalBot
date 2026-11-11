@@ -19,7 +19,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-from dotenv import load_dotenv
 from openai import OpenAI
 from rich.console import Group
 from rich.markdown import Markdown
@@ -34,7 +33,7 @@ from textual.widgets import Button, Input, Label, Static
 from textual.worker import Worker, WorkerState
 
 from palbot.agent import StreamIncompleteError, agent_loop
-from palbot.config import load_config
+from palbot.config import available_dotenv_names, load_config, load_environment
 from palbot.input import drain_queue_steer, drain_queued_inputs
 from palbot.media import (
     SUPPORTED_AUDIO_EXTS,
@@ -581,6 +580,7 @@ class PalBotApp(App):
         history: list[dict[str, Any]] | None = None,
         session_path: Path | None = None,
         cache_key: str = "palbot-default",
+        dotenv_data: dict[str, str | None] | None = None,
     ) -> None:
         super().__init__()
         self.client = client
@@ -588,6 +588,7 @@ class PalBotApp(App):
         self.history: list[dict[str, Any]] = history if history is not None else []
         self.session_path = session_path or Path("~/.palbot/main.jsonl").expanduser()
         self.cache_key = cache_key
+        self.dotenv_data = dict(dotenv_data or {})
 
         self.input_queue: queue.Queue[str | None] = queue.Queue()
         self._turn_state = "idle"
@@ -718,6 +719,10 @@ class PalBotApp(App):
         """应用挂载后自举加载已有历史记录，并聚焦底部输入框。"""
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         inp = self.query_one("#prompt-input", HistoryInput)
+
+        names = available_dotenv_names(self.dotenv_data)
+        if names:
+            await scroll.mount(SystemNoticeCard(f"命令可使用的环境变量：{', '.join(names)}"))
 
         for raw_entry in self.history:
             item = raw_entry.get("item", raw_entry) if isinstance(raw_entry, dict) else {}
@@ -1110,6 +1115,7 @@ class PalBotApp(App):
                 on_reasoning_done=on_reasoning_done,
                 on_usage=on_usage,
                 control=control,
+                dotenv_data=self.dotenv_data,
             )
         except TurnInterrupted:
             self.call_from_thread(self._mount_notice, "已中断本回合。")
@@ -1287,7 +1293,7 @@ class PalBotApp(App):
 
 def main() -> None:
     """TUI 主入口。"""
-    load_dotenv()
+    dotenv_data = load_environment()
     config = load_config()
     if set_workspace is not None:
         set_workspace(config.workspace_dir)
@@ -1307,6 +1313,7 @@ def main() -> None:
         history=history,
         session_path=session_path,
         cache_key=cache_key,
+        dotenv_data=dotenv_data,
     )
     app.run()
 

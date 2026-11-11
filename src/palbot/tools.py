@@ -7,10 +7,11 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -262,18 +263,32 @@ SENSITIVE_ENV_KEYS = {
 }
 
 
-def sanitize_env(env: dict[str, str] | None = None) -> dict[str, str]:
-    """从环境变量中剔除敏感凭证与密钥，防止子进程泄漏。"""
+def redact_shell_output(
+    text: str,
+    dotenv_data: Mapping[str, str | None] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """隐藏已知的非空原值；命令本身仍可使用实际环境。"""
     source = os.environ if env is None else env
-    clean = {}
-    for k, v in source.items():
-        upper = k.upper()
-        if k in SENSITIVE_ENV_KEYS or upper.endswith(
+    dotenv_data = dotenv_data or {}
+    values: dict[str, str] = {}
+    for name, raw_value in sorted(dotenv_data.items()):
+        for value in (raw_value, source.get(name)):
+            if value:
+                values.setdefault(value, name)
+    for name, value in sorted(source.items()):
+        if value and (name in SENSITIVE_ENV_KEYS or name.upper().endswith(
             ("_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD")
-        ):
-            continue
-        clean[k] = v
-    return clean
+        )):
+            values.setdefault(value, name)
+    if not values:
+        return text
+
+    # 长值先匹配，且不再次替换新生成的占位符。
+    ordered_values = sorted(values, key=len, reverse=True)
+    pattern = re.compile("|".join(re.escape(value) for value in ordered_values))
+    return pattern.sub(lambda match: f"[已隐藏:{values[match.group()]}]", text)
 
 
 def check_command_safety(command: str) -> None:
@@ -317,17 +332,18 @@ def run_shell(
     command: str,
     *,
     control: TurnControl | None = None,
+    dotenv_data: Mapping[str, str | None] | None = None,
 ) -> str:
     try:
         check_command_safety(command)
     except ToolPermissionError as e:
-        return str(e)
+        return redact_shell_output(str(e), dotenv_data)
 
     if control is not None:
         control.raise_if_cancelled()
 
     workdir = get_workspace()
-    clean_env = sanitize_env()
+    command_env = os.environ.copy()
 
     sandboxed = is_sandbox_terminal_enabled() and is_seatbelt_available()
     cmd_args = wrap_seatbelt(command, workdir, cwd=workdir) if sandboxed else command
@@ -335,7 +351,7 @@ def run_shell(
         cmd_args,
         shell=not sandboxed,
         cwd=workdir,
-        env=clean_env,
+        env=command_env,
         # TUI 的命令不能继承交互终端，否则停止子进程可能影响同一窗口。
         stdin=subprocess.DEVNULL if control is not None else None,
         stdout=subprocess.PIPE,
@@ -354,10 +370,12 @@ def run_shell(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _stop_shell(process)
-                return f"命令超时（{SHELL_TIMEOUT} 秒）：{command}"
+                result = f"命令超时（{SHELL_TIMEOUT} 秒）：{command}"
+                return redact_shell_output(result, dotenv_data, env=command_env)
             try:
                 stdout, stderr = process.communicate(timeout=min(0.1, remaining))
-                return f"exit_code: {process.returncode}\n{stdout}{stderr}"
+                result = f"exit_code: {process.returncode}\n{stdout}{stderr}"
+                return redact_shell_output(result, dotenv_data, env=command_env)
             except subprocess.TimeoutExpired:
                 continue
     except KeyboardInterrupt:

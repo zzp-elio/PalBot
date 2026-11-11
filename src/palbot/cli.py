@@ -7,11 +7,10 @@ import threading
 from pathlib import Path
 
 import openai
-from dotenv import load_dotenv
 from openai import OpenAI
 
 from palbot.agent import StreamIncompleteError, agent_loop
-from palbot.config import load_config
+from palbot.config import load_config, load_environment
 from palbot.input import (
     drain_queue_steer,
     drain_queued_inputs,
@@ -43,7 +42,7 @@ except ImportError:  # pragma: no cover
 
 
 def main() -> None:
-    load_dotenv()  # 把 .env 里的变量读进环境变量
+    dotenv_data = load_environment()  # 保留原有环境加载，并记录需要隐藏的值。
     config = load_config()
     if set_workspace is not None:
         set_workspace(config.workspace_dir)
@@ -280,6 +279,7 @@ def main() -> None:
                     drain_steer=drain_steer,
                     on_reasoning_delta=on_reasoning_delta,
                     on_reasoning_done=on_reasoning_done,
+                    dotenv_data=dotenv_data,
                 )
         except openai.APIError as e:
             if reasoning_streaming:

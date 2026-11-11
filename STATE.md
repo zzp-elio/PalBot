@@ -6,7 +6,8 @@
 
 ## 当前焦点
 
-- task-001 ~ task-032 已完成；task-032 的 shell 清理缺口已复现并补修。
+- task-001 ~ task-033 已完成；task-032 的 shell 清理缺口已复现并补修。
+- [task-033](docs/tasks/task-033.md) 已按用户确认的方案允许命令使用环境变量，并隐藏 shell 工具输出里的已知值。
 
 ## 任务索引
 
@@ -42,6 +43,7 @@
 - [task-030](docs/tasks/task-030.md) | done | TUI 渲染引擎重构：卡片生命周期密封、富文本防穿透与流式解耦优化
 - [task-031](docs/tasks/task-031.md) | done | 流中断语义修正与流内错误事件、refusal 处理
 - [task-032](docs/tasks/task-032.md) | done | 协作式中断：Ctrl+C 真正停住回合（取消令牌与界面解耦）
+- [task-033](docs/tasks/task-033.md) | done | Shell 可用的环境变量与工具输出隐藏
 
 ## 路线图（尚未建卡）
 

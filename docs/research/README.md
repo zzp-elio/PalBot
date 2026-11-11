@@ -7,3 +7,4 @@
 - [Responses 流终止、拒答与中断：参考实现及证据](responses-stream-termination.md)
 - [task-032：中断边界与本机 SDK 验证](task-032-interruptibility.md)
 - [开源项目如何停止当前工作和后台任务](oss-stop-and-background-work.md)
+- [task-033：环境变量和工具输出中的密钥](task-033-secret-handling.md)

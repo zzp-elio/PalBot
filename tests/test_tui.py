@@ -33,6 +33,22 @@ from palbot.tui import (
 from palbot.turn_control import TurnControl
 
 
+def test_tui_shows_dotenv_names_but_not_values(tmp_path, monkeypatch):
+    monkeypatch.setenv("PALBOT_TUI_VALUE", "fake-tui-token-123")
+
+    async def _run():
+        app = PalBotApp(
+            session_path=tmp_path / "session.jsonl",
+            dotenv_data={"PALBOT_TUI_VALUE": "fake-tui-token-123"},
+        )
+        async with app.run_test():
+            notice = str(app.query_one(SystemNoticeCard).render())
+            assert "PALBOT_TUI_VALUE" in notice
+            assert "fake-tui-token-123" not in notice
+
+    asyncio.run(_run())
+
+
 def test_tui_app_mounts_components_and_history(tmp_path):
     async def _run():
         session_file = tmp_path / "test_session.jsonl"

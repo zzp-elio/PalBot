@@ -59,6 +59,56 @@ def completed_event(cached: int = 0, input_tokens: int = 100):
     return SimpleNamespace(type="response.completed", response=SimpleNamespace(usage=u))
 
 
+def test_system_prompt_stays_unchanged_without_dotenv_variables():
+    assert palbot.agent.build_system_prompt({}) == palbot.agent.SYSTEM_PROMPT
+
+
+def test_shell_secret_is_hidden_before_history_and_next_request(tmp_path, monkeypatch):
+    monkeypatch.setenv("PALBOT_DEMO_VALUE", "fake-token-123456")
+    monkeypatch.setattr("palbot.tools._WORKSPACE", tmp_path)
+    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
+    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
+    call = ResponseFunctionToolCall(
+        type="function_call", call_id="call_secret", name="run_shell",
+        arguments=json.dumps({"command": 'printf "%s" "$PALBOT_DEMO_VALUE"'}),
+    )
+    answer = ResponseOutputMessage(
+        id="msg_secret", type="message", role="assistant", status="completed",
+        content=[{"type": "output_text", "text": "完成", "annotations": []}],
+    )
+    client = FakeClient(outputs=[
+        [item_done_event(call), completed_event()],
+        [item_done_event(answer), completed_event()],
+    ])
+    history = [{"role": "user", "content": "检查配置"}]
+    saved = []
+    agent_loop(
+        client, "fake-model", history, saved.append, lambda *_: None, lambda *_: None,
+        cache_key="test-key", drain_steer=lambda: [],
+        dotenv_data={"PALBOT_DEMO_VALUE": "fake-token-123456"},
+    )
+
+    assert "PALBOT_DEMO_VALUE" in client.calls[0]["instructions"]
+    assert "fake-token-123456" not in client.calls[0]["instructions"]
+    result = next(item for item in saved if item.get("type") == "function_call_output")
+    assert "[已隐藏:PALBOT_DEMO_VALUE]" in result["output"]
+    assert "fake-token-123456" not in json.dumps(history, ensure_ascii=False)
+    assert "fake-token-123456" not in json.dumps(client.calls[1]["input"], ensure_ascii=False)
+
+
+def test_shell_exception_text_is_redacted(monkeypatch):
+    monkeypatch.setenv("PALBOT_DEMO_VALUE", "fake-token-123456")
+
+    def fail(*args, **kwargs):
+        raise OSError("failure with fake-token-123456")
+
+    monkeypatch.setattr("palbot.tools.subprocess.Popen", fail)
+    call = SimpleNamespace(name="run_shell", arguments='{"command":"echo hi"}')
+    result = palbot.agent.run_tool(call, dotenv_data={"PALBOT_DEMO_VALUE": "fake-token-123456"})
+    assert "[已隐藏:PALBOT_DEMO_VALUE]" in result
+    assert "fake-token-123456" not in result
+
+
 def test_one_tool_round_then_text(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     reasoning = ResponseReasoningItem(

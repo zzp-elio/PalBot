@@ -1,6 +1,7 @@
 import os
 import shlex
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -274,20 +275,79 @@ def test_shell_dangerous_commands_intercepted(tmp_path):
         assert "权限拒绝" in out, f"命令未被拦截: {cmd}, 输出: {out}"
 
 
-def test_shell_env_sanitization(tmp_path, monkeypatch):
+def test_shell_keeps_environment_but_hides_known_credentials(tmp_path, monkeypatch):
     set_workspace(tmp_path)
+    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
     monkeypatch.setenv("PALBOT_API_KEY", "super_secret_palbot_key")
     monkeypatch.setenv("OPENAI_API_KEY", "super_secret_openai_key")
     monkeypatch.setenv("CUSTOM_API_KEY", "super_secret_custom_key")
     monkeypatch.setenv("NORMAL_VAR", "visible_var")
 
-    # 验证子进程无法获取敏感环境变量
-    output = run_shell("echo KEY:$PALBOT_API_KEY:OPENAI:$OPENAI_API_KEY:NORMAL:$NORMAL_VAR")
+    # 命令可使用真实值；只有返回的输出被隐藏。
+    output = run_shell(
+        'test "$PALBOT_API_KEY" = "super_secret_palbot_key" && '
+        'echo KEY:$PALBOT_API_KEY:OPENAI:$OPENAI_API_KEY:'
+        'CUSTOM:$CUSTOM_API_KEY:NORMAL:$NORMAL_VAR'
+    )
     assert "exit_code: 0" in output
     assert "super_secret_palbot_key" not in output
     assert "super_secret_openai_key" not in output
     assert "super_secret_custom_key" not in output
+    assert "[已隐藏:PALBOT_API_KEY]" in output
+    assert "[已隐藏:OPENAI_API_KEY]" in output
+    assert "[已隐藏:CUSTOM_API_KEY]" in output
     assert "NORMAL:visible_var" in output
+
+
+def test_shell_redacts_dotenv_values_in_stdout_and_stderr(tmp_path, monkeypatch):
+    set_workspace(tmp_path)
+    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
+    monkeypatch.setenv("PALBOT_DEMO", "outer-secret-123")
+    monkeypatch.setenv("PALBOT_TINY", "1")
+    monkeypatch.setenv("PALBOT_EMPTY", "")
+    metadata = {
+        "PALBOT_DEMO": "file-secret-456",
+        "PALBOT_TINY": "1",
+        "PALBOT_EMPTY": "",
+    }
+    output = run_shell(
+        "printf '%s\\n' \"$PALBOT_DEMO\"; "
+        "printf '%s\\n' file-secret-456 >&2; printf 'count=1\\n'",
+        dotenv_data=metadata,
+    )
+    assert "outer-secret-123" not in output
+    assert "file-secret-456" not in output
+    assert output.count("[已隐藏:PALBOT_DEMO]") == 2
+    assert "count=[已隐藏:PALBOT_TINY]" in output
+    assert "PALBOT_EMPTY" not in output
+
+
+def test_shell_redacts_overlapping_values_longest_first(tmp_path, monkeypatch):
+    set_workspace(tmp_path)
+    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
+    monkeypatch.setenv("DEMO_SHORT", "prefix-secret")
+    monkeypatch.setenv("DEMO_LONG", "prefix-secret-remaining")
+    output = run_shell(
+        'printf "%s" "$DEMO_LONG"',
+        dotenv_data={"DEMO_SHORT": "prefix-secret", "DEMO_LONG": "prefix-secret-remaining"},
+    )
+    assert "[已隐藏:DEMO_LONG]" in output
+    assert "prefix-secret" not in output
+    assert "remaining" not in output
+
+
+def test_shell_redaction_does_not_change_external_terminal(tmp_path, monkeypatch):
+    set_workspace(tmp_path)
+    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
+    monkeypatch.setenv("PALBOT_DEMO", "fake-token-123456")
+    output = run_shell('echo "$PALBOT_DEMO"', dotenv_data={"PALBOT_DEMO": "fake-token-123456"})
+    direct = subprocess.run(
+        ["sh", "-c", 'printf "%s" "$PALBOT_DEMO"'],
+        text=True, capture_output=True, check=True,
+    ).stdout
+    assert "[已隐藏:PALBOT_DEMO]" in output
+    assert "fake-token-123456" not in output
+    assert direct == "fake-token-123456"
 
 
 def test_edit_file_unique_success(tmp_path, monkeypatch):

@@ -2,16 +2,17 @@
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 import openai
 
+from palbot.config import available_dotenv_names
 from palbot.media import create_multimodal_message
 from palbot.stream import TurnAssembler
-from palbot.tools import TOOL_HANDLERS, TOOLS, truncate
+from palbot.tools import TOOL_HANDLERS, TOOLS, redact_shell_output, truncate
 from palbot.turn_control import TurnControl, TurnInterrupted
 from palbot.wire import build_input, make_stale_marker
 
@@ -48,7 +49,23 @@ def interrupted_output(started: bool, elapsed: float | None) -> str:
     return "用户中断，该工具未执行"
 
 
-def run_tool(item, control: TurnControl | None = None) -> Any:
+def build_system_prompt(dotenv_data: Mapping[str, str | None] | None = None) -> str:
+    """让模型知道可用的变量名，不把变量值加入提示词。"""
+    names = available_dotenv_names(dotenv_data or {})
+    if not names:
+        return SYSTEM_PROMPT
+    return (
+        f"{SYSTEM_PROMPT}\n可用于 shell 的环境变量名：{', '.join(names)}。"
+        "需要时用 $变量名引用，不要打印变量值。"
+    )
+
+
+def run_tool(
+    item,
+    control: TurnControl | None = None,
+    *,
+    dotenv_data: Mapping[str, str | None] | None = None,
+) -> Any:
     """执行一个 function_call；任何错误都变成文本交还给模型，让它自己调整。"""
     handler = TOOL_HANDLERS.get(item.name)
     if handler is None:
@@ -58,7 +75,7 @@ def run_tool(item, control: TurnControl | None = None) -> Any:
         if control is not None:
             control.raise_if_cancelled()
         if item.name == "run_shell":
-            res = handler(**args, control=control)
+            res = handler(**args, control=control, dotenv_data=dotenv_data)
         else:
             res = handler(**args)
         if isinstance(res, str):
@@ -67,7 +84,8 @@ def run_tool(item, control: TurnControl | None = None) -> Any:
     except TurnInterrupted:
         raise
     except Exception as e:
-        return f"错误：{type(e).__name__}: {e}"
+        message = f"错误：{type(e).__name__}: {e}"
+        return redact_shell_output(message, dotenv_data) if item.name == "run_shell" else message
 
 
 def _save_interrupted_messages(
@@ -110,6 +128,7 @@ def agent_loop(
     on_reasoning_done: Callable[[], None] | None = None,
     on_usage: Callable[[int, int], None] | None = None,
     control: TurnControl | None = None,
+    dotenv_data: Mapping[str, str | None] | None = None,
 ) -> str:
     """跑完一个回合，直接往 history 里追加；返回模型最后的文字回复。
 
@@ -136,7 +155,7 @@ def agent_loop(
             control.raise_if_cancelled()
         create_kwargs = {
             "model": model,
-            "instructions": SYSTEM_PROMPT,
+            "instructions": build_system_prompt(dotenv_data),
             "input": build_input(history),
             "tools": TOOLS,
             "store": False,
@@ -249,7 +268,9 @@ def agent_loop(
                     control.raise_if_cancelled()
                 print(f"  [工具] {call.name} {call.arguments}")
                 call_start_time = time.monotonic()
-                if control is not None:
+                if dotenv_data:
+                    tool_output = run_tool(call, control, dotenv_data=dotenv_data)
+                elif control is not None:
                     tool_output = run_tool(call, control)
                 else:
                     tool_output = run_tool(call)
@@ -305,6 +326,7 @@ def step(
     on_reasoning_delta: Callable[[str], None] | None = None,
     on_reasoning_done: Callable[[], None] | None = None,
     on_usage: Callable[[int, int], None] | None = None,
+    dotenv_data: Mapping[str, str | None] | None = None,
 ) -> str:
     """执行单个交互回合：组装多模态用户消息，追加至 history 并驱动 agent_loop。"""
     user_item = create_multimodal_message(text, attachments=attachments)
@@ -322,4 +344,5 @@ def step(
         on_reasoning_delta=on_reasoning_delta,
         on_reasoning_done=on_reasoning_done,
         on_usage=on_usage,
+        dotenv_data=dotenv_data,
     )
