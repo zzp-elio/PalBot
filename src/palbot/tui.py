@@ -681,13 +681,17 @@ class PalBotApp(App):
         # 1. 顶部 Header 状态条（OpenAI Dots Felipe 蓝云贝雷帽吉祥物）
         with Vertical(id="header-bar"):
             yield Label(
-                f"[#71717a] ▄[#a1a1aa]●[/]   [/][#38bdf8]▄▄[/]  "
-                f"[bold white]PalBot[/bold white] [bold #38bdf8]v0.1.0[/bold #38bdf8] · "
-                f"你的常驻 AI 伙伴\n"
-                f"[#52525b]◢███[/][#38bdf8]███▄[/]  "
-                f"[dim]{self.model} · 随时待命[/dim]\n"
-                f"[#38bdf8]█[bold black] ● ● [/bold black]█[/]   "
-                f"[dim]{self.session_path} · {len(self.history)} 条上下文[/dim]",
+                Text.assemble(
+                    Text.from_markup(
+                        "[#71717a] ▄[#a1a1aa]●[/]   [/][#38bdf8]▄▄[/]  "
+                        "[bold white]PalBot[/bold white] [bold #38bdf8]v0.1.0[/bold #38bdf8] · "
+                        "你的常驻 AI 伙伴\n"
+                        "[#52525b]◢███[/][#38bdf8]███▄[/]  "
+                    ),
+                    (f"{self.model} · 随时待命\n", "dim"),
+                    Text.from_markup("[#38bdf8]█[bold black] ● ● [/bold black]█[/]   "),
+                    (f"{self.session_path} · {len(self.history)} 条上下文", "dim"),
+                ),
                 id="header-title",
             )
             yield Label(
@@ -772,7 +776,7 @@ class PalBotApp(App):
             ext = p.suffix.lower()
             icon = "🎵" if ext in SUPPORTED_AUDIO_EXTS else "🖼️"
             btn = Button(
-                f"{icon} {p.name} ✕",
+                Text(f"{icon} {p.name} ✕"),
                 classes="attachment-pill",
             )
             btn.can_focus = False
@@ -808,7 +812,10 @@ class PalBotApp(App):
                 self._refresh_attachment_tray()
                 icon = "🎵" if p.suffix.lower() in SUPPORTED_AUDIO_EXTS else "🖼️"
                 self._update_status_bar(
-                    f"[#38bdf8]● 已暂存附件: {icon} {p.name}（请输入指令后按 Enter 发送）[/#38bdf8]"
+                    Text(
+                        f"● 已暂存附件: {icon} {p.name}（请输入指令后按 Enter 发送）",
+                        style="#38bdf8",
+                    )
                 )
                 return
         except Exception:
@@ -858,8 +865,12 @@ class PalBotApp(App):
                         self.pending_attachments.append(p)
                     self._refresh_attachment_tray()
                     icon = "🎵" if p.suffix.lower() in SUPPORTED_AUDIO_EXTS else "🖼️"
-                    msg = f"[#38bdf8]● 已暂存: {icon} {p.name}（输入指令后按 Enter 发送）[/#38bdf8]"
-                    self._update_status_bar(msg)
+                    self._update_status_bar(
+                        Text(
+                            f"● 已暂存: {icon} {p.name}（输入指令后按 Enter 发送）",
+                            style="#38bdf8",
+                        )
+                    )
                     return
 
         attachments = list(self.pending_attachments)
@@ -1208,7 +1219,7 @@ class PalBotApp(App):
         )
         self._update_status_bar(status_line)
 
-    def _update_status_bar(self, text: str) -> None:
+    def _update_status_bar(self, text: str | Text) -> None:
         self.query_one("#status-bar", Label).update(text)
 
     def _on_turn_completed(self) -> None:

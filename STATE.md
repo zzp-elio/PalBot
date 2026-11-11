@@ -13,6 +13,7 @@
 - [task-036](docs/tasks/task-036.md) 的前缀和持久化审批方案已被 task-038 取代。
 - [task-037](docs/tasks/task-037.md) 已完成 TUI 外部文本的字面渲染。
 - [task-038](docs/tasks/task-038.md) 已完成本会话完整命令及文件动作的精确授权，以及敏感路径不分大小写的检查。
+- [task-043](docs/tasks/task-043.md) 已修复附件和顶栏的字面渲染，并统一 Shell 的 `.env.example` 大小写豁免。
 
 ## 任务索引
 
@@ -54,7 +55,7 @@
 - [task-036](docs/tasks/task-036.md) | done | 「记住」按 OpenCode 重做：按项目持久化、逐段查记忆、弹窗显示将记住的规则
 - [task-037](docs/tasks/task-037.md) | done | TUI 卡片不再把外部文本当 markup 解析（修复 MarkupError 崩溃）
 - [task-038](docs/tasks/task-038.md) | done | 「记住」改为只记完整命令、仅本会话有效；敏感路径不分大小写
-- [task-043](docs/tasks/task-043.md) | todo | 037/038 的小尾巴：附件文件名、顶栏路径不再当 markup 解析；shell 侧 .env.example 豁免不分大小写（P0，排在 039 前）
+- [task-043](docs/tasks/task-043.md) | done | 037/038 的小尾巴：附件文件名、顶栏路径不再当 markup 解析；shell 侧 .env.example 豁免不分大小写（P0，排在 039 前）
 - [task-039](docs/tasks/task-039.md) | todo | 沙箱里第三方库自带的 CA 证书不再被误挡（.venv、site-packages、.cache 下的 .pem）
 - [task-040](docs/tasks/task-040.md) | todo | git branch 改为只读参数白名单（修复长参数缩写绕过危险参数例外）
 - [task-041](docs/tasks/task-041.md) | todo | 文档整批更新（guide/05 重写、testing、STATE 路线图、README、guide 与 research 索引、已完成卡追加备注）

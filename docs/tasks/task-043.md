@@ -1,7 +1,7 @@
 ---
 id: task-043
 title: 037/038 的小尾巴：附件文件名、顶栏路径不再当 markup 解析；shell 侧 .env.example 豁免不分大小写
-status: todo
+status: done
 depends_on: [task-038]
 created: 2026-11-11
 ---
@@ -91,3 +91,26 @@ task-038 让文件工具 `is_sensitive_path` 不分大小写，`.ENV.EXAMPLE` �
 
 - 复审报告在 Mika 的工作区（`palbot-review-037-038.md`），本卡已摘录全部证据，Codex 不需要看报告。
 - 行号对 3743f07 核实；动手前再 `rg` 一次。
+- 验收调整：`x[/].png` 中的 ASCII 斜杠是路径分隔符，无法作为单个文件名创建。真实附件用 `x[red].png` 覆盖标签吞字，保留卡片里的 `shot['a=1&b'].png` 覆盖解析异常。
+
+### Markup 排查
+
+| 位置 | 插值来源 | 处理 |
+|---|---|---|
+| `compose()` 的 `#header-title` | 配置的模型名、会话路径、历史条数 | 用 `Text.assemble` 拼接字面文本，只有固定图案和品牌文字交给 markup |
+| `_refresh_attachment_tray()`、单路径暂存、`/image`、`/attach`、`/audio` | 附件文件名、内部图标 | 按钮和状态栏均传 `Text` |
+| 多文件暂存、`_refresh_default_status()`、`_handle_usage()`、`_on_turn_completed()` | 附件数量、模式标签、缓存计数和百分比 | 保留现有 markup |
+| `UserMessageCard`、`AssistantMessageCard`、`ReasoningCard` 的标题 | 固定标题、PalBot 徽章、字符数和展开提示 | 保留标题 markup。用户正文和推理文字走 `Text`，助手回复仍走已有 Markdown 渲染 |
+| `extract_text_content()` 的媒体摘要 | 文件名、尺寸、大小 | 保留。用户卡和工具结果在 `Text` 中使用这些摘要，没有将其交给 Textual markup 解析 |
+| `SystemNoticeCard(markup=True)` 的调用 | 权限模式、沙箱开关、固定描述 | 保留。模式切换值经过三档枚举校验。外部异常、环境变量名和提示走默认的 `Text` 分支 |
+| 其他标签、审批弹窗和工具、插话、缓存卡片 | 固定文案或已封装的外部文本 | 固定文案保留，命令、工具结果和插话已走 `Text` |
+| `cli.py` | 终端输出 | 使用 `print`，未找到 Rich/Textual markup 入口 |
+
+### 验收结果
+
+1. Textual `run_test` 用三个真实临时文件验证粘贴路径和 `/image`。托盘按钮、状态栏均原样保留文件名。
+2. 用 `gpt[beta]` 和 `a[b=c&d]/main.jsonl` 启动 TUI，顶栏原样显示模型名与完整路径。
+3. 已核对上表中的 TUI 渲染入口和 CLI 输出。
+4. 策略测试核对大小写及相对路径的模板豁免。default 和 Turbo 下，同一命令内出现其他敏感路径时仍拒绝。测试只调用判定函数。
+5. `uv run pytest` 全量 277 项通过，037/038 旧测试全部保留。`uv run ruff check .` 与 `uv run python scripts/check_tasks.py` 均通过。
+6. 可选手动项由上述 TUI 自动测试覆盖实际输入和渲染路径。

@@ -90,6 +90,31 @@ def test_env_example_allowed_and_env_denied(tmp_path):
         write_file(".env.local", "ATTACK")
 
 
+def test_shell_env_example_exemption_is_case_insensitive():
+    evaluator = ToolPolicyEvaluator(mode="default")
+    for command in (
+        "cat .env.example",
+        "cat .ENV.EXAMPLE",
+        "cat ./.env.example",
+        "cat docs/.Env.Example",
+        'cat "my docs/.ENV.EXAMPLE"',
+    ):
+        assert evaluator.evaluate("run_shell", command) == PermissionEffect.ALLOW, command
+
+    for mode in ("default", "turbo"):
+        evaluator = ToolPolicyEvaluator(mode=mode)
+        for command in (
+            "cat .env.example .ENV",
+            "cat .env.example; cat .env.local",
+            "cat .ENV.LOCAL",
+            "cat .env",
+            "cat ./.Env.Example docs/.ENV.PROD",
+            "cat .ENV.EXAMPLE/docs/.env",
+        ):
+            result = evaluator.evaluate("run_shell", command)
+            assert result == PermissionEffect.DENY, (mode, command)
+
+
 def test_permission_modes_classification():
     # 1. manual 模式：任何命令均需审批 (ask)，但自杀命令直接拒绝 (deny)
     clf_manual = _ShellPolicy(mode="manual")

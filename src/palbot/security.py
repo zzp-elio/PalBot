@@ -314,12 +314,13 @@ class ToolPolicyEvaluator:
         return False
 
     def is_sensitive_command(self, command: str) -> bool:
-        cmd = command.strip()
-        if ".env.example" in cmd and not any(
-            k in cmd for k in (".env.local", ".env.prod", "/.env")
-        ):
-            test_cmd = cmd.replace(".env.example", "env_example_placeholder")
-            return any(rgx.search(test_cmd) for rgx in SENSITIVE_COMMAND_REGEXES)
+        # 只豁免模板文件名，同一命令中的其他敏感路径继续检查。
+        cmd = re.sub(
+            r"""(^|[\s/"'])\.env\.example(?=$|[\s/"'])""",
+            r"\1env_example_placeholder",
+            command.strip(),
+            flags=re.IGNORECASE,
+        )
         return any(rgx.search(cmd) for rgx in SENSITIVE_COMMAND_REGEXES)
 
     def evaluate(self, tool_name: str, resource: str) -> PermissionEffect:

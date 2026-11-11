@@ -19,7 +19,7 @@ from unittest.mock import MagicMock
 import pytest
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
 from textual.containers import VerticalScroll
-from textual.widgets import Input, Label
+from textual.widgets import Button, Input, Label
 
 import palbot.__main__
 from palbot.tui import (
@@ -34,6 +34,39 @@ from palbot.tui import (
     UserMessageCard,
 )
 from palbot.turn_control import TurnControl
+
+
+@pytest.mark.parametrize("prefix", ["", "/image "])
+def test_tui_attachment_names_are_literal_in_tray_and_status(tmp_path, prefix):
+    filenames = ("shot['a=1&b'].png", "x[red].png", "a[b].png")
+    for filename in filenames:
+        (tmp_path / filename).write_bytes(b"test attachment")
+
+    async def _run():
+        app = PalBotApp(session_path=tmp_path / "session.jsonl")
+        async with app.run_test() as pilot:
+            for filename in filenames:
+                app.query_one("#prompt-input", Input).value = f"{prefix}{tmp_path / filename}"
+                await pilot.press("enter")
+                assert filename in str(app.query_one("#status-bar", Label).render())
+                buttons = app.query(".attachment-pill").results(Button)
+                assert any(filename in str(button.render()) for button in buttons)
+            assert app.pending_attachments == [tmp_path / name for name in filenames]
+
+    asyncio.run(_run())
+
+
+def test_tui_header_renders_model_and_session_path_literally(tmp_path):
+    session_path = tmp_path / "a[b=c&d]" / "main.jsonl"
+
+    async def _run():
+        app = PalBotApp(model="gpt[beta]", session_path=session_path)
+        async with app.run_test():
+            header = str(app.query_one("#header-title", Label).render())
+            assert "gpt[beta]" in header
+            assert str(session_path) in header
+
+    asyncio.run(_run())
 
 
 def test_tui_renders_external_card_text_literally(tmp_path, monkeypatch):
