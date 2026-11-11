@@ -152,7 +152,13 @@ def generate_seatbelt_profile(
     for path in dict.fromkeys((str(ws), str(Path.home().resolve()))):
         rules.append(
             f'(deny file-read* file-write* (require-all (subpath {_sbpl_quote(path)}) '
-            '(regex #"[.](pem|key)$")))'
+            '(regex #"[.]key$")))'
+        )
+        # 只跳过 certifi 证书包文件名的后缀拒绝（决定 013）。
+        rules.append(
+            f'(deny file-read* file-write* (require-all (subpath {_sbpl_quote(path)}) '
+            '(regex #"[.]pem$") '
+            '(require-not (regex #"/([.]venv|site-packages|[.]cache)/.*/cacert[.]pem$"))))'
         )
     # 模板只排除读取拒绝，不以全局 allow 重新开放其他受保护目录。
     rules.append(

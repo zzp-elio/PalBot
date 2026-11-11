@@ -115,6 +115,70 @@ def test_system_cert_readable_but_workspace_pem_and_key_stay_private(sandbox_cas
         assert path.read_text() == "FAKE_PRIVATE_DATA"
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        ".venv/lib/python3.11/site-packages/certifi/cacert.pem",
+        ".venv/certifi/cacert.pem",
+        "lib/site-packages/certifi/cacert.pem",
+        ".cache/uv/archive-v0/x/certifi/cacert.pem",
+    ],
+)
+def test_dependency_certificate_bundles_are_readable_and_writable(sandbox_case, name):
+    workspace, *_ = sandbox_case
+    path = workspace / name
+    path.parent.mkdir(parents=True)
+    quoted = shlex.quote(name)
+    result = _run(sandbox_case, f"printf FAKE_CA > {quoted} && cat {quoted}")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == path.read_text() == "FAKE_CA"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "x.pem", "certs/server.pem", "other.cache/certifi/cacert.pem",
+        ".cache/uv/grpc/roots.pem", ".venv/cacert.pem",
+        ".venv/x.key", ".cache/id_rsa", ".venv/.env",
+    ],
+)
+def test_sensitive_files_still_denied_with_dependency_pem_exception(sandbox_case, name):
+    workspace, *_ = sandbox_case
+    path = workspace / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("FAKE_PRIVATE_DATA")
+    quoted = shlex.quote(name)
+    for command in (f"cat {quoted}", f"printf changed > {quoted}"):
+        result = _run(sandbox_case, command)
+        assert result.returncode != 0 and "Operation not permitted" in result.stderr
+    assert path.read_text() == "FAKE_PRIVATE_DATA"
+
+
+def test_relocated_pem_stays_private_in_cache(sandbox_case):
+    workspace, *_ = sandbox_case
+    source = workspace / "certs"
+    source.mkdir()
+    (source / "server.pem").write_text("FAKE_PRIVATE_DATA")
+    cache = workspace / ".cache"
+    cache.mkdir()
+    relocated = source.rename(cache / "certs")
+
+    result = _run(sandbox_case, f"cat {shlex.quote(str(relocated / 'server.pem'))}")
+    assert result.returncode != 0 and "Operation not permitted" in result.stderr
+    assert not result.stdout
+
+
+def test_pem_stays_private_in_nested_virtualenv(sandbox_case):
+    workspace, *_ = sandbox_case
+    path = workspace / "a/.venv/k/server.pem"
+    path.parent.mkdir(parents=True)
+    path.write_text("FAKE_PRIVATE_DATA")
+
+    result = _run(sandbox_case, f"cat {shlex.quote(str(path))}")
+    assert result.returncode != 0 and "Operation not permitted" in result.stderr
+    assert not result.stdout
+
+
 def test_home_pem_and_key_stay_private_even_when_home_is_readable(
     sandbox_case, tmp_path, monkeypatch,
 ):
@@ -128,6 +192,14 @@ def test_home_pem_and_key_stay_private_even_when_home_is_readable(
         result = _run(sandbox_case, f"cat {shlex.quote(str(path))}")
         assert result.returncode != 0
         assert "FAKE_PRIVATE_DATA" not in result.stdout
+
+    bundle = home / ".cache" / "certifi" / "cacert.pem"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_text("FAKE_HOME_CA")
+    quoted = shlex.quote(str(bundle))
+    result = _run(sandbox_case, f"cat {quoted}")
+    assert result.returncode == 0 and result.stdout == "FAKE_HOME_CA", result.stderr
+    assert _run(sandbox_case, f"printf changed > {quoted}").returncode != 0
 
 
 def test_python_can_load_system_certificates_without_network(sandbox_case):

@@ -136,3 +136,90 @@ python_default_roots: exit_code=0, stdout='190'
 - **Anthropic sandbox-runtime**，commit `f7a0f19fd3b4437bcf808f9c18c1f73e9f1a9889`，本次按项目约定浅克隆至 `/Users/zzp/zzp/oss-ref/sandbox-runtime/`：`src/sandbox/macos-sandbox-utils.ts:861-882,900-910` 明确说明后续允许会覆盖先前拒绝，并重新发出需要保留的拒绝；`:808-831` 限制路径移动与创建。`README.md:1173` 对 macOS 既有硬链接写入不作保证。参见 [固定版本源码](https://github.com/anthropics/sandbox-runtime/blob/f7a0f19fd3b4437bcf808f9c18c1f73e9f1a9889/src/sandbox/macos-sandbox-utils.ts#L861-L882)。
 
 另在本地 Hermes、OpenClaw、Open Duet、OpenMausBot、Comma、OpenCode、Pi 的相关源码中检索 `sandbox-exec` / `seatbelt`；不能由局部检索无匹配推断它们完全没有沙箱或没有其他隔离方式。本次未运行上述上游项目的完整测试。
+
+## M1：依赖目录证书包被误挡（2026-11-11）
+
+在 macOS 27.0.1 上通过 `wrap_seatbelt` 直接运行 `/usr/bin/sandbox-exec`。两次均使用空的临时工作区、`.env.example` 推荐的 `PALBOT_SANDBOX_READ_PATHS` 和 `PALBOT_SANDBOX_TERMINAL=true`。子进程使用 Homebrew uv 0.11.3，无用户项目配置，缓存落在临时工作区下。实验结束后删除临时工作区。
+
+固定版本复核：Nanobot `955b1ed` 的 `nanobot/agent/tools/sandbox.py:108` 将 `/private/etc/ssl` 放入系统只读路径；Codex `529d965` 的 `codex-rs/sandboxing/src/seatbelt.rs:605-614` 从传入的不可读 glob 生成规则，空列表不生成规则；sandbox-runtime `f7a0f19` 的 `src/sandbox/sandbox-utils.ts:21-37` 列出限制写入的配置文件和目录。以上位置没有 PalBot 的默认 PEM 后缀拦截。PalBot 的目录例外来自 [决定 013](../decisions/013-依赖目录中的证书包.md)。
+
+修改前（PalBot `b967e0d`）：
+
+```text
+$ uv init proj && cd proj && uv add requests
+Initialized project `proj` at `/private/var/folders/6c/p2f4zfhd5j7623ts8sskzvl80000gn/T/palbot-task039-before-yy2zyozr/proj`
+Using CPython 3.14.6 interpreter at: /opt/homebrew/opt/python@3.14/bin/python3.14
+Creating virtual environment at: .venv
+Resolved 6 packages in 2.10s
+  × Failed to download `certifi==2026.10.23`
+  ├─▶ Failed to extract archive: certifi-2026.10.23-py3-none-any.whl
+  ├─▶ I/O operation failed during extraction
+  ╰─▶ failed to create file
+      `/private/var/folders/6c/p2f4zfhd5j7623ts8sskzvl80000gn/T/palbot-task039-before-yy2zyozr/.cache/uv/.tmpJTLWf0/certifi/cacert.pem`:
+      Operation not permitted (os error 1)
+  help: If you want to add the package regardless of the failed resolution,
+        provide the `--frozen` flag to skip locking and syncing.
+exit_code=1
+```
+
+修改后（task-039 工作区）：
+
+```text
+$ uv --version
+uv 0.11.3 (Homebrew 2026-04-01 aarch64-apple-darwin)
+exit_code=0
+$ uv init proj && cd proj && uv add requests
+Initialized project `proj` at `/private/var/folders/6c/p2f4zfhd5j7623ts8sskzvl80000gn/T/palbot-task039-after-ye4vfes6/proj`
+Using CPython 3.14.6 interpreter at: /opt/homebrew/opt/python@3.14/bin/python3.14
+Creating virtual environment at: .venv
+Resolved 6 packages in 2.29s
+Prepared 5 packages in 924ms
+Installed 5 packages in 8ms
+ + certifi==2026.10.23
+ + charset-normalizer==3.5.2
+ + idna==3.20
+ + requests==2.34.2
+ + urllib3==2.8.0
+exit_code=0
+$ uv run python -c "import requests; print(requests.get('https://pypi.org').status_code)"
+200
+exit_code=0
+$ cat x.pem
+cat: x.pem: Operation not permitted
+exit_code=1
+$ head -c 1 /private/etc/ssl/cert.pem > /dev/null
+exit_code=0
+$ python3 -c 'import ssl; print(len(ssl.create_default_context().get_ca_certs()))'
+190
+exit_code=0
+临时工作区已清理
+```
+
+HTTPS 命令在临时项目 `proj` 下执行，其余验收命令在临时工作区根目录执行。离线的 `uv run pytest tests/test_sandbox_live.py -ra` 通过 29 项，分别验证三个目录段、普通 PEM 仍被拒、其他敏感文件仍被拒，以及显式设为只读的模拟家目录中缓存证书可读而不可写。
+
+### 复审后仅豁免 cacert.pem
+
+上方保留首次实现的实测。复审后用同一推荐配置和新的空临时工作区重跑。离线真沙箱通过 33 项，覆盖移动到缓存目录的假 PEM、自建虚拟环境目录里的假 PEM 和其他文件名的证书。目录移动由测试布置，读取由 Seatbelt 执行，两次均返回 `Operation not permitted`，无文件输出。系统证书读取与 Python 离线加载根证书测试也通过。
+
+```text
+$ uv init proj && cd proj && uv add requests
+Initialized project `proj` at `/private/var/folders/6c/p2f4zfhd5j7623ts8sskzvl80000gn/T/palbot-task039-review-s5u1ieaw/proj`
+Using CPython 3.14.6 interpreter at: /opt/homebrew/opt/python@3.14/bin/python3.14
+Creating virtual environment at: .venv
+Resolved 6 packages in 1.77s
+Prepared 5 packages in 821ms
+Installed 5 packages in 8ms
+ + certifi==2026.10.23
+ + charset-normalizer==3.5.2
+ + idna==3.20
+ + requests==2.34.2
+ + urllib3==2.8.0
+exit_code=0
+$ uv run python -c "import requests; print(requests.get('https://pypi.org').status_code)"
+200
+exit_code=0
+$ cat x.pem
+cat: x.pem: Operation not permitted
+exit_code=1
+临时工作区已清理
+```

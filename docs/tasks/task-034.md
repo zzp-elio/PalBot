@@ -157,3 +157,4 @@ PALBOT_SANDBOX_READ_PATHS=/opt/homebrew/bin:/opt/homebrew/Cellar:/opt/homebrew/o
 - 证书误拦修复：用户授权将 `.pem` / `.key` 拒绝限制在工作区及用户家目录。改动 `sandbox.py`、真实沙箱测试、决定 003 / 007、调研记录及本卡，新增决定 008 记录局部替代；`.gitignore` 用根目录限定的 `/Library/` 忽略 HOME 重定向下产生的 macOS 缓存，避免误忽略项目其他位置的同名目录。
 - 补修验证：本机不联网实测系统证书可读取，Python 加载根证书数由 0 恢复为 190；假密钥仍被拒绝。`uv run pytest` 共 216 项通过，Ruff 与任务一致性检查通过，详见 [调研记录](../research/task-034-seatbelt.md#系统证书误拦复现2026-11-11)。
 - 验证：`uv run pytest` 共 213 项通过；`uv run ruff check .` 与 `uv run python scripts/check_tasks.py` 通过。TUI 假模型联调和 macOS 真沙箱假文件实验见 [调研记录](../research/task-034-seatbelt.md#集成实现的验证与边界)。
+- 复审 M1 发现依赖目录内的 certifi 证书包也被拒绝，已由 [task-039](task-039.md) 和 [决定 013](../decisions/013-依赖目录中的证书包.md) 修复。

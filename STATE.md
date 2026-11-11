@@ -6,9 +6,9 @@
 
 ## 当前焦点
 
-- task-001 ~ task-038 已完成；task-032 的 shell 清理缺口已复现并补修。
+- task-001 ~ task-039 已完成；task-032 的 shell 清理缺口已复现并补修。
 - [task-033](docs/tasks/task-033.md) 已按用户确认的方案允许命令使用环境变量，并隐藏 shell 工具输出里的已知值。
-- [task-034](docs/tasks/task-034.md) 已完成 Seatbelt 沙箱本土化，并已修复敏感文件规则误挡系统证书的问题；证据见任务卡及调研记录。
+- [task-034](docs/tasks/task-034.md) 已完成 Seatbelt 沙箱本土化和系统证书修复。复审发现的依赖证书误挡已由 [task-039](docs/tasks/task-039.md) 修复。
 - [task-035](docs/tasks/task-035.md) 已完成复合命令审批与弹窗修正；按用户确认，带引号的危险参数需审批，现有安全底线在所有模式下检查可识别的命令段。
 - [task-036](docs/tasks/task-036.md) 的前缀和持久化审批方案已被 task-038 取代。
 - [task-037](docs/tasks/task-037.md) 已完成 TUI 外部文本的字面渲染。
@@ -56,7 +56,7 @@
 - [task-037](docs/tasks/task-037.md) | done | TUI 卡片不再把外部文本当 markup 解析（修复 MarkupError 崩溃）
 - [task-038](docs/tasks/task-038.md) | done | 「记住」改为只记完整命令、仅本会话有效；敏感路径不分大小写
 - [task-043](docs/tasks/task-043.md) | done | 037/038 的小尾巴：附件文件名、顶栏路径不再当 markup 解析；shell 侧 .env.example 豁免不分大小写（P0，排在 039 前）
-- [task-039](docs/tasks/task-039.md) | todo | 沙箱里第三方库自带的 CA 证书不再被误挡（.venv、site-packages、.cache 下的 .pem）
+- [task-039](docs/tasks/task-039.md) | done | 沙箱里第三方库自带的 CA 证书不再被误挡（.venv、site-packages、.cache 下的 .pem）
 - [task-040](docs/tasks/task-040.md) | todo | git branch 改为只读参数白名单（修复长参数缩写绕过危险参数例外）
 - [task-041](docs/tasks/task-041.md) | todo | 文档整批更新（guide/05 重写、testing、STATE 路线图、README、guide 与 research 索引、已完成卡追加备注）
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
