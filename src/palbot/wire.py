@@ -253,6 +253,22 @@ def to_wire(item: dict[str, Any], media_store: MediaStore | None = None) -> dict
 
     # 2. 消息项：type == "message" 或带有 role
     content = out.get("content")
+    if (
+        item.get("interrupted")
+        and out.get("role") == "assistant"
+        and isinstance(content, list)
+        and all(
+            isinstance(part, dict) and part.get("type") in ("output_text", "refusal")
+            for part in content
+        )
+        and any(part.get("type") == "refusal" for part in content)
+    ):
+        # 半截拒答只在本地保留类型；回传时作为普通助手文本，不伪造完成快照。
+        content = "".join(
+            part.get("refusal", "") if part["type"] == "refusal" else part.get("text", "")
+            for part in content
+        )
+        out["content"] = content
     if isinstance(content, list):
         out["content"] = _hydrate_content_blocks(content, store)
 

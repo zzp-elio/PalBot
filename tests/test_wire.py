@@ -3,6 +3,21 @@
 from palbot.wire import build_input, make_stale_marker, to_wire
 
 
+def test_interrupted_refusal_is_replayed_as_plain_assistant_text():
+    item = {
+        "role": "assistant",
+        "interrupted": True,
+        "content": [
+            {"type": "output_text", "text": "前文"},
+            {"type": "refusal", "refusal": "抱歉"},
+            {"type": "output_text", "text": "后文"},
+        ],
+    }
+    assert to_wire(item) == {"role": "assistant", "content": "前文抱歉后文"}
+    assert item["interrupted"] is True
+    assert item["content"][1]["type"] == "refusal"
+
+
 def test_make_stale_marker():
     marker = make_stale_marker()
     assert marker["type"] == "reasoning_stale"

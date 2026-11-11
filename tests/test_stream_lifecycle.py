@@ -499,6 +499,13 @@ def test_interrupt_sorts_completed_and_partial_messages_by_output_index():
             ),
         ), "failed", "server_error", "上游故障"),
         (SimpleNamespace(
+            type="response.failed",
+            response=SimpleNamespace(
+                error=SimpleNamespace(code="server_error", message="上游故障"),
+                incomplete_details=SimpleNamespace(reason="max_output_tokens"),
+            ),
+        ), "failed", "server_error", "上游故障"),
+        (SimpleNamespace(
             type="response.incomplete",
             response=SimpleNamespace(incomplete_details=SimpleNamespace(reason="max_output_tokens")),
         ), "incomplete", "max_output_tokens", ""),
@@ -636,4 +643,86 @@ def test_terminal_event_closes_stream(failed):
             lambda delta: None, cache_key="k", drain_steer=lambda: [],
         )
     assert stream.closed
+
+
+@pytest.mark.parametrize("outcome", ["interrupt", "api_error", "failed", "completed"])
+def test_close_failure_does_not_replace_stream_outcome(outcome):
+    api_error = openai.APIError(
+        "原始网络错误", request=httpx2.Request("POST", "https://example.test"), body=None,
+    )
+
+    class BrokenCloseStream:
+        def __iter__(self):
+            if outcome == "interrupt":
+                raise KeyboardInterrupt("原始中断")
+            if outcome == "api_error":
+                raise api_error
+            if outcome == "failed":
+                yield SimpleNamespace(type="error", code="upstream_error", message="上游故障")
+            else:
+                yield completed_ev()
+
+        def close(self):
+            raise OSError("关闭连接失败")
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kwargs: BrokenCloseStream()))
+    args = (client, "fake", [], lambda item: None, lambda text, phase: None, lambda delta: None)
+    kwargs = {"cache_key": "k", "drain_steer": lambda: [], "on_usage": lambda a, b: None}
+    if outcome == "completed":
+        assert agent_loop(*args, **kwargs) == ""
+    elif outcome == "interrupt":
+        with pytest.raises(KeyboardInterrupt, match="原始中断"):
+            agent_loop(*args, **kwargs)
+    elif outcome == "api_error":
+        with pytest.raises(openai.APIError, match="原始网络错误") as exc_info:
+            agent_loop(*args, **kwargs)
+        assert exc_info.value is api_error
+    else:
+        with pytest.raises(StreamFailedError) as exc_info:
+            agent_loop(*args, **kwargs)
+        assert exc_info.value.code == "upstream_error"
+
+
+def test_interrupted_refusal_preserves_types_and_replays_plain_text():
+    events = [
+        delta_ev("前文。", output_index=0),
+        SimpleNamespace(type="response.refusal.delta", output_index=0, delta="抱歉，"),
+        SimpleNamespace(type="response.refusal.delta", output_index=0, delta="我不能继续"),
+        SimpleNamespace(type="error", code="test_error", message="断流"),
+    ]
+    saved = []
+    with pytest.raises(StreamFailedError):
+        agent_loop(
+            FakeStreamClient([events]), "fake", [], saved.append,
+            lambda text, phase: None, lambda delta: None,
+            cache_key="k", drain_steer=lambda: [],
+        )
+
+    assert saved == [{
+        "role": "assistant",
+        "content": [
+            {"type": "output_text", "text": "前文。"},
+            {"type": "refusal", "refusal": "抱歉，我不能继续"},
+        ],
+        "interrupted": True,
+    }]
+    assert build_input(saved) == [{"role": "assistant", "content": "前文。抱歉，我不能继续"}]
+
+
+@pytest.mark.parametrize("reason", ["max_output_tokens", None])
+def test_failed_event_preserves_incomplete_reason_when_error_missing(reason):
+    failure = SimpleNamespace(
+        type="response.failed",
+        response=SimpleNamespace(error=None, incomplete_details=SimpleNamespace(reason=reason)),
+    )
+    with pytest.raises(StreamFailedError) as exc_info:
+        agent_loop(
+            FakeStreamClient([[failure]]), "fake", [], lambda item: None,
+            lambda text, phase: None, lambda delta: None,
+            cache_key="k", drain_steer=lambda: [],
+        )
+    assert exc_info.value.kind == "failed"
+    assert exc_info.value.code == reason
+    if reason is not None:
+        assert reason in str(exc_info.value)
 

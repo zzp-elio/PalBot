@@ -22,6 +22,12 @@
 - 上述命令在本机输出的字段摘要为 `refusal: str`、`type: Literal['refusal']`；完整原始输出还包含 Pydantic 字段元数据。
 - `.venv/lib/python3.11/site-packages/openai/_streaming.py:63-118,131-137`：流读完时关闭 response，`Stream.close()` 可主动释放连接。提前在终止事件处停止读取时，PalBot 显式调用 close。SDK 目录在不同环境中可能变化。
 
+### task-031 复核补充
+
+- SDK `openai.types.responses.response.Response` 的 `error` 和 `incomplete_details` 都是可选字段（本机 `response.py:361-364`）；Pi 上述 `openai-responses-shared.ts:802-811` 在缺少 error 时读取 `details.reason`。这说明可以保留该字段，**不证明真实服务一定会同时返回 failed 和截断原因**。
+- SDK `response_output_message_param.py:13-35` 区分 `output_text` 和 `refusal`，并要求完整输出消息的 id、status；`easy_input_message_param.py:13-28` 允许 `role="assistant"` 与字符串内容。PalBot 因此在本地保留半截内容的类型，回传时使用普通助手字符串，避免把增量当完整快照。该做法的本地行为由 `tests/test_stream_lifecycle.py::test_interrupted_refusal_preserves_types_and_replays_plain_text` 验证，尚未对所有第三方服务做实测。
+- SDK `_streaming.py:131-137` 的 `close()` 调用 response 的 close；假流让关闭操作抛出 `OSError` 后，可复现它盖住原有中断。`tests/test_stream_lifecycle.py::test_close_failure_does_not_replace_stream_outcome` 覆盖修复后行为；没有证据表明真实服务中这种收尾异常经常发生。
+
 ## 扫描范围与限制
 
 曾在全部本地参考项目中，对 `*.py`、`*.ts`、`*.rs`、`*.ex`、`*.exs` 搜索 `response.refusal.delta`、`response.incomplete`、`response.failed`、`response.completed` 和 `invalid_encrypted_content`，排除了 `node_modules`、vendor 和部分测试目录。其余检出版本为：open-duet `601282f77d9d6566929d62572400daf88e0c230c`、deepseek-harness `fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159`、dsh-superagent-prototype `8c32a9dc5d72c033816c6a8110b37f40cf94fba4`。该范围内 open-duet 与 dsh-superagent-prototype 无上述精确匹配；deepseek-harness 的匹配不在本问题的流解析器中。这只是检索结果，**不能证明这些项目没有其他名称或间接实现**。

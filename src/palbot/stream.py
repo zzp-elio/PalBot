@@ -10,7 +10,7 @@
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 REFUSAL_PREFIX = "（模型拒绝回答）"
@@ -24,10 +24,25 @@ class OutputSlot:
     item_type: str | None = None
     item: dict[str, Any] | None = None
     raw_call: Any = None
-    text_buffer: str = ""
+    content_parts: list[dict[str, str]] = field(default_factory=list)
     reasoning_buffer: str = ""
     pending_buffer: str = ""
     rendered: bool = False
+
+    def add_text_delta(self, delta: str, *, refusal: bool) -> None:
+        """按收到的顺序保留正文与拒答的类型。"""
+        part_type = "refusal" if refusal else "output_text"
+        field_name = "refusal" if refusal else "text"
+        if self.content_parts and self.content_parts[-1]["type"] == part_type:
+            self.content_parts[-1][field_name] += delta
+        else:
+            self.content_parts.append({"type": part_type, field_name: delta})
+
+    def partial_content(self) -> str | list[dict[str, str]]:
+        """普通正文沿用字符串；包含拒答时保留内容类型以供历史恢复。"""
+        if any(part["type"] == "refusal" for part in self.content_parts):
+            return [part.copy() for part in self.content_parts]
+        return "".join(part["text"] for part in self.content_parts)
 
 
 @dataclass(frozen=True)
@@ -149,7 +164,7 @@ class TurnAssembler:
                 )
                 if slot.item_type is None:
                     slot.item_type = "message"
-                slot.text_buffer += delta
+                slot.add_text_delta(delta, refusal=ev_type == "response.refusal.delta")
                 if self.active_render_slot is None:
                     self.active_render_slot = slot.index
 
@@ -213,7 +228,7 @@ class TurnAssembler:
                     if text and not slot.rendered:
                         slot.rendered = True
                         self.on_text(text, item_dict.get("phase"))
-                    slot.text_buffer = ""
+                    slot.content_parts.clear()
                     self.active_render_slot = None
                     self._flush_pending_slots()
                 else:
@@ -229,8 +244,10 @@ class TurnAssembler:
             elif ev_type == "response.failed":
                 response = getattr(event, "response", None)
                 error = getattr(response, "error", None)
+                details = getattr(response, "incomplete_details", None)
                 self.failure = StreamFailure(
-                    kind="failed", code=getattr(error, "code", None),
+                    kind="failed",
+                    code=getattr(error, "code", None) or getattr(details, "reason", None),
                     message=getattr(error, "message", "") or "",
                 )
             else:
@@ -284,9 +301,9 @@ class TurnAssembler:
                     if text:
                         slot.rendered = True
                         self.on_text(text, slot.item.get("phase"))
-                    slot.text_buffer = ""
+                    slot.content_parts.clear()
                 self.active_render_slot = None
-            elif slot.text_buffer:
+            elif slot.content_parts:
                 self.active_render_slot = slot.index
                 break
 
@@ -305,11 +322,11 @@ class TurnAssembler:
             slot = self.slots[index]
             if slot.item_type == "message" and slot.item is not None:
                 settled_messages.append(slot.item)
-            elif slot.item_type in (None, "message") and slot.text_buffer:
+            elif slot.item_type in (None, "message") and slot.content_parts:
                 settled_messages.append(
                     {
                         "role": "assistant",
-                        "content": slot.text_buffer,
+                        "content": slot.partial_content(),
                         "interrupted": True,
                     }
                 )

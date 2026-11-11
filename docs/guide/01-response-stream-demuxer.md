@@ -77,7 +77,7 @@ uv run python scripts/probe_responses_stream.py \
 |---|---|---|---|
 | **`[000]~[001]`**<br>`response.created`<br>`response.in_progress` | `idx=-`<br>会话与流元数据 | 此时客户端可能误以为没有输出，挂起超时 | 初始化内部状态，保持监听，不触发多余 UI 动作 |
 | **`[002]~[003]`**<br>`output_item.added`<br>`output_item.done` | `idx=0`<br>`type="reasoning"`<br>包含 `summary` 与 `encrypted_content` | **1. 字符粘连**：思考打印完后光标停留在行末，后续正文直接连在思考后面变成一团；<br>**2. 状态污染**：若直接存入 `history`，在没有收到 completed 之前发生中断，可能留下不应回传的密文 | **1. 独立槽位**：分配 `slots[0]` 存放思考项；<br>**2. 终端平滑**：收到 `done` 时触发 `on_reasoning_done()`；<br>**3. 纯内存隔离**：此时不写盘，等待终止后结算 |
-| **`[004]~[019]`**<br>`output_item.added`<br>`output_text.delta` | `idx=1`<br>`type="message"`<br>`phase="commentary"`<br>逐字 delta（'简', '要' ...） | **1. 缺少身份前缀**：用户分不清这段话是思考、还是给用户的解释、还是最终答案；<br>**2. 异槽交错灾难**：如果 `idx=1` 和其他槽位交替推字，终端出现“字字交叉打架”乱码 | **1. 槽位缓冲**：放入 `slots[1].text_buffer`；<br>**2. 状态机前缀**：检测到首字，终端打印 `PalBot> ` 前缀并进入打字机流式渲染；<br>**3. 活跃槽位锁**：锁定 `active_render_slot = 1`，排斥异槽干扰 |
+| **`[004]~[019]`**<br>`output_item.added`<br>`output_text.delta` | `idx=1`<br>`type="message"`<br>`phase="commentary"`<br>逐字 delta（'简', '要' ...） | **1. 缺少身份前缀**：用户分不清这段话是思考、还是给用户的解释、还是最终答案；<br>**2. 异槽交错灾难**：如果 `idx=1` 和其他槽位交替推字，终端出现“字字交叉打架”乱码 | **1. 槽位缓冲**：放入 `slots[1].content_parts`；<br>**2. 状态机前缀**：检测到首字，终端打印 `PalBot> ` 前缀并进入打字机流式渲染；<br>**3. 活跃槽位锁**：锁定 `active_render_slot = 1`，排斥异槽干扰 |
 | **`[020]`**<br>`output_item.done` | `idx=1`<br>`status="completed"` | 传统做法此时直接落盘。若后续 `idx=2` 工具流中断，已落盘的正文无法回滚，造成状态脏写 | 固化 `slots[1].item` 权威快照，触发 `on_text()` 换行收尾，**依然只留在内存中，暂不写盘** |
 | **`[021]~[023]`**<br>`output_item.added`<br>`arguments.delta`<br>`output_item.done` | `idx=2`<br>`type="function_call"`<br>`name="read_file"`<br>`args='{"path": "tools.py"}'` | **边收边执行的不可撤销副作用**：若在参数接收一半时发生网络断开或用户 Ctrl+C，已执行的本地命令无法回滚 | **不边收边执行**：不累加参数 delta；在 `output_item.done` 保存完整 `raw_call`，只有收到 completed 才允许调用工具 |
 | **`[024]`**<br>`response.completed` | `idx=-`<br>`usage: {input_tokens: ...}` | 需要明确哪些项可以提交、工具何时可以执行 | **回合成功后的提交点**：<br>1. 按 0, 1, 2 升序逐条调用 `on_item` 追加完成项；<br>2. 报告缓存用量；<br>3. 将完整的 `calls` 交付给工具调度器。逐条追加不是磁盘原子事务 |
@@ -96,11 +96,11 @@ self.slots: dict[int, OutputSlot] = {}
 ```mermaid
 flowchart TD
     subgraph S0["阶段 1：接收推理流 ([002] ~ [003])"]
-        S0_done["slots[0] = OutputSlot(<br/>  index=0,<br/>  item_type='reasoning',<br/>  item={'type': 'reasoning', 'id': 'rs_...'},<br/>  text_buffer='...'<br/>)"]
+        S0_done["slots[0] = OutputSlot(<br/>  index=0,<br/>  item_type='reasoning',<br/>  item={'type': 'reasoning', 'id': 'rs_...'},<br/>  reasoning_buffer='...'<br/>)"]
     end
 
     subgraph S1["阶段 2：接收正文并闭合 ([004] ~ [020])"]
-        S1_done["slots[1] = OutputSlot(<br/>  index=1,<br/>  item_type='message',<br/>  item={'type': 'message', 'phase': 'commentary', ...},<br/>  text_buffer='简要说明: 我不能提供...'<br/>)"]
+        S1_done["slots[1] = OutputSlot(<br/>  index=1,<br/>  item_type='message',<br/>  item={'type': 'message', 'phase': 'commentary', ...},<br/>  content_parts=[]<br/>)"]
     end
 
     subgraph S2["阶段 3：工具声明闭合 ([021] ~ [023])"]
@@ -165,7 +165,7 @@ uv run python scripts/probe_responses_stream.py --dump-items "..."
 ### 为什么必须使用 `slots` 字典隔离？
 假设在某些复杂的第三方代理网关下，网络发生微抖动：**`[006]`（正文 delta）比 `[003]`（推理完成）早到了 10 毫秒**。
 - **如果没有槽位隔离**：全局变量会把正文字符拼在思考文本后面，导致整串文本属性错乱；
-- **有了槽位隔离**：`[006]` 带着 `output_index: 1`，自动进入 `slots[1].text_buffer`；`[003]` 带着 `output_index: 0`，准确闭合 `slots[0]`。数据在内存中物理隔离，互不干扰。
+- **有了槽位隔离**：`[006]` 带着 `output_index: 1`，自动进入 `slots[1].content_parts`；`[003]` 带着 `output_index: 0`，准确闭合 `slots[0]`。数据在内存中隔离，互不干扰。
 
 ---
 
@@ -226,7 +226,7 @@ PalBot> 文件读取完毕，tools.py 包含了工具注册表与核心实现。
 任何工业级系统都必须明确：**在各种非正常情况下，系统表现如何？**
 
 ### 分支 A：流在思考中途被中断
-- `output_item.added` 确定槽位类型；推理增量进入 `reasoning_buffer`，正文增量进入 `text_buffer`。缺少 added 的推理增量也会把槽位标记为 reasoning。
+- `output_item.added` 确定槽位类型；推理增量进入 `reasoning_buffer`，正文和拒答增量按类型和收到的顺序进入 `content_parts`。缺少 added 的推理增量也会把槽位标记为 reasoning。
 - [`settle_interrupt()`](../../src/palbot/stream.py) 按 `output_index` 排序：已完成正文保留 done 快照，未完成正文保留增量并标记 `interrupted`，推理与工具调用全部丢弃。
 - 这描述的是流接收层的结算行为。当前 TUI 的 Ctrl+C **还不会真正停止后台线程**，该交互留给 task-032；不能把这里的结算测试当作 TUI 中断已完成的证据。
 
@@ -254,6 +254,8 @@ PalBot> 文件读取完毕，tools.py 包含了工具注册表与核心实现。
 
 - `error`、`response.failed`、`response.incomplete` 都停止收流，结算已收到的正文，不执行工具；错误码、消息或截断原因交给调用方显示。没有终止事件的断流也按非成功处理。
 - `response.refusal.delta` 通过正文回调显示；完成快照中的拒答以「（模型拒绝回答）」标识，历史原样保存为 `refusal`，TUI 重新加载时也显示该标识。
+- 若拒答还没完成就中断，本地保存带类型的半截内容；恢复历史时可识别拒答，回传模型时转为普通助手文本。
+- 清理连接的 `close()` 若抛出普通异常，不覆盖流的结果；`response.failed` 没有 error 时，如果存在 `incomplete_details.reason` 则保留该原因。
 - 流内出现 `invalid_encrypted_content` 不重试；只有 `create()` 抛出该 400 时沿用原有的一次重试。参考实现和验证范围见[调研证据](../research/responses-stream-termination.md)。
 
 ---

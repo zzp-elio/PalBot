@@ -301,6 +301,8 @@ for item in assembler.done_items:
 - 丢弃全部尚未执行的 `function_call`，即使已经收到 done；
 - 按槽位顺序保存已完成消息的原快照或带 `interrupted: True` 的半截正文；不执行工具。
 
+半截回复若包含拒答，本地按收到的顺序保留正文与拒答的类型，供 TUI 恢复；`to_wire()` 回传时把这些半截内容合成普通助手文本，不把本地记录当作完整的服务端快照。
+
 `create()` 抛出 `invalid_encrypted_content` 时仍只追加一次标记并重试一次；流内出现该错误时只报错，不追加标记或重试。具体证据见[调研笔记](../research/responses-stream-termination.md)。
 
 ---

@@ -517,3 +517,29 @@ def test_tui_displays_escaped_stream_failure_details(tmp_path, monkeypatch):
             assert "[red]请求太频繁[/red]" in notice
 
     asyncio.run(_run())
+
+
+def test_tui_restores_interrupted_refusal_after_restart(tmp_path):
+    from types import SimpleNamespace
+
+    from palbot.session import append_items, load_history
+    from palbot.stream import TurnAssembler
+
+    async def _run():
+        assembler = TurnAssembler(on_delta=lambda delta: None, on_text=lambda text, phase: None)
+        assembler.feed(SimpleNamespace(type="response.refusal.delta", output_index=0, delta="抱歉"))
+        session_file = tmp_path / "session.jsonl"
+        append_items(session_file, assembler.settle_interrupt())
+        app = PalBotApp(
+            client=None,
+            model="fake",
+            history=load_history(session_file),
+            session_path=session_file,
+        )
+        async with app.run_test():
+            cards = list(app.query(AssistantMessageCard))
+            assert len(cards) == 1
+            assert cards[0].text_buffer == "（模型拒绝回答）抱歉"
+
+    asyncio.run(_run())
+

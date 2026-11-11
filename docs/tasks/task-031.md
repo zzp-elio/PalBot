@@ -101,17 +101,17 @@ added index=1 message → output_text.delta index=1 "答案是 4"
 
 ### 1. `stream.py`：在 item 开始时定类型，推理和正文分开缓冲
 
-- `OutputSlot` 新增 `reasoning_buffer: str`（只给 UI 和调试用，**永远不落盘**），`text_buffer` 只放 `output_text` / `refusal` 的增量。
+- `OutputSlot` 用 `reasoning_buffer: str` 暂存推理（**永远不落盘**）；`content_parts` 按顺序记录正文和拒答增量。
 - 新增 `response.output_item.added` 分支：`slot.item_type = event.item.type`。
 - 推理 delta 改写到 `slot.reasoning_buffer`；若此时 `slot.item_type is None`，设为 `"reasoning"`（兜底：测试桩或不规范的中转站可能不发 `added`）。
 - 删掉 `partial_text` 这一套重复账本（`stream.py` 第 51、109、172、215、229、265-272 行附近），中断时只按槽位结算。如果删除后影响 TUI 的「活跃槽位」渲染（`active_render_slot`），只删落盘相关的部分，并在备注里说明。
-- 新增 `response.refusal.delta`：按 `output_text.delta` 处理，进 `text_buffer` 并调用 `on_delta`。`output_item.done` 的 message 分支拼文本时同时接受 `output_text` 和 `refusal`；用于显示的 refusal 文本前加「（模型拒绝回答）」，落盘的 item 保持原样（content 类型仍是 `refusal`）。
+- 新增 `response.refusal.delta`：按 `output_text.delta` 处理，记录到 `content_parts` 并调用 `on_delta`。`output_item.done` 的 message 分支拼文本时同时接受 `output_text` 和 `refusal`；用于显示的 refusal 文本前加「（模型拒绝回答）」，落盘的 item 保持原样（content 类型仍是 `refusal`）。
 - `response.completed`：设置 `completed = True` 后，让调用方立即 `break`。可以让 `feed()` 返回「已终止」，也可以由调用方检查 `assembler.completed`。
 - 新增终止事件，结果记在 assembler 上，不在 `feed()` 里抛异常，保持纯内存、纯数据：
   - `error` → `self.failure = StreamFailure(kind="error", code=event.code, message=event.message)`
-  - `response.failed` → `StreamFailure(kind="failed", code=resp.error.code, message=resp.error.message)`
+  - `response.failed` → `StreamFailure(kind="failed", code=resp.error.code, message=resp.error.message)`；没有错误码时使用 `incomplete_details.reason`（如有）。
   - `response.incomplete` → `StreamFailure(kind="incomplete", code=resp.incomplete_details.reason, message="")`
-- `settle_interrupt()` 改为：按 `output_index` 升序，`item_type == "message"` 且已 done → 保留原 item；`item_type in (None, "message")` 且 `text_buffer` 非空 → 包成 interrupted 消息；其他类型（reasoning / function_call / 未知）→ 丢弃。不要把 `reasoning_buffer` 写入结算结果。
+- `settle_interrupt()` 改为：按 `output_index` 升序，`item_type == "message"` 且已 done → 保留原 item；`item_type in (None, "message")` 且 `content_parts` 非空 → 包成 interrupted 消息；其他类型（reasoning / function_call / 未知）→ 丢弃。不要把 `reasoning_buffer` 写入结算结果。
 
 ### 2. `agent.py`：统一终止处理
 
@@ -130,12 +130,20 @@ added index=1 message → output_text.delta index=1 "答案是 4"
 
 本卡代码完成后，立刻把上述规则补进 `docs/` 里与流、中断、落盘相关的文档，使文档与代码一致。不要等后续卡片全部做完再写。
 
+### 5. 完成后的审查补充（用户已同意修复真实缺口）
+
+- 收流结束时即使 `close()` 抛出普通异常，也不能覆盖已发生的中断、流失败或成功结果；不增加重试。
+- 按产生顺序记录未完成消息的正文和拒答类型。纯正文继续按原来的字符串结算；含拒答的半截消息保留类型，使 TUI 重启后仍能标识拒答。发送给模型前将这类半截消息转换为普通助手文本，避免将本地半截结构冒充完整 API 快照。
+- `response.failed` 的 `error` 缺失时，若提供 `incomplete_details.reason` 则保留该原因；仍按原有失败处理，不重试、不执行工具。
+- 源码依据和 SDK 输入格式的适用范围补充在 `docs/research/responses-stream-termination.md`。
+
 ## 要创建或修改的文件
 
 - 修改：`src/palbot/stream.py`（槽位类型前置、双缓冲、终止事件、refusal、删除落盘用的 `partial_text`）
 - 修改：`src/palbot/agent.py`（completed / failure 后 break、`StreamFailedError`、结算与报错；不改 `create()` 重试的语义）
 - 修改：`src/palbot/tui.py`（错误提示文案、拒答历史恢复）
-- 测试：`tests/test_stream.py`、`tests/test_stream_lifecycle.py`、`tests/test_agent.py`、`tests/test_tui.py`
+- 修改：`src/palbot/wire.py`（仅将含拒答的半截本地记录转为可回传的助手文本）
+- 测试：`tests/test_stream.py`、`tests/test_stream_lifecycle.py`、`tests/test_agent.py`、`tests/test_tui.py`、`tests/test_wire.py`
 - 文档：`docs/` 中与本卡行为相关的页面
 
 ## 验收标准
@@ -152,6 +160,9 @@ added index=1 message → output_text.delta index=1 "答案是 4"
 10. `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过。
 11. 相关 `docs/` 已按本卡规则更新。
 12. **手动验证**（可与 task-032 一起做）：问一个需要较长思考的问题，在思考还在滚动时中断。会话文件里不应出现思考文字；接着问「你刚才说到哪了」，模型不会复述思考内容。纯 031 也可先用单元测试验收，手动测放到 032 的 Ctrl+C 真正生效之后。
+13. **关闭流失败**：`close()` 抛异常时，原始的中断或流错误不被覆盖；已收到 completed 的回合仍按成功处理。
+14. **半截拒答**：拒答增量后断流，历史重启后保留拒答标识；普通正文与拒答混合时保持收到的顺序，回传模型的文本不包含界面标识。
+15. **失败原因兜底**：`response.failed` 无 error 但有 `incomplete_details.reason` 时，原因能传给调用方；无原因时仍按失败处理。
 
 ## 不要做的事
 
@@ -167,6 +178,8 @@ added index=1 message → output_text.delta index=1 "答案是 4"
 
 ## 备注
 
+- 用户授权对本卡审查中复现的三个缺口进行补齐。为保留半截拒答的本地类型且保持现有回传格式，本次增加修改 `src/palbot/wire.py` 和 `tests/test_wire.py`。
+- 用户要求执行任务时主动审查任务卡与产品目标，因此同步在 `AGENTS.md` 的工作方式中记录这一要求。
 - 用户另行要求后续优先复用带证据的 OSS 调研文档；因此同步修改 `AGENTS.md` 中的参考工作方式，并在本卡相关调研文档中补充可核对的源码版本与证据。
 - 用户确认将 TUI 重启后的拒答历史恢复纳入本卡；CLI 不再作为目标入口，不在本卡修改。
 - 流结算已通过假客户端自动测试；TUI 真正停止后台工作的手动验证留到 task-032。

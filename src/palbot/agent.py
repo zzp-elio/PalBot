@@ -3,6 +3,7 @@
 import json
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -147,7 +148,9 @@ def agent_loop(
             # 提前遇到终止事件时不再读取后续数据，需及时释放 SDK 的网络连接。
             close_stream = getattr(stream, "close", None)
             if callable(close_stream):
-                close_stream()
+                # 清理失败不应覆盖流本身的成功结果、中断或错误。
+                with suppress(Exception):
+                    close_stream()
 
         if not assembler.completed:
             for msg in assembler.settle_interrupt():
