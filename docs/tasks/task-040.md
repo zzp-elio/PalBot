@@ -1,7 +1,7 @@
 ---
 id: task-040
 title: git branch 改为只读参数白名单（修复长参数缩写绕过危险参数例外）
-status: todo
+status: done
 depends_on: [task-039]
 created: 2026-11-11
 ---
@@ -40,7 +40,7 @@ task-035 的做法是 `("git branch *", ALLOW)`（b20cbed 的 `security.py:228`�
 
 本卡**原样移植**这个函数的判断逻辑，不自行增删参数。
 
-## 做什么
+## 如何做（技术实现）
 
 1. `src/palbot/security.py`：
    - 新增 `is_read_only_git_branch_args(args: list[str]) -> bool`，逐行对照 letta 的实现移植（注释写上出处和 commit）。
@@ -56,7 +56,12 @@ task-035 的做法是 `("git branch *", ALLOW)`（b20cbed 的 `security.py:228`�
    - `docs/tasks/task-035.md` **只在备注末尾追加**一行：审查发现 M2，在 task-040 / 决定 014 修复；备注里「将来再照 letta 改」那条已落实。
    - STATE.md：本卡状态；焦点行里 035 那一行如实写（M2 已由 040 修复）。
 
-## 验收
+## 要创建或修改的文件
+
+- `src/palbot/security.py`、`tests/test_security.py`、`STATE.md`。
+- 决定 014、决定 009 顶部说明、task-035 调研和任务卡备注。
+
+## 验收标准
 
 default 模式，`ToolPolicyEvaluator(mode="default").evaluate("run_shell", …)`：
 
@@ -68,6 +73,10 @@ default 模式，`ToolPolicyEvaluator(mode="default").evaluate("run_shell", …)
 6. 用临时 git 仓库（不碰本仓库）实测：判成 ALLOW 的命令执行前后 `git branch --list` 和 `.git/config` 都不变。
 7. `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过。
 
+## 不要做的事
+
+- 不改其他命令的审批、拆段、Safety Floor 和会话授权规则。
+
 ## 备注
 
 - 决定编号：本卡用 014（011 = task-038，012 = task-037，013 = task-039）。动手前 `ls docs/decisions` 再确认一次，若已被占用就顺延并同步修改本卡和 task-041。
@@ -75,3 +84,13 @@ default 模式，`ToolPolicyEvaluator(mode="default").evaluate("run_shell", …)
 - **顺带记录 M3（不修）**：default 模式下 `cat .e*`、`cat .en[v]`、`head .env*`、`grep -r KEY .` 都是 ALLOW。沙箱**关着**时 shell 通配符展开后会读到 `.env`，033 的输出隐藏只能遮住已知值；沙箱**开着**时内核会挡住。M3 在 task-035 之前就存在。用户决定：**不修，Shell 读 `.env` 的防护靠沙箱，沙箱关时只是尽力而为**，写进 guide/05（task-041 负责）。
 - `git branch newname` 现在要审批，属于有意收紧，和 letta 一致。
 - 白名单只看 `git branch` 本身；`git -C dir branch`、`git --no-pager branch` 这类带全局参数的写法本来就会 ASK，不在本卡处理。
+
+### 验收结果
+
+1. 所列写操作、选项缩写、合并短选项和新建分支均判为 ASK。用策略函数验证。
+2. 所列只读命令均判为 ALLOW，并验证了 `--format` 的两种传参形式。
+3. 两组复合命令分别判为 ALLOW 和 ASK。
+4. 其他 Git 查询与通用审批规则按预期通过。规则表移除冗余的全匹配 ASK，由判定函数提供相同的默认值。只读分支命令可把该段的默认值设为 ALLOW，显式规则仍优先。
+5. manual 和 Turbo 的验收均通过，Safety Floor 仍优先。
+6. 用 Apple Git 2.54.0 在临时仓库逐条执行 20 个已判为 ALLOW 的命令。每次执行前后，分支列表、引用指向和 `.git/config` 都一致。[实测与源码证据](../research/task-035-shell-permissions.md#m2git-长参数缩写2026-11-11)
+7. 全量 pytest 333 项通过，Ruff 和 `check_tasks` 均通过。

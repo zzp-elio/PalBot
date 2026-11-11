@@ -101,12 +101,10 @@ def split_shell_segments(command: str) -> list[str] | None:
 
 # 规则从宽到严，后面的危险参数例外覆盖前面的只读放行。
 DEFAULT_SHELL_RULES: tuple[tuple[str, PermissionEffect], ...] = (
-    ("*", PermissionEffect.ASK),
     ("git status *", PermissionEffect.ALLOW),
     ("git diff *", PermissionEffect.ALLOW),
     ("git log *", PermissionEffect.ALLOW),
     ("git show *", PermissionEffect.ALLOW),
-    ("git branch *", PermissionEffect.ALLOW),
     ("ls *", PermissionEffect.ALLOW),
     ("dir *", PermissionEffect.ALLOW),
     ("pwd *", PermissionEffect.ALLOW),
@@ -132,15 +130,6 @@ DEFAULT_SHELL_RULES: tuple[tuple[str, PermissionEffect], ...] = (
     ("git* --paginate*", PermissionEffect.ASK),
     ("git -c*", PermissionEffect.ASK),
     ("git* --config-env*", PermissionEffect.ASK),
-    ("git branch* -d*", PermissionEffect.ASK),
-    ("git branch* -D*", PermissionEffect.ASK),
-    ("git branch* --delete*", PermissionEffect.ASK),
-    ("git branch* -m*", PermissionEffect.ASK),
-    ("git branch* -M*", PermissionEffect.ASK),
-    ("git branch* --move*", PermissionEffect.ASK),
-    ("git branch* -c*", PermissionEffect.ASK),
-    ("git branch* -C*", PermissionEffect.ASK),
-    ("git branch* --copy*", PermissionEffect.ASK),
     ("find* -exec*", PermissionEffect.ASK),
     ("find* -execdir*", PermissionEffect.ASK),
     ("find* -ok*", PermissionEffect.ASK),
@@ -197,13 +186,53 @@ _COMPILED_MANUAL_RULES = ((pattern_to_regex("*"), PermissionEffect.ASK),)
 
 
 def evaluate_rules(
-    command: str, rules: tuple[tuple[re.Pattern, PermissionEffect], ...]
+    command: str,
+    rules: tuple[tuple[re.Pattern, PermissionEffect], ...],
+    *,
+    fallback: PermissionEffect = PermissionEffect.ASK,
 ) -> PermissionEffect:
-    """按最后命中优先匹配规则，无匹配时交给用户审批。"""
+    """按最后命中优先匹配规则，未命中时采用传入的基础判定。"""
     for regex, effect in reversed(rules):
         if regex.match(command.strip()):
             return effect
-    return PermissionEffect.ASK
+    return fallback
+
+
+_GIT_BRANCH_READ_ONLY_FLAGS = frozenset({
+    "--list", "-l", "--show-current", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose",
+})
+_GIT_BRANCH_FILTER_FLAGS = frozenset({
+    "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+})
+
+
+def is_read_only_git_branch_args(args: list[str]) -> bool:
+    """移植 Letta Code 233c003 的 isReadOnlyGitBranchArgs。"""
+    if not args:
+        return True
+
+    saw_read_only = saw_list = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if not arg:
+            continue
+        if arg in _GIT_BRANCH_READ_ONLY_FLAGS:
+            saw_list = saw_list or arg in ("--list", "-l")
+        elif arg == "--format":
+            if i == len(args):
+                return False
+            i += 1
+        elif arg.startswith("--format="):
+            pass
+        elif arg in _GIT_BRANCH_FILTER_FLAGS:
+            if i < len(args) and not args[i].startswith("-"):
+                i += 1
+        elif not (saw_list and not arg.startswith("-")):
+            return False
+        saw_read_only = True
+    return saw_read_only
 
 
 # ---------------------------------------------------------------------------
@@ -326,6 +355,7 @@ class ToolPolicyEvaluator:
     def evaluate(self, tool_name: str, resource: str) -> PermissionEffect:
         """核心统一评估函数。"""
         segments: list[str] | None = None
+        words: list[list[str]] | None = None
         unquoted: list[str] | None = None
         # 1. Safety Floor 底线检查（任何模式绝对拒绝）
         if tool_name == "run_shell":
@@ -359,11 +389,21 @@ class ToolPolicyEvaluator:
         # 3. 基础拒绝仍优先，精确授权只覆盖需要询问的操作。
         if tool_name == "run_shell":
             all_allowed = False
-            if segments and unquoted is not None:
+            if segments and words is not None and unquoted is not None:
                 base = _COMPILED_MANUAL_RULES if self.mode == "manual" else _COMPILED_SHELL_RULES
                 all_allowed = True
-                for raw, normalized in zip(segments, unquoted, strict=True):
-                    effects = (evaluate_rules(raw, base), evaluate_rules(normalized, base))
+                for raw, tokens, normalized in zip(segments, words, unquoted, strict=True):
+                    fallback = PermissionEffect.ASK
+                    if (
+                        self.mode == "default"
+                        and tokens[:2] == ["git", "branch"]
+                        and is_read_only_git_branch_args(tokens[2:])
+                    ):
+                        fallback = PermissionEffect.ALLOW
+                    effects = (
+                        evaluate_rules(raw, base, fallback=fallback),
+                        evaluate_rules(normalized, base, fallback=fallback),
+                    )
                     if PermissionEffect.DENY in effects:
                         return PermissionEffect.DENY
                     if PermissionEffect.ASK in effects:

@@ -37,3 +37,18 @@
 ## 适用边界
 
 本卡的扫描与规则不是完整 Shell 语法分析，也不能保证所有带副作用的命令都会被发现。合并的 Git 短参数、新建分支和已记住的宽泛会话授权等已知边界详见任务卡；不把实现描述成完整移植上述项目。模式与沙箱独立：沙箱关闭时，default 下文件工具可不经审批修改工作区外的普通文件。
+
+## M2：git 长参数缩写（2026-11-11）
+
+复审原始记录见 [task-040](../tasks/task-040.md)，当时用 Git 2.49 和临时仓库验证命令效果。以下前后判定表中的修改前一列来自该复审，修改后一列由 `tests/test_security.py` 的参数化测试验证。任务执行期间这些写操作只传给权限判定函数。
+
+| 原规则遗漏 | 复审记录的 Git 行为 | 修改前 | 修改后 |
+|---|---|---|---|
+| 删除、移动、复制和强制选项的长前缀 | Git 接受唯一前缀 | ALLOW | ASK |
+| 合并的短选项 | Git 可在一个词中解析多个选项 | ALLOW | ASK |
+| 强制移动、上游和编辑描述参数 | 可改变引用或配置 | ALLOW | ASK |
+| 无只读选项的分支名 | 新建分支 | ALLOW | ASK |
+
+固定来源：Letta Code `233c0034492b9782c9bec01002226b891e514745` 的 `src/permissions/read-only-shell.ts:395-473` 定义 `isReadOnlyGitBranchArgs`，无参数时返回 true，逐词消费明确的只读选项及其参数，只在出现列表选项后接收模式。`:1137-1147` 在调用该函数前检查 Git 通用限制。PalBot 复用原有拆段和 shlex 词表，用只读判定作为当前段的默认结果，匹配到的 Git 通用审批规则仍优先。这只验证静态词表和测试覆盖的命令，不模拟 Shell 展开或 Git 运行时配置。
+
+实测使用 `git version 2.54.0 (Apple Git-157)`，临时仓库隔离全局和系统 Git 配置。逐条执行 20 个通过白名单的查询及其组合，每次对比 `git branch --list`、`.git/config` 字节和 `git show-ref`，三者均保持一致。测试用例为 `test_allowed_git_branch_commands_preserve_repository_state`。实现见 [决定 014](../decisions/014-git-branch只读参数白名单.md)。

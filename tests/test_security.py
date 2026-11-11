@@ -9,6 +9,9 @@
 6. macOS 原生 Seatbelt 沙箱命令包装。
 """
 
+import os
+import subprocess
+
 import pytest
 
 from palbot.sandbox import generate_seatbelt_profile, is_seatbelt_available, wrap_seatbelt
@@ -154,12 +157,11 @@ def test_chained_command_safety_downgrade():
 @pytest.mark.parametrize(
     "command",
     [
-        "git branch -D main", "git branch --delete x", "git branch -m a b",
-        "git branch -c a b", "git branch --copy a b", "git diff --output=~/.zshrc",
+        "git diff --output=~/.zshrc",
         "git -c core.pager=x log", "find . -delete", r"find . -exec rm {} \;",
         r"find . -execdir sh -c x \;", "rg --pre x foo", "echo hi > a.txt",
         "find . '-delete'", "find . $'-delete'", 'find . $"-delete"',
-        r"find . -\delete", "git branch '-D' main",
+        r"find . -\delete",
         "git diff '--out''put=/tmp/example'", "rg '--pre=cat' foo",
         "cat $(ls)", 'echo "$(ls)"', "git status && rm a.txt", "sleep 1 & ls",
         "git status && " + "\\", "echo 'unclosed", "lsof", "lsblk",
@@ -174,13 +176,106 @@ def test_default_asks_for_unsafe_or_unrecognized_commands(command):
     "command",
     [
         "git status", "git diff HEAD~1", "git status && git diff", "git status; git log",
-        "ls src | wc -l", "git branch", "git branch -a", "git branch --show-current",
-        "git branch --contains HEAD", "find . -name '*.py'", "grep -rn foo src",
+        "ls src | wc -l", "find . -name '*.py'", "grep -rn foo src",
         "grep 'a | b' file.txt", "echo safe && echo ok",
     ],
 )
 def test_default_allows_safe_compound_commands(command):
     assert _ShellPolicy(mode="default").evaluate(command) == PermissionEffect.ALLOW.value
+
+
+_READ_ONLY_BRANCH_COMMANDS = (
+    "git branch",
+    "git branch -a",
+    "git branch --all",
+    "git branch -r",
+    "git branch --remotes",
+    "git branch -v",
+    "git branch -vv",
+    "git branch --verbose",
+    "git branch --list",
+    "git branch -l",
+    "git branch --list 'feat*'",
+    "git branch --show-current",
+    "git branch --contains HEAD",
+    "git branch --no-contains HEAD",
+    "git branch --merged main",
+    "git branch --no-merged",
+    "git branch --points-at HEAD",
+    "git branch --format='%(refname)'",
+    "git branch --format '%(refname)'",
+    "git status && git branch -a",
+)
+
+
+@pytest.mark.parametrize("command", _READ_ONLY_BRANCH_COMMANDS)
+def test_default_allows_known_read_only_git_branch_commands(command):
+    assert ToolPolicyEvaluator().evaluate("run_shell", command) == PermissionEffect.ALLOW
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git branch --d x", "git branch --d --forc t1",
+        "git branch --mov a b", "git branch --cop a b",
+        "git branch -D main", "git branch '-D' main", "git branch --delete x",
+        "git branch -d x", "git branch -m a b", "git branch -vD x",
+        "git branch -c a b", "git branch --copy a b", "git branch newname",
+        "git branch -f feat HEAD~3", "git branch -u origin/x",
+        "git branch --unset-upstream", "git branch --edit-description",
+        "git branch --set-upstream-to=origin/x", "git branch -a && git branch --d x",
+        "git branch --format", "git branch --format --output=/tmp/x",
+        "git -C . branch", "git --no-pager branch",
+    ],
+)
+def test_default_asks_for_git_branch_outside_read_only_allowlist(command):
+    assert ToolPolicyEvaluator().evaluate("run_shell", command) == PermissionEffect.ASK
+
+
+@pytest.mark.parametrize(
+    ("mode", "command", "effect"),
+    [
+        ("default", "git status", PermissionEffect.ALLOW),
+        ("default", "git log", PermissionEffect.ALLOW),
+        ("default", "git diff", PermissionEffect.ALLOW),
+        ("default", "git diff --output=/tmp/x", PermissionEffect.ASK),
+        ("default", "git -c x=y status", PermissionEffect.ASK),
+        ("manual", "git branch", PermissionEffect.ASK),
+        ("turbo", "git branch --d x", PermissionEffect.ALLOW),
+        ("turbo", "git branch x; rm -rf /", PermissionEffect.DENY),
+    ],
+)
+def test_git_branch_allowlist_preserves_other_permission_rules(mode, command, effect):
+    assert ToolPolicyEvaluator(mode=mode).evaluate("run_shell", command) == effect
+
+
+def test_allowed_git_branch_commands_preserve_repository_state(tmp_path):
+    env = {
+        "PATH": os.defpath,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "LC_ALL": "C",
+    }
+
+    def run(*args: str) -> bytes:
+        result = subprocess.run(args, cwd=tmp_path, env=env, capture_output=True, timeout=10)
+        assert result.returncode == 0, (args, result.stderr)
+        return result.stdout
+
+    run("git", "init", "-q", "-b", "main")
+    run("git", "-c", "user.name=PalBot Test", "-c", "user.email=palbot@example.invalid",
+        "commit", "-qm", "fixture", "--allow-empty")
+    run("git", "branch", "feat-demo")
+    config = tmp_path / ".git" / "config"
+    def snapshot() -> tuple[bytes, bytes, bytes]:
+        return run("git", "branch", "--list"), config.read_bytes(), run("git", "show-ref")
+
+    before = snapshot()
+    evaluator = ToolPolicyEvaluator(mode="default", workspace=tmp_path)
+    for command in _READ_ONLY_BRANCH_COMMANDS:
+        assert evaluator.evaluate("run_shell", command) == PermissionEffect.ALLOW
+        run("sh", "-c", command)
+        assert snapshot() == before, command
 
 
 def test_wildcard_case_sensitivity_and_safety_floor():
