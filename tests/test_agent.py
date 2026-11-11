@@ -1,3 +1,7 @@
+import json
+import os
+import threading
+import time
 from types import SimpleNamespace
 
 import httpx2
@@ -11,6 +15,7 @@ from openai.types.responses import (
 
 import palbot.agent
 from palbot.agent import StreamIncompleteError, agent_loop, build_input
+from palbot.turn_control import TurnControl, TurnInterrupted
 
 
 class FakeClient:
@@ -1196,5 +1201,189 @@ def test_agent_loop_streams_reasoning_delta():
     assert len(saved) == 2
     assert saved[0]["type"] == "reasoning"
     assert saved[1]["type"] == "message"
+
+
+def test_cancel_blocked_stream_preserves_partial_text():
+    ready = threading.Event()
+    released = threading.Event()
+    result = []
+
+    class BlockingStream:
+        def __iter__(self):
+            yield delta_event("第一段")
+            yield delta_event("第二段")
+            ready.set()
+            released.wait(3)
+
+        def close(self):
+            released.set()
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kwargs: BlockingStream()))
+    control = TurnControl()
+    history = [{"role": "user", "content": "问题"}]
+    saved = []
+
+    def run():
+        try:
+            agent_loop(
+                client, "fake", history, saved.append, lambda *_: None, lambda *_: None,
+                cache_key="key", drain_steer=lambda: [], control=control,
+            )
+        except BaseException as exc:
+            result.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert ready.wait(2)
+        control.cancel()
+        thread.join(1)
+        assert not thread.is_alive()
+        assert len(result) == 1 and isinstance(result[0], TurnInterrupted)
+        assert saved == [{"role": "assistant", "content": "第一段第二段", "interrupted": True}]
+        assert history == [{"role": "user", "content": "问题"}, *saved]
+    finally:
+        released.set()
+        thread.join(2)
+
+
+def test_cancel_before_request_does_not_call_model():
+    client = FakeClient(outputs=[])
+    control = TurnControl()
+    control.cancel()
+    with pytest.raises(TurnInterrupted):
+        agent_loop(
+            client, "fake", [], lambda _: None, lambda *_: None, lambda *_: None,
+            cache_key="key", drain_steer=lambda: [], control=control,
+        )
+    assert client.calls == []
+
+
+def test_cancel_during_request_creation_stops_when_stream_arrives():
+    creating = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+    control = TurnControl()
+    result = []
+
+    def create(**kwargs):
+        creating.set()
+        release.wait(3)
+        return SimpleNamespace(close=closed.set)
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+
+    def run():
+        try:
+            agent_loop(
+                client, "fake", [], lambda _: None, lambda *_: None, lambda *_: None,
+                cache_key="key", drain_steer=lambda: [], control=control,
+            )
+        except BaseException as exc:
+            result.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert creating.wait(1)
+        control.cancel()
+        assert thread.is_alive()  # 请求尚无流句柄时，不能假装它已退出。
+        release.set()
+        thread.join(1)
+        assert not thread.is_alive()
+        assert closed.is_set()
+        assert len(result) == 1 and isinstance(result[0], TurnInterrupted)
+    finally:
+        release.set()
+        thread.join(2)
+
+
+def test_cancel_after_completed_tool_keeps_result_and_skips_next_request(monkeypatch):
+    call = ResponseFunctionToolCall(
+        type="function_call", call_id="c1", name="fake_tool", arguments="{}"
+    )
+    client = FakeClient(outputs=[[item_done_event(call), completed_event()]])
+    control = TurnControl()
+    saved = []
+
+    def finish_then_cancel(call, turn_control):
+        turn_control.cancel()
+        return "已完成"
+
+    monkeypatch.setattr(palbot.agent, "run_tool", finish_then_cancel)
+    with pytest.raises(TurnInterrupted):
+        agent_loop(
+            client, "fake", [], saved.append, lambda *_: None, lambda *_: None,
+            cache_key="key", drain_steer=lambda: [], control=control,
+        )
+    outputs = [item for item in saved if item.get("type") == "function_call_output"]
+    assert outputs == [{"type": "function_call_output", "call_id": "c1", "output": "已完成"}]
+    assert len(client.calls) == 1
+
+
+def test_cancel_running_shell_and_pair_all_tool_results(tmp_path):
+    from palbot.tools import (
+        get_permission_mode,
+        get_workspace,
+        is_sandbox_terminal_enabled,
+        set_permission_mode,
+        set_sandbox_terminal,
+        set_workspace,
+    )
+
+    old_mode, old_workspace = get_permission_mode(), get_workspace()
+    old_sandbox = is_sandbox_terminal_enabled()
+    set_permission_mode("turbo")
+    set_sandbox_terminal(False)
+    set_workspace(tmp_path)
+    calls = [
+        ResponseFunctionToolCall(
+            type="function_call",
+            call_id=f"c{i}",
+            name="run_shell",
+            arguments=json.dumps({"command": "echo $$ > pid.txt; exec sleep 5"}),
+        )
+        for i in range(3)
+    ]
+    client = FakeClient(outputs=[[*(item_done_event(call) for call in calls), completed_event()]])
+    control = TurnControl()
+    saved = []
+    result = []
+
+    def run():
+        try:
+            agent_loop(
+                client, "fake", [], saved.append, lambda *_: None, lambda *_: None,
+                cache_key="key", drain_steer=lambda: [], control=control,
+            )
+        except BaseException as exc:
+            result.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        pid_file = tmp_path / "pid.txt"
+        deadline = time.monotonic() + 3
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert pid_file.exists()
+        pid = int(pid_file.read_text().strip())
+        time.sleep(1.05)
+        control.cancel()
+        thread.join(2)
+        assert not thread.is_alive()
+        assert len(result) == 1 and isinstance(result[0], TurnInterrupted)
+        outputs = [item for item in saved if item.get("type") == "function_call_output"]
+        assert [item["call_id"] for item in outputs] == ["c0", "c1", "c2"]
+        assert outputs[0]["output"].startswith("用户中断了工具执行，已运行 1.")
+        assert [item["output"] for item in outputs[1:]] == ["用户中断，该工具未执行"] * 2
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    finally:
+        control.cancel()
+        thread.join(6)
+        set_workspace(old_workspace)
+        set_permission_mode(old_mode)
+        set_sandbox_terminal(old_sandbox)
 
 

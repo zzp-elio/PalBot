@@ -113,8 +113,8 @@ def run(history, prompt, steer_q, follow_q, cancel):
 
 - 每次 run 都新建一个 `AbortController`（agent.ts 522 行），`abort()` 只调一次 `controller.abort()`（350 行）。
 - 这个 signal 一路传下去：模型流（agent-loop.ts 412 行附近）、`beforeToolCall` 前后的检查（748、767 行）、`tool.execute(..., signal)`。bash 收到 abort 后会杀掉整个进程树（`core/tools/bash.ts` 146、163 行，用 `detached` 进程组）。
-- run 失败或被中止时，会补一条空的 assistant 消息，`stopReason` 设为 `aborted`（agent.ts 542–556 行），保证历史结构完整。
-- run 结束时会清空两个队列（agent.ts 375–376 行附近）。【未确认：是每次 reset 时清，还是 abort 时也清】
+- run 抛异常时，`handleRunFailure` 会发出一条内容为空的 assistant 消息；若取消信号已触发，其 `stopReason` 为 `aborted`，否则为 `error`（`agent.ts:533-536,542-557`）。
+- `reset()` 时会清空两个队列（`agent.ts:363-376`），不能据此说每次 run 结束或 abort 都清空。在交互界面，流式运行时按 Escape 会先把排队消息恢复到输入框，再请求 abort（`interactive-mode.ts:3153-3155,4834-4850,4872-4890`）。核对版本：`d57c2d21916eaad1158031526ac6ec860eae5f14`；详见 [中断调研](oss-stop-and-background-work.md)。
 
 ## 4. 会话树、分支与持久化格式
 

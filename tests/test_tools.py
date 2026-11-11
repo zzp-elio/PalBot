@@ -1,11 +1,21 @@
 import os
+import shlex
+import signal
+import sys
+import threading
+import time
+from contextlib import suppress
 
 import pytest
 
 from palbot.tools import (
     ToolPermissionError,
     edit_file,
+    get_approval_handler,
     get_approval_memory,
+    get_permission_mode,
+    get_workspace,
+    is_sandbox_terminal_enabled,
     read_file,
     run_shell,
     safe_path,
@@ -16,6 +26,7 @@ from palbot.tools import (
     truncate,
     write_file,
 )
+from palbot.turn_control import TurnControl, TurnInterrupted
 
 
 def test_write_then_read(tmp_path, monkeypatch):
@@ -129,6 +140,111 @@ def test_run_shell_and_truncate(tmp_path, monkeypatch):
     set_workspace(tmp_path)
     assert "hi" in run_shell("echo hi")
     assert "已截断" in truncate("x" * 50, limit=10)
+
+
+def test_interrupted_shell_elapsed_excludes_approval_wait(tmp_path):
+    previous = (
+        get_permission_mode(), get_workspace(), is_sandbox_terminal_enabled(),
+        get_approval_handler(),
+    )
+    set_permission_mode("manual")
+    set_workspace(tmp_path)
+    set_sandbox_terminal(False)
+    control = TurnControl()
+    errors = []
+
+    def approve(_command):
+        time.sleep(0.4)
+        return True
+
+    def run():
+        try:
+            run_shell("echo $$ > pid.txt; exec sleep 5", control=control)
+        except TurnInterrupted as exc:
+            errors.append(exc)
+
+    set_approval_handler(approve)
+    started_at = time.monotonic()
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 3
+        while not (tmp_path / "pid.txt").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert (tmp_path / "pid.txt").exists()
+        control.cancel()
+        thread.join(2)
+        assert not thread.is_alive()
+        assert len(errors) == 1 and errors[0].started
+        assert errors[0].elapsed is not None
+        assert errors[0].elapsed < time.monotonic() - started_at - 0.3
+    finally:
+        control.cancel()
+        thread.join(6)
+        set_permission_mode(previous[0])
+        set_workspace(previous[1])
+        set_sandbox_terminal(previous[2])
+        set_approval_handler(previous[3])
+
+
+@pytest.mark.parametrize("trigger", ["cancel", "timeout"])
+def test_interrupted_shell_with_detached_child_holding_output(tmp_path, monkeypatch, trigger):
+    previous = (get_permission_mode(), get_workspace(), is_sandbox_terminal_enabled())
+    set_permission_mode("turbo")
+    set_workspace(tmp_path)
+    set_sandbox_terminal(False)
+    if trigger == "timeout":
+        monkeypatch.setattr("palbot.tools.SHELL_TIMEOUT", 1.5)
+    control = TurnControl()
+    outcomes = []
+    escaped_pid = tmp_path / "escaped.pid"
+    shell_pid = tmp_path / "shell.pid"
+    child_code = (
+        "import os, pathlib, time; os.setsid(); "
+        f"pathlib.Path({str(escaped_pid)!r}).write_text(str(os.getpid())); "
+        "time.sleep(8)"
+    )
+    command = (
+        f"echo $$ > {shlex.quote(str(shell_pid))}; "
+        f"{shlex.quote(sys.executable)} -c {shlex.quote(child_code)} & sleep 20"
+    )
+
+    def run():
+        try:
+            outcomes.append(run_shell(command, control=control))
+        except BaseException as exc:
+            outcomes.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 4
+        while not escaped_pid.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert escaped_pid.exists()
+        assert shell_pid.exists()
+        if trigger == "cancel":
+            control.cancel()
+        thread.join(4)
+        assert not thread.is_alive()
+        assert len(outcomes) == 1
+        if trigger == "cancel":
+            assert isinstance(outcomes[0], TurnInterrupted)
+            assert outcomes[0].started
+        else:
+            assert isinstance(outcomes[0], str) and "命令超时" in outcomes[0]
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(shell_pid.read_text()), 0)
+    finally:
+        control.cancel()
+        if escaped_pid.exists():
+            # 只清理本测试创建的进程，产品逻辑不追杀脱离会话的进程。
+            with suppress(ProcessLookupError):
+                os.kill(int(escaped_pid.read_text()), signal.SIGTERM)
+        thread.join(4)
+        set_permission_mode(previous[0])
+        set_workspace(previous[1])
+        set_sandbox_terminal(previous[2])
 
 
 def test_shell_dangerous_commands_intercepted(tmp_path):

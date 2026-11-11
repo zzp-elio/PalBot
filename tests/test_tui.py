@@ -10,8 +10,11 @@
 
 import asyncio
 import sys
+import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from openai.types.responses import ResponseOutputMessage
 from textual.containers import VerticalScroll
 from textual.widgets import Input, Label
 
@@ -27,6 +30,7 @@ from palbot.tui import (
     ToolCallCard,
     UserMessageCard,
 )
+from palbot.turn_control import TurnControl
 
 
 def test_tui_app_mounts_components_and_history(tmp_path):
@@ -134,7 +138,7 @@ def test_tui_app_busy_interjection_handling(tmp_path):
             inp = app.query_one("#prompt-input", Input)
 
             # 模拟 Agent 正忙碌在上一回合
-            app.is_busy = True
+            app._turn_state = "running"
 
             inp.value = "插话：不要写循环"
             await pilot.press("enter")
@@ -155,24 +159,21 @@ def test_tui_app_busy_interjection_handling(tmp_path):
 
 
 def test_tui_app_ctrl_c_interrupt_handling(tmp_path):
-    """验证 Ctrl+C 中断：忙碌时打断当前回合，并给出醒目系统提示卡片。"""
+    """停止请求发出后仍保持忙碌，直到 worker 退出。"""
 
     async def _run():
         app = PalBotApp(client=None, model="gpt-4o", session_path=tmp_path / "session.jsonl")
 
         async with app.run_test():
-            scroll = app.query_one("#chat-scroll", VerticalScroll)
-
-            app.is_busy = True
+            app._turn_state = "running"
+            app._turn_control = TurnControl()
             app.action_interrupt_or_quit()
 
-            assert app.is_busy is False
-            assert len(scroll.children) == 1
-            notice = scroll.children[0]
-            assert isinstance(notice, SystemNoticeCard)
-            assert "用户强制中断" in str(notice.render())
+            assert app.is_busy is True
+            assert app._turn_state == "stopping"
+            assert app._turn_control.cancelled
             status = app.query_one("#status-bar", Label)
-            assert "回合已中断" in str(status.render())
+            assert "正在停止" in str(status.render())
 
     asyncio.run(_run())
 
@@ -507,8 +508,10 @@ def test_tui_displays_escaped_stream_failure_details(tmp_path, monkeypatch):
     async def _run():
         app = PalBotApp(client=object(), model="fake", session_path=tmp_path / "session.jsonl")
         async with app.run_test():
-            app.is_busy = True
-            worker = app.run_agent_turn_worker()
+            app._turn_state = "running"
+            app._turn_control = TurnControl()
+            worker = app.run_agent_turn_worker(app._turn_control)
+            app._turn_worker = worker
             await worker.wait()
             notices = list(app.query(SystemNoticeCard))
             assert len(notices) == 1
@@ -543,3 +546,183 @@ def test_tui_restores_interrupted_refusal_after_restart(tmp_path):
 
     asyncio.run(_run())
 
+
+def test_tui_waits_for_worker_before_starting_queued_message(tmp_path, monkeypatch):
+    import palbot.tui
+
+    ready = threading.Event()
+    released = threading.Event()
+    close_requested = threading.Event()
+    running = 0
+    max_running = 0
+    run_lock = threading.Lock()
+    real_agent_loop = palbot.tui.agent_loop
+
+    def observed_loop(*args, **kwargs):
+        nonlocal running, max_running
+        with run_lock:
+            running += 1
+            max_running = max(max_running, running)
+        try:
+            return real_agent_loop(*args, **kwargs)
+        finally:
+            with run_lock:
+                running -= 1
+
+    monkeypatch.setattr(palbot.tui, "agent_loop", observed_loop)
+
+    class SlowStream:
+        def __iter__(self):
+            yield SimpleNamespace(type="response.output_text.delta", delta="回答一半")
+            ready.set()
+            released.wait(5)
+            yield SimpleNamespace(type="response.output_text.delta", delta="不应出现")
+
+        def close(self):
+            close_requested.set()
+
+    class Client:
+        def __init__(self):
+            self.responses = self
+            self.calls = []
+
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                return SlowStream()
+            message = ResponseOutputMessage(
+                id="msg_next", type="message", role="assistant", status="completed",
+                content=[{"type": "output_text", "text": "下一条完成", "annotations": []}],
+            )
+            return iter([
+                SimpleNamespace(type="response.output_item.done", item=message),
+                SimpleNamespace(type="response.completed"),
+            ])
+
+    async def _run():
+        client = Client()
+        app = PalBotApp(client=client, session_path=tmp_path / "session.jsonl")
+        try:
+            async with app.run_test() as pilot:
+                inp = app.query_one("#prompt-input", Input)
+                inp.value = "第一条"
+                await pilot.press("enter")
+                for _ in range(100):
+                    if ready.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert ready.is_set()
+
+                await pilot.press("ctrl+c")
+                assert close_requested.is_set()
+                assert app._turn_state == "stopping"
+                inp.value = "下一条"
+                await pilot.press("enter")
+                assert len(client.calls) == 1
+                assert app._turn_state == "stopping"
+                assert "正在停止" in str(app.query_one("#status-bar", Label).render())
+
+                released.set()
+                for _ in range(200):
+                    if len(client.calls) == 2 and not app.is_busy:
+                        break
+                    await asyncio.sleep(0.01)
+                assert len(client.calls) == 2
+                assert not app.is_busy
+                assert max_running == 1
+                assert [item.get("role") for item in app.history[:3]] == [
+                    "user", "assistant", "user",
+                ]
+                assert app.history[1]["content"] == "回答一半"
+                assert app.history[1]["interrupted"] is True
+                assert app.history[2]["content"] == "下一条"
+        finally:
+            released.set()
+
+    asyncio.run(_run())
+
+
+def test_tui_exit_waits_for_current_turn(tmp_path, monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    exit_called = threading.Event()
+
+    def wait_for_release(*args, **kwargs):
+        started.set()
+        release.wait(5)
+        item = {"role": "assistant", "content": "正常完成"}
+        args[2].append(item)
+        args[3](item)
+
+    monkeypatch.setattr("palbot.tui.agent_loop", wait_for_release)
+
+    async def _run():
+        app = PalBotApp(client=object(), session_path=tmp_path / "session.jsonl")
+        try:
+            async with app.run_test() as pilot:
+                monkeypatch.setattr(app, "exit", lambda *args, **kwargs: exit_called.set())
+                inp = app.query_one("#prompt-input", Input)
+                inp.value = "开始"
+                await pilot.press("enter")
+                for _ in range(100):
+                    if started.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert started.is_set()
+                inp.value = "/exit"
+                await pilot.press("enter")
+                assert app._exit_after_turn
+                assert app.is_busy
+                assert not exit_called.is_set()
+                release.set()
+                for _ in range(100):
+                    if exit_called.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert exit_called.is_set()
+                from palbot.session import load_history
+
+                assert load_history(app.session_path)[-1]["content"] == "正常完成"
+        finally:
+            release.set()
+
+    asyncio.run(_run())
+
+
+def test_ctrl_q_waits_then_forces_stuck_worker_exit(tmp_path, monkeypatch):
+    forced = threading.Event()
+
+    async def _run():
+        app = PalBotApp(session_path=tmp_path / "session.jsonl")
+        async with app.run_test():
+            app._turn_state = "running"
+            app._turn_control = TurnControl()
+            scheduled = []
+            monkeypatch.setattr(app, "exit", lambda: None)
+            monkeypatch.setattr(
+                app, "set_timer", lambda delay, callback: scheduled.append((delay, callback))
+            )
+            monkeypatch.setattr("palbot.tui.os._exit", lambda code: forced.set())
+            app.action_quit_app()
+            assert app._turn_state == "stopping"
+            assert app._turn_control.cancelled
+            assert scheduled[0][0] == 3
+            scheduled[0][1]()
+            for _ in range(100):
+                if forced.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert forced.is_set()
+
+    asyncio.run(_run())
+
+
+def test_system_notice_displays_literal_markup(tmp_path):
+    async def _run():
+        app = PalBotApp(session_path=tmp_path / "session.jsonl")
+        async with app.run_test():
+            app._mount_notice("错误 [/tmp/x]")
+            notice = app.query_one(SystemNoticeCard)
+            assert "错误 [/tmp/x]" in str(notice.render())
+
+    asyncio.run(_run())

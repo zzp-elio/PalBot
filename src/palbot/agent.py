@@ -12,6 +12,7 @@ import openai
 from palbot.media import create_multimodal_message
 from palbot.stream import TurnAssembler
 from palbot.tools import TOOL_HANDLERS, TOOLS, truncate
+from palbot.turn_control import TurnControl, TurnInterrupted
 from palbot.wire import build_input, make_stale_marker
 
 SYSTEM_PROMPT = "你是 PalBot，一个在本地运行的个人秘书。回答简洁，必要时使用工具。"
@@ -47,19 +48,52 @@ def interrupted_output(started: bool, elapsed: float | None) -> str:
     return "用户中断，该工具未执行"
 
 
-def run_tool(item) -> Any:
+def run_tool(item, control: TurnControl | None = None) -> Any:
     """执行一个 function_call；任何错误都变成文本交还给模型，让它自己调整。"""
     handler = TOOL_HANDLERS.get(item.name)
     if handler is None:
         return f"错误：未知工具 {item.name}"
     try:
         args = json.loads(item.arguments or "{}")
-        res = handler(**args)
+        if control is not None:
+            control.raise_if_cancelled()
+        if item.name == "run_shell":
+            res = handler(**args, control=control)
+        else:
+            res = handler(**args)
         if isinstance(res, str):
             return truncate(res)
         return res
+    except TurnInterrupted:
+        raise
     except Exception as e:
         return f"错误：{type(e).__name__}: {e}"
+
+
+def _save_interrupted_messages(
+    assembler: TurnAssembler, history: list[dict], on_item: Callable[[dict], None]
+) -> None:
+    for msg in assembler.settle_interrupt():
+        history.append(msg)
+        on_item(msg)
+
+
+def _save_interrupted_calls(
+    calls: list[Any],
+    index: int,
+    started: bool,
+    elapsed: float | None,
+    history: list[dict],
+    on_item: Callable[[dict], None],
+) -> None:
+    for offset, call in enumerate(calls[index:]):
+        output = {
+            "type": "function_call_output",
+            "call_id": call.call_id,
+            "output": interrupted_output(started and offset == 0, elapsed),
+        }
+        history.append(output)
+        on_item(output)
 
 
 def agent_loop(
@@ -75,6 +109,7 @@ def agent_loop(
     on_reasoning_delta: Callable[[str], None] | None = None,
     on_reasoning_done: Callable[[], None] | None = None,
     on_usage: Callable[[int, int], None] | None = None,
+    control: TurnControl | None = None,
 ) -> str:
     """跑完一个回合，直接往 history 里追加；返回模型最后的文字回复。
 
@@ -97,6 +132,8 @@ def agent_loop(
     """
     last_text = ""
     for _ in range(MAX_ROUNDS):
+        if control is not None:
+            control.raise_if_cancelled()
         create_kwargs = {
             "model": model,
             "instructions": SYSTEM_PROMPT,
@@ -109,19 +146,24 @@ def agent_loop(
             "reasoning": {"summary": "auto"},
         }
         try:
-            stream = client.responses.create(**create_kwargs)
-        except openai.BadRequestError as e:
-            if getattr(e, "code", None) == "invalid_encrypted_content":
-                # 为什么用标记项而不是改旧行：会话文件只追加不修改，
-                # 追加标记能持久化"旧推理作废"状态，重启后依然生效。
-                # 为什么只重试一次：作废旧推理后重试一次，若仍失败说明不是旧推理的问题，应报错抛出。
-                stale_marker = make_stale_marker()
-                history.append(stale_marker)
-                on_item(stale_marker)
-                create_kwargs["input"] = build_input(history)
+            try:
                 stream = client.responses.create(**create_kwargs)
-            else:
-                raise
+            except openai.BadRequestError as e:
+                if control is not None:
+                    control.raise_if_cancelled()
+                if getattr(e, "code", None) == "invalid_encrypted_content":
+                    # 追加标记保留作废状态；仅重试一次以避免掩盖真实错误。
+                    stale_marker = make_stale_marker()
+                    history.append(stale_marker)
+                    on_item(stale_marker)
+                    create_kwargs["input"] = build_input(history)
+                    stream = client.responses.create(**create_kwargs)
+                else:
+                    raise
+        except Exception as e:
+            if control is not None and control.cancelled:
+                raise TurnInterrupted() from e
+            raise
 
         assembler = TurnAssembler(
             on_delta=on_delta,
@@ -135,16 +177,30 @@ def agent_loop(
             ),
         )
         try:
+            if control is not None:
+                control.bind_stream(stream)
+                control.raise_if_cancelled()
             for event in stream:
+                if control is not None:
+                    control.raise_if_cancelled()
                 assembler.feed(event)
                 if assembler.completed or assembler.failure is not None:
                     break
-        except (KeyboardInterrupt, openai.APIError):
-            for msg in assembler.settle_interrupt():
-                history.append(msg)
-                on_item(msg)
+            if control is not None:
+                control.raise_if_cancelled()
+        except (KeyboardInterrupt, TurnInterrupted):
+            _save_interrupted_messages(assembler, history, on_item)
+            raise
+        except Exception as e:
+            if control is not None and control.cancelled:
+                _save_interrupted_messages(assembler, history, on_item)
+                raise TurnInterrupted() from e
+            if isinstance(e, openai.APIError):
+                _save_interrupted_messages(assembler, history, on_item)
             raise
         finally:
+            if control is not None:
+                control.unbind_stream(stream)
             # 提前遇到终止事件时不再读取后续数据，需及时释放 SDK 的网络连接。
             close_stream = getattr(stream, "close", None)
             if callable(close_stream):
@@ -153,9 +209,7 @@ def agent_loop(
                     close_stream()
 
         if not assembler.completed:
-            for msg in assembler.settle_interrupt():
-                history.append(msg)
-                on_item(msg)
+            _save_interrupted_messages(assembler, history, on_item)
             if assembler.failure is not None:
                 failure = assembler.failure
                 raise StreamFailedError(failure.kind, failure.code, failure.message)
@@ -186,14 +240,19 @@ def agent_loop(
 
         # 顺序执行工具，并处理执行中 Ctrl+C
         current_idx = 0
-        call_start_time = None
+        call_start_time: float | None = None
         try:
             for i, call in enumerate(calls):
                 current_idx = i
-                print(f"  [工具] {call.name} {call.arguments}")
-                call_start_time = time.time()
-                tool_output = run_tool(call)
                 call_start_time = None
+                if control is not None:
+                    control.raise_if_cancelled()
+                print(f"  [工具] {call.name} {call.arguments}")
+                call_start_time = time.monotonic()
+                if control is not None:
+                    tool_output = run_tool(call, control)
+                else:
+                    tool_output = run_tool(call)
                 output_item = {
                     "type": "function_call_output",
                     "call_id": call.call_id,
@@ -201,26 +260,18 @@ def agent_loop(
                 }
                 history.append(output_item)
                 on_item(output_item)
-        except KeyboardInterrupt:
-            # 正在跑的那个：started=True
-            elapsed = (time.time() - call_start_time) if call_start_time is not None else 0.0
-            running_output = {
-                "type": "function_call_output",
-                "call_id": calls[current_idx].call_id,
-                "output": interrupted_output(started=True, elapsed=elapsed),
-            }
-            history.append(running_output)
-            on_item(running_output)
-
-            # 排在后面、还没开始的：started=False
-            for remaining_call in calls[current_idx + 1 :]:
-                unstarted_output = {
-                    "type": "function_call_output",
-                    "call_id": remaining_call.call_id,
-                    "output": interrupted_output(started=False, elapsed=None),
-                }
-                history.append(unstarted_output)
-                on_item(unstarted_output)
+                current_idx = i + 1
+                call_start_time = None
+                if control is not None:
+                    control.raise_if_cancelled()
+        except (KeyboardInterrupt, TurnInterrupted) as e:
+            started = (
+                e.started if isinstance(e, TurnInterrupted) else call_start_time is not None
+            )
+            elapsed = e.elapsed if isinstance(e, TurnInterrupted) else None
+            if elapsed is None and call_start_time is not None:
+                elapsed = time.monotonic() - call_start_time
+            _save_interrupted_calls(calls, current_idx, started, elapsed, history, on_item)
             raise
 
         # 为什么在这一轮工具结果都追加完之后插，并将多条排队插话原子合并：

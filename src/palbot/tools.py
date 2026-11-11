@@ -7,8 +7,11 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
+import time
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +22,7 @@ from palbot.security import (
     PermissionEffect,
     ToolPolicyEvaluator,
 )
+from palbot.turn_control import TurnControl, TurnInterrupted
 
 MAX_OUTPUT_CHARS = 10_000  # 工具输出太长会撑爆上下文，超过就截断
 SHELL_TIMEOUT = 30  # 秒
@@ -289,42 +293,76 @@ def check_command_safety(command: str) -> None:
             raise ToolPermissionError("权限拦截：操作需要用户审批，当前处于未授权状态")
 
 
-def run_shell(command: str) -> str:
+def _stop_shell(process: subprocess.Popen[str]) -> None:
+    """结束当前命令的进程组，并回收子进程。"""
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.communicate(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        try:
+            process.communicate(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            # 脱离进程组的后代可能仍占用管道；只回收当前 shell。
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.stderr is not None:
+                process.stderr.close()
+            process.wait()
+
+
+def run_shell(
+    command: str,
+    *,
+    control: TurnControl | None = None,
+) -> str:
     try:
         check_command_safety(command)
     except ToolPermissionError as e:
         return str(e)
 
+    if control is not None:
+        control.raise_if_cancelled()
+
     workdir = get_workspace()
     clean_env = sanitize_env()
 
-    if is_sandbox_terminal_enabled() and is_seatbelt_available():
-        cmd_args = wrap_seatbelt(command, workdir, cwd=workdir)
-        try:
-            result = subprocess.run(
-                cmd_args,
-                capture_output=True,
-                text=True,
-                timeout=SHELL_TIMEOUT,
-                env=clean_env,
-            )
-        except subprocess.TimeoutExpired:
-            return f"命令超时（{SHELL_TIMEOUT} 秒）：{command}"
-    else:
-        try:
-            result = subprocess.run(
-                command,
-                shell=True,
-                cwd=workdir,
-                env=clean_env,
-                capture_output=True,
-                text=True,
-                timeout=SHELL_TIMEOUT,
-            )
-        except subprocess.TimeoutExpired:
-            return f"命令超时（{SHELL_TIMEOUT} 秒）：{command}"
-
-    return f"exit_code: {result.returncode}\n{result.stdout}{result.stderr}"
+    sandboxed = is_sandbox_terminal_enabled() and is_seatbelt_available()
+    cmd_args = wrap_seatbelt(command, workdir, cwd=workdir) if sandboxed else command
+    process = subprocess.Popen(
+        cmd_args,
+        shell=not sandboxed,
+        cwd=workdir,
+        env=clean_env,
+        # TUI 的命令不能继承交互终端，否则停止子进程可能影响同一窗口。
+        stdin=subprocess.DEVNULL if control is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    started_at = time.monotonic()
+    deadline = started_at + SHELL_TIMEOUT
+    try:
+        while True:
+            if control is not None and control.cancelled:
+                elapsed = time.monotonic() - started_at
+                _stop_shell(process)
+                raise TurnInterrupted(started=True, elapsed=elapsed)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _stop_shell(process)
+                return f"命令超时（{SHELL_TIMEOUT} 秒）：{command}"
+            try:
+                stdout, stderr = process.communicate(timeout=min(0.1, remaining))
+                return f"exit_code: {process.returncode}\n{stdout}{stderr}"
+            except subprocess.TimeoutExpired:
+                continue
+    except KeyboardInterrupt:
+        _stop_shell(process)
+        raise
 
 
 TOOL_HANDLERS = {

@@ -6,8 +6,7 @@
 
 ## 当前焦点
 
-- task-001 ~ task-031 已完成。
-- TUI 中真正停止后台工作的 Ctrl+C 留待 task-032；该任务卡尚未建立，需先调研并讨论。
+- task-001 ~ task-032 已完成；task-032 的 shell 清理缺口已复现并补修。
 
 ## 任务索引
 
@@ -42,6 +41,7 @@
 - [task-029](docs/tasks/task-029.md) | done | 多模态双篮子架构：UI 附件解耦、Codex 风格元数据包络与直发大模型
 - [task-030](docs/tasks/task-030.md) | done | TUI 渲染引擎重构：卡片生命周期密封、富文本防穿透与流式解耦优化
 - [task-031](docs/tasks/task-031.md) | done | 流中断语义修正与流内错误事件、refusal 处理
+- [task-032](docs/tasks/task-032.md) | done | 协作式中断：Ctrl+C 真正停住回合（取消令牌与界面解耦）
 
 ## 路线图（尚未建卡）
 

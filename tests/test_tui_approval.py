@@ -8,12 +8,20 @@
 """
 
 import asyncio
+import json
+from types import SimpleNamespace
+
+from openai.types.responses import ResponseFunctionToolCall
+from textual.widgets import Input
 
 from palbot.tools import (
     get_approval_memory,
     get_permission_mode,
+    get_workspace,
     is_sandbox_terminal_enabled,
+    set_permission_mode,
     set_sandbox_terminal,
+    set_workspace,
 )
 from palbot.tui import ApprovalModal, PalBotApp
 
@@ -128,3 +136,67 @@ def test_tui_slash_commands_mode_and_sandbox():
             assert is_sandbox_terminal_enabled() is True
 
     asyncio.run(_run())
+
+
+def test_ctrl_c_during_approval_closes_dialog_without_running_tool(tmp_path):
+    previous_mode = get_permission_mode()
+    previous_workspace = get_workspace()
+    previous_sandbox = is_sandbox_terminal_enabled()
+    set_permission_mode("manual")
+    set_sandbox_terminal(False)
+    set_workspace(tmp_path)
+    get_approval_memory().clear()
+    call = ResponseFunctionToolCall(
+        type="function_call", call_id="write-1", name="write_file",
+        arguments=json.dumps({"path": "never-written.txt", "content": "内容"}),
+    )
+
+    class Client:
+        responses = None
+
+        def __init__(self):
+            self.responses = self
+            self.calls = 0
+
+        def create(self, **kwargs):
+            self.calls += 1
+            return iter([
+                SimpleNamespace(type="response.output_item.done", item=call),
+                SimpleNamespace(type="response.completed"),
+            ])
+
+    async def _run():
+        client = Client()
+        app = PalBotApp(client=client, session_path=tmp_path / "session.jsonl")
+        async with app.run_test() as pilot:
+            inp = app.query_one("#prompt-input", Input)
+            inp.value = "请写文件"
+            await pilot.press("enter")
+            for _ in range(200):
+                if isinstance(app.screen, ApprovalModal):
+                    break
+                await asyncio.sleep(0.01)
+            assert isinstance(app.screen, ApprovalModal)
+            await pilot.press("ctrl+c")
+            for _ in range(200):
+                if not app.is_busy:
+                    break
+                await asyncio.sleep(0.01)
+            assert not app.is_busy
+            assert not isinstance(app.screen, ApprovalModal)
+            assert not (tmp_path / "never-written.txt").exists()
+            outputs = [item for item in app.history if item.get("type") == "function_call_output"]
+            assert outputs == [{
+                "type": "function_call_output",
+                "call_id": "write-1",
+                "output": "用户中断，该工具未执行",
+            }]
+            assert client.calls == 1
+
+    try:
+        asyncio.run(_run())
+    finally:
+        set_permission_mode(previous_mode)
+        set_workspace(previous_workspace)
+        set_sandbox_terminal(previous_sandbox)
+        get_approval_memory().clear()

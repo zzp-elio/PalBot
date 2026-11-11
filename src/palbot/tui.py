@@ -31,6 +31,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
+from textual.worker import Worker, WorkerState
 
 from palbot.agent import StreamIncompleteError, agent_loop
 from palbot.config import load_config
@@ -42,6 +43,7 @@ from palbot.media import (
 )
 from palbot.session import append_items, load_history
 from palbot.stream import REFUSAL_PREFIX
+from palbot.turn_control import TurnControl, TurnInterrupted
 
 try:
     from palbot.tools import (
@@ -486,9 +488,10 @@ class InterjectionCard(Static):
 class SystemNoticeCard(Static):
     """系统提示或警告卡片。"""
 
-    def __init__(self, notice: str) -> None:
+    def __init__(self, notice: str, *, markup: bool = False) -> None:
+        safe_notice = notice if markup else escape(notice)
         super().__init__(
-            f"[bold orange3]! {notice}[/bold orange3]",
+            f"[bold orange3]! {safe_notice}[/bold orange3]",
             classes="chat-card system-notice-card",
         )
 
@@ -512,6 +515,7 @@ class ApprovalModal(ModalScreen[str]):
         Binding("a", "remember_session", "记住授权", show=True),
         Binding("n", "deny", "拒绝", show=True),
         Binding("escape", "deny", "取消", show=False),
+        Binding("ctrl+c", "interrupt_turn", "中断", show=False),
     ]
 
     def __init__(self, command: str) -> None:
@@ -555,6 +559,9 @@ class ApprovalModal(ModalScreen[str]):
     def action_deny(self) -> None:
         self.dismiss("deny")
 
+    def action_interrupt_turn(self) -> None:
+        self.app.action_interrupt_or_quit()
+
 
 class PalBotApp(App):
     """PalBot 现代双视口 TUI 应用主程序。"""
@@ -583,7 +590,11 @@ class PalBotApp(App):
         self.cache_key = cache_key
 
         self.input_queue: queue.Queue[str | None] = queue.Queue()
-        self.is_busy: bool = False
+        self._turn_state = "idle"
+        self._turn_control: TurnControl | None = None
+        self._turn_worker: Worker | None = None
+        self._exit_after_turn = False
+        self._force_exit_scheduled = False
         self._current_assistant_card: AssistantMessageCard | None = None
         self._current_reasoning_card: ReasoningCard | None = None
         self._last_cached_tokens: int | None = None
@@ -598,20 +609,37 @@ class PalBotApp(App):
         if set_approval_handler is not None:
             set_approval_handler(None)
 
+    @property
+    def is_busy(self) -> bool:
+        return self._turn_state != "idle"
+
     def _request_tool_approval(self, command: str) -> bool:
         """跨线程安全审批请求。由 worker 线程同步调用，阻塞等待 UI 用户响应。"""
         event = threading.Event()
         result_holder: dict[str, str] = {"action": "deny"}
+        control = self._turn_control
+        modal = ApprovalModal(command)
 
         def on_dismiss(action: str | None) -> None:
             result_holder["action"] = action or "deny"
             event.set()
 
         def show_modal() -> None:
-            self.push_screen(ApprovalModal(command), on_dismiss)
+            if control is not None and control.cancelled:
+                event.set()
+            else:
+                self.push_screen(modal, on_dismiss)
+
+        def close_modal() -> None:
+            if self.screen is modal:
+                self.pop_screen()
 
         self.call_from_thread(show_modal)
-        event.wait()
+        if control is None:
+            event.wait()
+        elif not control.wait(event):
+            self.call_from_thread(close_modal)
+            raise TurnInterrupted()
 
         action = result_holder["action"]
         if action == "allow_once":
@@ -638,6 +666,12 @@ class PalBotApp(App):
         return f"[{mode} · {sb}]"
 
     def _refresh_default_status(self) -> None:
+        if self._turn_state == "stopping":
+            self._update_status_bar("[bold yellow]● 正在停止...[/bold yellow]")
+            return
+        if self.is_busy:
+            self._update_status_bar("[bold #38bdf8]● 正在思考并执行任务...[/bold #38bdf8]")
+            return
         tag = self._status_mode_tag()
         status_line = (
             f"[dim]● 就绪 | {tag} | "
@@ -840,7 +874,11 @@ class PalBotApp(App):
 
         # 退出命令快速响应
         if text in ("/exit", "/quit"):
-            self.exit()
+            if self.is_busy:
+                self._exit_after_turn = True
+                await scroll.mount(SystemNoticeCard("本回合结束后退出。"))
+            else:
+                self.exit()
             return
 
         # 权限模式查看与切换命令
@@ -863,7 +901,7 @@ class PalBotApp(App):
                 f"· [bold]/manual[/bold]   切换至全量审批模式\n"
                 f"· [bold]/sandbox[/bold]  开启/关闭终端物理沙箱"
             )
-            await scroll.mount(SystemNoticeCard(notice))
+            await scroll.mount(SystemNoticeCard(notice, markup=True))
             scroll.scroll_end(animate=False)
             self._refresh_default_status()
             return
@@ -880,7 +918,8 @@ class PalBotApp(App):
                 }[target_mode]
                 await scroll.mount(
                     SystemNoticeCard(
-                        f"⚡ 已切换权限模式为 [bold yellow]{target_mode}[/bold yellow]：{desc}"
+                        f"⚡ 已切换权限模式为 [bold yellow]{target_mode}[/bold yellow]：{desc}",
+                        markup=True,
                     )
                 )
             else:
@@ -899,7 +938,8 @@ class PalBotApp(App):
             await scroll.mount(
                 SystemNoticeCard(
                     "⚡ 已切换至 [bold yellow]Turbo[/bold yellow] 模式："
-                    "所有命令自动放行（Safety Floor 绝对底线保底）。"
+                    "所有命令自动放行（Safety Floor 绝对底线保底）。",
+                    markup=True,
                 )
             )
             scroll.scroll_end(animate=False)
@@ -912,7 +952,8 @@ class PalBotApp(App):
             await scroll.mount(
                 SystemNoticeCard(
                     "🛡️ 已切换至 [bold yellow]Default[/bold yellow] 模式："
-                    "只读命令放行，变更与未知命令需人机审批。"
+                    "只读命令放行，变更与未知命令需人机审批。",
+                    markup=True,
                 )
             )
             scroll.scroll_end(animate=False)
@@ -925,7 +966,8 @@ class PalBotApp(App):
             await scroll.mount(
                 SystemNoticeCard(
                     "🔒 已切换至 [bold yellow]Manual[/bold yellow] 模式："
-                    "所有工具调用一律需要人工审批。"
+                    "所有工具调用一律需要人工审批。",
+                    markup=True,
                 )
             )
             scroll.scroll_end(animate=False)
@@ -953,14 +995,16 @@ class PalBotApp(App):
                 await scroll.mount(
                     SystemNoticeCard(
                         "📦 终端内核沙箱已 [bold green]开启 [ON][/bold green]："
-                        "激活 macOS Seatbelt 物理写隔离，除工作区外全盘禁止写入。"
+                        "激活 macOS Seatbelt 物理写隔离，除工作区外全盘禁止写入。",
+                        markup=True,
                     )
                 )
             else:
                 await scroll.mount(
                     SystemNoticeCard(
                         "⚠️ 终端内核沙箱已 [bold red]关闭 [OFF][/bold red]："
-                        "子进程将直接使用当前用户常规权限运行。"
+                        "子进程将直接使用当前用户常规权限运行。",
+                        markup=True,
                     )
                 )
             scroll.scroll_end(animate=False)
@@ -973,9 +1017,12 @@ class PalBotApp(App):
             self.input_queue.put(interject_text)
             await scroll.mount(InterjectionCard(interject_text))
             scroll.scroll_end(animate=True)
-            self._update_status_bar(
-                "[bold #c084fc]⚡ 已捕获插话，将在本轮操作收尾处交由模型消化...[/bold #c084fc]"
-            )
+            if self._turn_state == "stopping":
+                self._update_status_bar("[bold yellow]● 正在停止，消息已排队...[/bold yellow]")
+            else:
+                self._update_status_bar(
+                    "[bold #c084fc]⚡ 已捕获插话，将在本轮操作收尾处交由模型消化...[/bold #c084fc]"
+                )
             return
 
         # 2. 若当前处于空闲状态：开启新回合
@@ -993,7 +1040,8 @@ class PalBotApp(App):
         except Exception:
             user_item = {"role": "user", "content": text}
 
-        self.is_busy = True
+        self._turn_state = "running"
+        self._turn_control = TurnControl()
         self._current_assistant_card = None
         self._current_reasoning_card = None
         self.history.append(user_item)
@@ -1002,19 +1050,17 @@ class PalBotApp(App):
         await scroll.mount(UserMessageCard(display_text))
         scroll.scroll_end(animate=True)
 
-        self._update_status_bar("[bold #38bdf8]● 正在思考并执行任务...[/bold #38bdf8]")
-        self.run_agent_turn_worker()
+        self._refresh_default_status()
+        self._turn_worker = self.run_agent_turn_worker(self._turn_control)
 
     @work(thread=True)
-    def run_agent_turn_worker(self) -> None:
+    def run_agent_turn_worker(self, control: TurnControl) -> None:
         """后台线程 Worker：安全驱动 Agent Loop 并将流式事件通过调度器推向 UI。"""
         if self.client is None:
             self.call_from_thread(
                 self._mount_notice,
                 "API 客户端未初始化，无法发起网络请求。",
             )
-            self.is_busy = False
-            self.call_from_thread(self._update_status_bar, "[dim]● 就绪 | 客户端未初始化[/dim]")
             return
 
         def save_callback(item: dict[str, Any]) -> None:
@@ -1063,14 +1109,24 @@ class PalBotApp(App):
                 on_reasoning_delta=on_reasoning_delta,
                 on_reasoning_done=on_reasoning_done,
                 on_usage=on_usage,
+                control=control,
             )
+        except TurnInterrupted:
+            self.call_from_thread(self._mount_notice, "已中断本回合。")
         except StreamIncompleteError as e:
-            self.call_from_thread(self._mount_notice, escape(str(e)))
+            self.call_from_thread(self._mount_notice, str(e))
         except Exception as e:
             self.call_from_thread(self._mount_notice, f"请求异常：{type(e).__name__}: {e}")
-        finally:
-            self.is_busy = False
-            self.call_from_thread(self._on_turn_completed)
+
+    @on(Worker.StateChanged)
+    def _handle_turn_worker_state(self, event: Worker.StateChanged) -> None:
+        if event.worker is not self._turn_worker:
+            return
+        if event.state in (WorkerState.SUCCESS, WorkerState.ERROR):
+            self._turn_worker = None
+            self._turn_control = None
+            self._turn_state = "idle"
+            self._on_turn_completed()
 
     # --- UI 线程更新调度器 ---
 
@@ -1137,6 +1193,8 @@ class PalBotApp(App):
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         scroll.mount(CacheStatsCard(cached, total))
         self._stick_to_bottom()
+        if self.is_busy:
+            return
         pct = f"{(cached / total * 100):.1f}%" if total > 0 else "0.0%"
         tag = self._status_mode_tag()
         status_line = (
@@ -1155,6 +1213,9 @@ class PalBotApp(App):
         if self._current_reasoning_card is not None:
             self._current_reasoning_card.mark_completed()
             self._current_reasoning_card = None
+        if self._exit_after_turn:
+            self.exit()
+            return
         # 检查队列中是否有尚未消化的遗留输入
         queued_lines, _ = drain_queued_inputs(self.input_queue)
         if queued_lines:
@@ -1173,9 +1234,10 @@ class PalBotApp(App):
             scroll = self.query_one("#chat-scroll", VerticalScroll)
             display_text = extract_text_content(user_item["content"])
             scroll.mount(UserMessageCard(display_text))
-            self.is_busy = True
+            self._turn_state = "running"
+            self._turn_control = TurnControl()
             self._update_status_bar("[bold #38bdf8]● 正在执行排队的后续指令...[/bold #38bdf8]")
-            self.run_agent_turn_worker()
+            self._turn_worker = self.run_agent_turn_worker(self._turn_control)
         else:
             if self._last_total_tokens is not None and self._last_cached_tokens is not None:
                 pct = (
@@ -1195,16 +1257,32 @@ class PalBotApp(App):
 
     def action_interrupt_or_quit(self) -> None:
         """Ctrl+C 处理器：忙碌时中断回合，空闲时提示或退出。"""
-        if self.is_busy:
-            self.is_busy = False
-            self._mount_notice("回合已被用户强制中断。")
-            self._update_status_bar("[dim]● 回合已中断 | 就绪[/dim]")
-        else:
+        if self._turn_state == "idle":
             self.exit()
+        elif self._turn_state == "running":
+            self._turn_state = "stopping"
+            self._update_status_bar("[bold yellow]● 正在停止...[/bold yellow]")
+            if self._turn_control is not None:
+                self._turn_control.cancel()
 
     def action_quit_app(self) -> None:
-        """Ctrl+Q 快捷键：直接退出。"""
+        """Ctrl+Q 请求停止后退出，约三秒后强制退出。"""
+        if not self.is_busy:
+            self.exit()
+            return
+        self._exit_after_turn = True
+        self.action_interrupt_or_quit()
+        if not self._force_exit_scheduled:
+            self._force_exit_scheduled = True
+            self.set_timer(3, self._force_quit)
+
+    def _force_quit(self) -> None:
+        """先让界面恢复终端；阻塞线程未退出时再结束进程。"""
         self.exit()
+        if self.is_busy:
+            watchdog = threading.Timer(0.25, os._exit, args=(0,))
+            watchdog.daemon = True
+            watchdog.start()
 
 
 def main() -> None:
