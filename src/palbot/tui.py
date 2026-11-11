@@ -46,18 +46,25 @@ from palbot.turn_control import TurnControl, TurnInterrupted
 
 try:
     from palbot.tools import (
+        ApprovalDecision,
+        ApprovalRequest,
+        approval_save_description,
         get_approval_memory,
         get_permission_mode,
         is_sandbox_terminal_enabled,
+        load_approval_memory,
         set_approval_handler,
         set_permission_mode,
         set_sandbox_terminal,
         set_workspace,
     )
 except ImportError:  # pragma: no cover
+    ApprovalRequest = None
+    approval_save_description = None
     get_approval_memory = None
     get_permission_mode = None
     is_sandbox_terminal_enabled = None
+    load_approval_memory = None
     set_approval_handler = None
     set_permission_mode = None
     set_sandbox_terminal = None
@@ -244,6 +251,13 @@ ApprovalModal {
     margin-bottom: 1;
     max-height: 8;
     overflow-y: scroll;
+}
+
+#approval-save-info {
+    color: #facc15;
+    max-height: 8;
+    overflow-y: scroll;
+    margin-bottom: 1;
 }
 
 #approval-actions-row {
@@ -511,34 +525,45 @@ class ApprovalModal(ModalScreen[str]):
 
     BINDINGS = [
         Binding("y", "allow_once", "允许本次", show=True),
-        Binding("a", "remember_session", "记住授权", show=True),
+        Binding("a", "remember_session", "总是允许", show=False),
         Binding("n", "deny", "拒绝", show=True),
         Binding("escape", "deny", "取消", show=False),
         Binding("ctrl+c", "interrupt_turn", "中断", show=False),
     ]
 
-    def __init__(self, command: str) -> None:
+    def __init__(self, request: ApprovalRequest) -> None:
         super().__init__()
-        self.command = command
-        self.is_file_op = command.startswith(("read_file ", "write_file ", "edit_file "))
+        self.request = request
+        self.command = request.display
+        self.is_file_op = request.tool != "run_shell"
 
     def compose(self) -> ComposeResult:
         with Vertical(id="approval-dialog"):
             if self.is_file_op:
-                yield Label("⚠️  文件访问安全审批申请", id="approval-title")
-                yield Static("PalBot 正在申请访问以下外部文件，请核对：", id="approval-subtitle")
-                yield Static(self.command, id="approval-cmd-box")
+                yield Label("⚠️  文件操作审批", id="approval-title")
+                yield Static("PalBot 正在申请以下文件操作，请核对：", id="approval-subtitle")
+                yield Static(Text(self.command), id="approval-cmd-box")
+                if self.request.save:
+                    yield Static(
+                        Text(approval_save_description(self.request)), id="approval-save-info",
+                    )
                 with Horizontal(id="approval-actions-row"):
                     yield Button("允许本次 [y]", variant="success", id="btn-allow-once")
-                    yield Button("记住目录 [a]", variant="primary", id="btn-remember")
+                    if self.request.save:
+                        yield Button("总是允许 [a]", variant="primary", id="btn-remember")
                     yield Button("拒绝执行 [n]", variant="error", id="btn-deny")
             else:
                 yield Label("⚠️  工具执行安全审批申请", id="approval-title")
                 yield Static("PalBot 请求在终端执行以下命令，请核对：", id="approval-subtitle")
-                yield Static(self.command, id="approval-cmd-box")
+                yield Static(Text(self.command), id="approval-cmd-box")
+                if self.request.save:
+                    yield Static(
+                        Text(approval_save_description(self.request)), id="approval-save-info",
+                    )
                 with Horizontal(id="approval-actions-row"):
                     yield Button("允许本次 [y]", variant="success", id="btn-allow-once")
-                    yield Button("记住此类 [a]", variant="primary", id="btn-remember")
+                    if self.request.save:
+                        yield Button("总是允许 [a]", variant="primary", id="btn-remember")
                     yield Button("拒绝执行 [n]", variant="error", id="btn-deny")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -550,13 +575,14 @@ class ApprovalModal(ModalScreen[str]):
             self.action_deny()
 
     def action_allow_once(self) -> None:
-        self.dismiss("allow_once")
+        self.dismiss("once")
 
     def action_remember_session(self) -> None:
-        self.dismiss("remember_session")
+        if self.request.save:
+            self.dismiss("always")
 
     def action_deny(self) -> None:
-        self.dismiss("deny")
+        self.dismiss("reject")
 
     def action_interrupt_turn(self) -> None:
         self.app.action_interrupt_or_quit()
@@ -602,6 +628,7 @@ class PalBotApp(App):
         self._current_reasoning_card: ReasoningCard | None = None
         self._last_cached_tokens: int | None = None
         self._last_total_tokens: int | None = None
+        self._shown_approval_warning: str | None = None
         self.pending_attachments: list[Path] = []
         self._handling_input_change: bool = False
 
@@ -616,15 +643,15 @@ class PalBotApp(App):
     def is_busy(self) -> bool:
         return self._turn_state != "idle"
 
-    def _request_tool_approval(self, command: str) -> bool:
+    def _request_tool_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         """跨线程安全审批请求。由 worker 线程同步调用，阻塞等待 UI 用户响应。"""
         event = threading.Event()
-        result_holder: dict[str, str] = {"action": "deny"}
+        result_holder: dict[str, str] = {"action": "reject"}
         control = self._turn_control
-        modal = ApprovalModal(command)
+        modal = ApprovalModal(request)
 
         def on_dismiss(action: str | None) -> None:
-            result_holder["action"] = action or "deny"
+            result_holder["action"] = action or "reject"
             event.set()
 
         def show_modal() -> None:
@@ -645,22 +672,11 @@ class PalBotApp(App):
             raise TurnInterrupted()
 
         action = result_holder["action"]
-        if action == "allow_once":
-            return True
-        elif action == "remember_session":
-            if get_approval_memory is not None:
-                if command.startswith(("read_file ", "write_file ", "edit_file ")):
-                    parts = command.strip().split(maxsplit=1)
-                    if len(parts) > 1:
-                        get_approval_memory().remember_directory(parts[1])
-                else:
-                    from palbot.security import extract_command_prefix
-
-                    prefix = extract_command_prefix(command)
-                    get_approval_memory().remember_command(prefix)
-            return True
-        else:
-            return False
+        if action == "once":
+            return "once"
+        if action == "always" and request.save:
+            return "always"
+        return "reject"
 
     def _status_mode_tag(self) -> str:
         mode = get_permission_mode() if get_permission_mode is not None else "default"
@@ -725,6 +741,11 @@ class PalBotApp(App):
         names = available_dotenv_names(self.dotenv_data)
         if names:
             await scroll.mount(SystemNoticeCard(f"命令可使用的环境变量：{', '.join(names)}"))
+        if get_approval_memory is not None:
+            warning = get_approval_memory().warning
+            if warning:
+                await scroll.mount(SystemNoticeCard(warning))
+                self._shown_approval_warning = warning
 
         for raw_entry in self.history:
             item = raw_entry.get("item", raw_entry) if isinstance(raw_entry, dict) else {}
@@ -1136,6 +1157,11 @@ class PalBotApp(App):
             self._turn_worker = None
             self._turn_control = None
             self._turn_state = "idle"
+            if get_approval_memory is not None:
+                warning = get_approval_memory().warning
+                if warning and warning != self._shown_approval_warning:
+                    self._mount_notice(warning)
+                    self._shown_approval_warning = warning
             self._on_turn_completed()
 
     # --- UI 线程更新调度器 ---
@@ -1301,6 +1327,8 @@ def main() -> None:
     config = load_config()
     if set_workspace is not None:
         set_workspace(config.workspace_dir)
+    if load_approval_memory is not None:
+        load_approval_memory(config.workspace_dir)
     if set_permission_mode is not None:
         set_permission_mode(config.permission_mode)
     if set_sandbox_terminal is not None:

@@ -1,5 +1,7 @@
 """命令行聊天窗口：读一行 → 跑一个回合 → 打印回复。"""
 
+from __future__ import annotations
+
 import hashlib
 import os
 import queue
@@ -23,22 +25,49 @@ from palbot.session import append_items, load_history, repair_unpaired_calls
 
 try:
     from palbot.tools import (
+        ApprovalDecision,
+        ApprovalRequest,
+        approval_save_description,
         get_approval_memory,
         get_permission_mode,
         is_sandbox_terminal_enabled,
+        load_approval_memory,
         set_approval_handler,
         set_permission_mode,
         set_sandbox_terminal,
         set_workspace,
     )
 except ImportError:  # pragma: no cover
+    approval_save_description = None
     get_approval_memory = None
     get_permission_mode = None
     is_sandbox_terminal_enabled = None
+    load_approval_memory = None
     set_approval_handler = None
     set_permission_mode = None
     set_sandbox_terminal = None
     set_workspace = None
+
+
+def cli_approval_handler(request: ApprovalRequest) -> ApprovalDecision:
+    """展示实际授权范围并返回用户选择。"""
+    print(f"\n⚠️  [操作审批申请]\n  {request.display}")
+    if request.save:
+        print(approval_save_description(request))
+        prompt = "是否允许？ [y] 允许本次 / [a] 总是允许 / [n] 拒绝 (默认 n): "
+    else:
+        prompt = "是否允许？ [y] 允许本次 / [n] 拒绝 (默认 n): "
+    try:
+        choice = input(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return "reject"
+    if choice == "y":
+        return "once"
+    if choice == "a" and request.save:
+        return "always"
+    if choice == "a":
+        print("此操作不能长期记住。")
+    return "reject"
 
 
 def main() -> None:
@@ -46,38 +75,14 @@ def main() -> None:
     config = load_config()
     if set_workspace is not None:
         set_workspace(config.workspace_dir)
+    approval_memory = load_approval_memory(config.workspace_dir) if load_approval_memory else None
+    shown_warning = approval_memory.warning if approval_memory else None
+    if shown_warning:
+        print(f"审批记忆提示：{shown_warning}")
     if set_permission_mode is not None:
         set_permission_mode(config.permission_mode)
     if set_sandbox_terminal is not None:
         set_sandbox_terminal(config.sandbox_terminal)
-
-    def cli_approval_handler(command: str) -> bool:
-        is_file = command.startswith(("read_file ", "write_file ", "edit_file "))
-        if is_file:
-            print(f"\n⚠️  [文件访问安全审批申请]\nPalBot 正在申请访问以下外部文件：\n  {command}")
-            prompt = "是否允许访问？ [y] 允许本次 / [a] 本会话记住该目录 / [n] 拒绝 (默认 n): "
-        else:
-            print(f"\n⚠️  [工具执行安全审批申请]\nPalBot 请求在终端执行以下命令：\n  {command}")
-            prompt = "是否允许执行？ [y] 允许本次 / [a] 本会话记住此类命令 / [n] 拒绝 (默认 n): "
-        try:
-            choice = input(prompt).strip().lower()
-            if choice == "y":
-                return True
-            elif choice == "a":
-                if get_approval_memory is not None:
-                    if is_file:
-                        parts = command.split(maxsplit=1)
-                        if len(parts) > 1:
-                            get_approval_memory().remember_directory(parts[1])
-                    else:
-                        from palbot.security import extract_command_prefix
-
-                        prefix = extract_command_prefix(command)
-                        get_approval_memory().remember_command(prefix)
-                return True
-            return False
-        except (EOFError, KeyboardInterrupt):
-            return False
 
     if set_approval_handler is not None:
         set_approval_handler(cli_approval_handler)
@@ -311,5 +316,10 @@ def main() -> None:
             for item in repair_unpaired_calls(history, output="用户中断，该工具未执行"):
                 save(item)
 
+        if get_approval_memory is not None:
+            warning = get_approval_memory().warning
+            if warning and warning != shown_warning:
+                print(f"审批记忆提示：{warning}")
+                shown_warning = warning
         if should_exit:
             break

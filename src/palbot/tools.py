@@ -13,16 +13,17 @@ import subprocess
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from palbot.media import DEFAULT_MEDIA_DIR
 from palbot.sandbox import is_seatbelt_available, wrap_seatbelt
 from palbot.security import (
     ApprovalMemory,
-    CommandClassifier,
     PermissionEffect,
     ToolPolicyEvaluator,
+    save_patterns,
 )
 from palbot.turn_control import TurnControl, TurnInterrupted
 
@@ -34,6 +35,34 @@ class ToolPermissionError(PermissionError, ValueError):
     """工具权限拒绝错误。同时继承 PermissionError 和 ValueError 保持兼容。"""
 
 
+@dataclass(frozen=True)
+class ApprovalRequest:
+    """工具生成授权范围，界面仅展示并收集用户选择。"""
+
+    tool: Literal["run_shell", "read_file", "write_file", "edit_file"]
+    action: Literal["run_shell", "read", "edit"]
+    display: str
+    save: list[str] | None
+
+
+ApprovalDecision = Literal["once", "always", "reject"]
+
+
+def approval_save_description(request: ApprovalRequest) -> str:
+    """用用户能理解的文字解释将要保存的授权范围。"""
+    if not request.save:
+        return ""
+    if request.save == ["*"] and request.action in ("read", "edit"):
+        action = "读取" if request.action == "read" else "编辑"
+        return (
+            f"将记住：以后在本项目总是允许{action}文件（重启后仍有效）。\n"
+            "沙箱关闭时，也包括工作区外的文件。"
+        )
+    lines = ["将记住（本项目，重启后仍有效）：", *(f"- {item}" for item in request.save)]
+    lines.append("* 表示后面可带任意参数；即使涉及修改、删除或强制操作，也可能不再询问。")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # 工作区沙箱与权限状态管理
 # ---------------------------------------------------------------------------
@@ -42,13 +71,16 @@ _WORKSPACE: Path | None = None
 _PERMISSION_MODE: str = "default"
 _SANDBOX_TERMINAL: bool = False
 _APPROVAL_MEMORY = ApprovalMemory()
-_APPROVAL_HANDLER: Callable[[str], bool] | None = None
+_APPROVAL_HANDLER: Callable[[ApprovalRequest], ApprovalDecision] | None = None
 
 
 def set_workspace(path: Path | str) -> None:
     """显式设置工具沙箱工作区根目录。"""
-    global _WORKSPACE
-    _WORKSPACE = Path(path).expanduser().resolve()
+    global _WORKSPACE, _APPROVAL_MEMORY
+    workspace = Path(path).expanduser().resolve()
+    if _WORKSPACE != workspace:
+        _APPROVAL_MEMORY = ApprovalMemory()
+    _WORKSPACE = workspace
 
 
 def get_workspace() -> Path:
@@ -80,18 +112,36 @@ def get_approval_memory() -> ApprovalMemory:
     return _APPROVAL_MEMORY
 
 
-def set_approval_handler(handler: Callable[[str], bool] | None) -> None:
-    """设置交互式审批回调函数，签名: handler(command: str) -> bool。"""
+def load_approval_memory(
+    workspace: Path | str, store_dir: Path | str | None = None,
+) -> ApprovalMemory:
+    """加载当前工作区的长期审批记忆。"""
+    global _APPROVAL_MEMORY
+    _APPROVAL_MEMORY = ApprovalMemory.load(workspace, store_dir=store_dir)
+    return _APPROVAL_MEMORY
+
+
+def set_approval_handler(handler: Callable[[ApprovalRequest], ApprovalDecision] | None) -> None:
+    """设置接收审批请求并返回用户选择的交互回调。"""
     global _APPROVAL_HANDLER
     _APPROVAL_HANDLER = handler
 
 
-def get_approval_handler() -> Callable[[str], bool] | None:
+def get_approval_handler() -> Callable[[ApprovalRequest], ApprovalDecision] | None:
     return _APPROVAL_HANDLER
 
 
-def get_command_classifier() -> CommandClassifier:
-    return CommandClassifier(mode=_PERMISSION_MODE, memory=_APPROVAL_MEMORY)
+def _ask_approval(request: ApprovalRequest) -> None:
+    handler = get_approval_handler()
+    if handler is None:
+        raise ToolPermissionError("权限拦截：操作需要用户审批，当前处于未授权状态")
+    decision = handler(request)
+    if decision == "once":
+        return
+    if decision == "always" and request.save and _APPROVAL_MEMORY.can_persist:
+        _APPROVAL_MEMORY.add(request.action, request.save)
+        return
+    raise ToolPermissionError("权限拒绝：用户拒绝了该操作")
 
 
 # ---------------------------------------------------------------------------
@@ -124,13 +174,12 @@ def safe_path(
     if verdict == PermissionEffect.DENY:
         raise ToolPermissionError(f"权限拒绝：禁止访问敏感凭证或受保护文件：{resolved.name}")
     elif verdict == PermissionEffect.ASK:
-        handler = get_approval_handler()
-        if handler is not None:
-            prompt = f"{action} {resolved}"
-            if not handler(prompt):
-                raise ToolPermissionError("权限拒绝：用户拒绝了该文件操作")
-        else:
-            raise ToolPermissionError("权限拦截：操作需要用户审批，当前处于未授权状态")
+        _ask_approval(ApprovalRequest(
+            tool=action,
+            action="read" if action == "read_file" else "edit",
+            display=f"{action} {resolved}",
+            save=["*"] if _APPROVAL_MEMORY.can_persist else None,
+        ))
 
     # 第二层：物理/内核沙箱屏障（第一层通过后，若沙箱开启则严格限制在工作区内）
     if is_sandbox_terminal_enabled() and not resolved.is_relative_to(workdir):
@@ -294,19 +343,18 @@ def redact_shell_output(
 
 def check_command_safety(command: str) -> None:
     """检查 shell 命令是否满足当前权限模式的要求。"""
-    classifier = get_command_classifier()
-    verdict = classifier.evaluate(command)
+    evaluator = ToolPolicyEvaluator(
+        mode=_PERMISSION_MODE, workspace=get_workspace(), memory=_APPROVAL_MEMORY,
+    )
+    verdict = evaluator.evaluate("run_shell", command)
 
-    if verdict == PermissionEffect.DENY.value:
+    if verdict == PermissionEffect.DENY:
         raise ToolPermissionError("权限拒绝：检测到危险命令或敏感文件访问，已被安全拦截")
-    elif verdict == PermissionEffect.ASK.value:
-        handler = get_approval_handler()
-        if handler is not None:
-            if not handler(command):
-                raise ToolPermissionError("权限拒绝：用户拒绝了该命令的执行")
-        else:
-            # 非交互式环境且处于未授权的变动命令
-            raise ToolPermissionError("权限拦截：操作需要用户审批，当前处于未授权状态")
+    elif verdict == PermissionEffect.ASK:
+        patterns = save_patterns(command) if _APPROVAL_MEMORY.can_persist else None
+        _ask_approval(ApprovalRequest(
+            tool="run_shell", action="run_shell", display=command, save=patterns,
+        ))
 
 
 def _stop_shell(process: subprocess.Popen[str]) -> None:

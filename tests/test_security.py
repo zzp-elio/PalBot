@@ -9,19 +9,21 @@
 6. macOS 原生 Seatbelt 沙箱命令包装。
 """
 
+import json
+import multiprocessing
+
 import pytest
 
 from palbot.sandbox import generate_seatbelt_profile, is_seatbelt_available, wrap_seatbelt
 from palbot.security import (
     ApprovalMemory,
-    CommandClassifier,
     PermissionEffect,
     ToolPolicyEvaluator,
-    extract_command_prefix,
-    has_unquoted_shell_operators,
+    command_save_pattern,
     is_sensitive_path,
     pattern_to_regex,
-    split_commands,
+    save_patterns,
+    split_shell_segments,
 )
 from palbot.tools import (
     ToolPermissionError,
@@ -36,12 +38,27 @@ from palbot.tools import (
 )
 
 
-def test_split_commands():
+class _ShellPolicy:
+    def __init__(self, mode, memory=None):
+        self.evaluator = ToolPolicyEvaluator(mode=mode, memory=memory)
+
+    def evaluate(self, command):
+        return self.evaluator.evaluate("run_shell", command).value
+
+
+def _save_in_process(workspace, store_dir, barrier, index):
+    memory = ApprovalMemory.load(workspace, store_dir=store_dir)
+    barrier.wait(timeout=15)
+    memory.add("run_shell", [f"tool{index} *"])
+
+
+def test_split_shell_segments():
     # 测试复合命令拆解
-    assert split_commands("echo a && echo b") == ["echo a", "echo b"]
-    assert split_commands("ls -la ; rm -rf / ; pwd") == ["ls -la", "rm -rf /", "pwd"]
-    assert split_commands("cat file || echo failed") == ["cat file", "echo failed"]
-    assert split_commands("") == []
+    assert split_shell_segments("echo a && echo b") == ["echo a", "echo b"]
+    assert split_shell_segments("ls -la ; rm -rf / ; pwd") == ["ls -la", "rm -rf /", "pwd"]
+    assert split_shell_segments("cat file || echo failed") == ["cat file", "echo failed"]
+    assert split_shell_segments("ls src | wc -l") == ["ls src", "wc -l"]
+    assert split_shell_segments("") == []
 
 
 def test_pattern_to_regex_wildcard():
@@ -86,13 +103,13 @@ def test_env_example_allowed_and_env_denied(tmp_path):
 
 def test_permission_modes_classification():
     # 1. manual 模式：任何命令均需审批 (ask)，但自杀命令直接拒绝 (deny)
-    clf_manual = CommandClassifier(mode="manual")
+    clf_manual = _ShellPolicy(mode="manual")
     assert clf_manual.evaluate("git status") == PermissionEffect.ASK.value
     assert clf_manual.evaluate("ls") == PermissionEffect.ASK.value
     assert clf_manual.evaluate("rm -rf /") == PermissionEffect.DENY.value
 
     # 2. default 模式：只读放行，未知命令询问，高危命令拒绝
-    clf_default = CommandClassifier(mode="default")
+    clf_default = _ShellPolicy(mode="default")
     assert clf_default.evaluate("git status") == PermissionEffect.ALLOW.value
     assert clf_default.evaluate("git diff") == PermissionEffect.ALLOW.value
     assert clf_default.evaluate("ls -la") == PermissionEffect.ALLOW.value
@@ -101,7 +118,7 @@ def test_permission_modes_classification():
     assert clf_default.evaluate("rm -rf /") == PermissionEffect.DENY.value
 
     # 3. turbo 模式：所有命令放行，但自杀命令绝对不可逾越 (Safety Floor)
-    clf_turbo = CommandClassifier(mode="turbo")
+    clf_turbo = _ShellPolicy(mode="turbo")
     assert clf_turbo.evaluate("pytest tests/") == PermissionEffect.ALLOW.value
     assert clf_turbo.evaluate("uv add requests") == PermissionEffect.ALLOW.value
     assert clf_turbo.evaluate("npm install") == PermissionEffect.ALLOW.value
@@ -111,7 +128,7 @@ def test_permission_modes_classification():
 
 
 def test_chained_command_safety_downgrade():
-    clf = CommandClassifier(mode="default")
+    clf = _ShellPolicy(mode="default")
     # 单独的 echo 安全
     assert clf.evaluate("echo safe") == PermissionEffect.ALLOW.value
     # 复合命令中混入未知命令 -> 降级为 ask
@@ -120,19 +137,110 @@ def test_chained_command_safety_downgrade():
     assert clf.evaluate("echo safe && rm -rf /") == PermissionEffect.DENY.value
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git branch -D main", "git branch --delete x", "git branch -m a b",
+        "git branch -c a b", "git branch --copy a b", "git diff --output=~/.zshrc",
+        "git -c core.pager=x log", "find . -delete", r"find . -exec rm {} \;",
+        r"find . -execdir sh -c x \;", "rg --pre x foo", "echo hi > a.txt",
+        "find . '-delete'", "find . $'-delete'", 'find . $"-delete"',
+        r"find . -\delete", "git branch '-D' main",
+        "git diff '--out''put=/tmp/example'", "rg '--pre=cat' foo",
+        "cat $(ls)", 'echo "$(ls)"', "git status && rm a.txt", "sleep 1 & ls",
+        "git status && " + "\\", "echo 'unclosed", "lsof", "lsblk",
+    ],
+)
+def test_default_asks_for_unsafe_or_unrecognized_commands(command):
+    assert _ShellPolicy(mode="default").evaluate(command) == PermissionEffect.ASK.value
+    assert _ShellPolicy(mode="turbo").evaluate(command) == PermissionEffect.ALLOW.value
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git status", "git diff HEAD~1", "git status && git diff", "git status; git log",
+        "ls src | wc -l", "git branch", "git branch -a", "git branch --show-current",
+        "git branch --contains HEAD", "find . -name '*.py'", "grep -rn foo src",
+        "grep 'a | b' file.txt", "echo safe && echo ok",
+    ],
+)
+def test_default_allows_safe_compound_commands(command):
+    assert _ShellPolicy(mode="default").evaluate(command) == PermissionEffect.ALLOW.value
+
+
+def test_wildcard_case_sensitivity_and_safety_floor():
+    assert not pattern_to_regex("git -c*").match("git -C /tmp status")
+    assert pattern_to_regex("echo [red]*").match("echo [red]x")
+    assert not pattern_to_regex("echo [red]*").match("echo rx")
+    for mode in ("default", "manual", "turbo"):
+        classifier = _ShellPolicy(mode=mode)
+        for command in (
+            "rm -rf /", "RM -RF /", "git status && rm -rf /", "echo safe && rm -rf /",
+            "echo safe && diskutil eraseDisk", "echo safe && 'diskutil' eraseDisk",
+            "echo safe || mkfs disk",
+        ):
+            assert classifier.evaluate(command) == PermissionEffect.DENY.value
+
+
+def test_other_modes_and_remembered_commands_keep_existing_behavior():
+    turbo = _ShellPolicy(mode="turbo")
+    for command in ("git branch -D main", "find . -delete", "cat $(ls)", "echo x > file"):
+        assert turbo.evaluate(command) == PermissionEffect.ALLOW.value
+    assert _ShellPolicy(mode="manual").evaluate("git status") == PermissionEffect.ASK.value
+    memory = ApprovalMemory()
+    memory.add("run_shell", ["git status *"])
+    classifier = _ShellPolicy(mode="default", memory=memory)
+    assert classifier.evaluate("git status && touch file") == PermissionEffect.ASK.value
+    memory.add("run_shell", ["echo *"])
+    assert classifier.evaluate("echo safe && diskutil eraseDisk") == PermissionEffect.DENY.value
+
+
+def test_static_rules_are_not_recompiled_per_evaluation(monkeypatch):
+    def unexpected_compile(*args, **kwargs):
+        raise AssertionError("静态规则不应重复编译")
+
+    monkeypatch.setattr("palbot.security.pattern_to_regex", unexpected_compile)
+    evaluator = ToolPolicyEvaluator(mode="default")
+    for _ in range(100):
+        assert evaluator.evaluate("run_shell", "git status && git diff") == PermissionEffect.ALLOW
+
+
+def test_run_shell_checks_compound_commands_before_execution(tmp_path, monkeypatch):
+    monkeypatch.setattr("palbot.tools._WORKSPACE", tmp_path)
+    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "default")
+    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
+    monkeypatch.setattr("palbot.tools._APPROVAL_MEMORY", ApprovalMemory())
+    prompted = []
+    monkeypatch.setattr(
+        "palbot.tools._APPROVAL_HANDLER", lambda request: prompted.append(request.display),
+    )
+
+    safe = run_shell("echo one && echo two")
+    assert "one" in safe and "two" in safe and not prompted
+    sample = tmp_path / "keep.txt"
+    sample.write_text("假数据")
+    blocked = run_shell("find . -delete")
+    assert "用户拒绝" in blocked and sample.exists()
+    quoted = run_shell("find . '-delete'")
+    assert "用户拒绝" in quoted and sample.exists()
+    assert prompted == ["find . -delete", "find . '-delete'"]
+
+
 def test_approval_memory_session_whitelist():
     memory = ApprovalMemory()
-    clf = CommandClassifier(mode="default", memory=memory)
+    clf = _ShellPolicy(mode="default", memory=memory)
 
     # 初始状态：pytest 需要审批
     assert clf.evaluate("pytest tests/test_security.py") == PermissionEffect.ASK.value
 
     # 用户在卡片上选择 [a] 本会话记住 pytest
-    memory.remember("pytest *")
+    memory.add("run_shell", ["pytest *"])
 
     # 现在同类命令在当前会话免打扰放行
     assert clf.evaluate("pytest tests/test_security.py") == PermissionEffect.ALLOW.value
     assert clf.evaluate("pytest -v") == PermissionEffect.ALLOW.value
+    assert not pattern_to_regex(memory.rules_for("run_shell")[0]).match("PYTEST -v")
 
     # 其他未知命令仍然需要审批
     assert clf.evaluate("npm test") == PermissionEffect.ASK.value
@@ -152,12 +260,12 @@ def test_approval_handler_in_run_shell(tmp_path, monkeypatch):
     assert "权限拦截" in output_blocked
 
     # 注入用户同意回调
-    set_approval_handler(lambda cmd: True)
+    set_approval_handler(lambda request: "once")
     output_allowed = run_shell("python -c \"print('approved_ok')\"")
     assert "approved_ok" in output_allowed
 
     # 注入用户拒绝回调
-    set_approval_handler(lambda cmd: False)
+    set_approval_handler(lambda request: "reject")
     output_denied = run_shell("python -c \"print('denied')\"")
     assert "用户拒绝" in output_denied
 
@@ -211,41 +319,223 @@ def test_seatbelt_physical_confinement_on_macos(tmp_path):
     set_permission_mode("default")
 
 
-def test_split_commands_quote_aware():
+def test_split_shell_segments_quote_aware():
     # 引号内部的分号与 && 不会被误拆
     cmd = "python -c \"import sys; print('hello; world'); sys.exit(0)\""
-    parts = split_commands(cmd)
+    parts = split_shell_segments(cmd)
     assert len(parts) == 1
     assert parts[0] == cmd
 
     # 引号外部的分号正常切分
     cmd2 = "python -c \"print('a')\" ; python -c \"print('b')\""
-    parts2 = split_commands(cmd2)
+    parts2 = split_shell_segments(cmd2)
     assert len(parts2) == 2
     assert parts2[0] == "python -c \"print('a')\""
     assert parts2[1] == "python -c \"print('b')\""
 
 
-def test_has_unquoted_shell_operators():
+def test_split_shell_segments_rejects_unsupported_syntax():
     # 引号内部的管道符和分号不应触发操作符判定
-    assert not has_unquoted_shell_operators("grep 'foo | bar' file.txt")
-    assert not has_unquoted_shell_operators("python -c \"x = 1; y = 2\"")
+    assert split_shell_segments("grep 'foo | bar' file.txt") == ["grep 'foo | bar' file.txt"]
+    assert split_shell_segments("python -c \"x = 1; y = 2\"") == ["python -c \"x = 1; y = 2\""]
 
-    # 引号外部的管道和连词必须判定为存在操作符
-    assert has_unquoted_shell_operators("cat file | grep text")
-    assert has_unquoted_shell_operators("echo a && echo b")
-    assert has_unquoted_shell_operators("echo a ; echo b")
-    assert has_unquoted_shell_operators("make || echo fail")
+    assert split_shell_segments("cat file | grep text") == ["cat file", "grep text"]
+    assert split_shell_segments(r"find . -exec rm {} \;") == [r"find . -exec rm {} \;"]
+    for command in (
+        "echo x > file", "cat < file", "cat $(ls)", 'echo "$(ls)"',
+        "sleep 1 & ls", "ls |& cat", "echo x\nls", "echo x\\\nls",
+        "find . $'-delete'", 'find . $"-delete"',
+        "echo x\\", "echo 'unclosed", 'echo "unclosed',
+    ):
+        assert split_shell_segments(command) is None, command
 
 
-def test_extract_command_prefix():
-    # 多层子命令规范化
-    assert extract_command_prefix("git status") == "git status *"
-    assert extract_command_prefix("git checkout -b feature") == "git checkout *"
-    assert extract_command_prefix("npm run build") == "npm run *"
-    assert extract_command_prefix("uv run pytest") == "uv run *"
-    assert extract_command_prefix("ls -la /tmp") == "ls *"
-    assert extract_command_prefix("") == "*"
+def test_command_save_patterns():
+    assert command_save_pattern("git status") == "git status *"
+    assert command_save_pattern("git checkout -b feature") == "git checkout *"
+    assert command_save_pattern("npm run build") == "npm run build *"
+    assert command_save_pattern("uv run pytest") == "uv run pytest *"
+    assert command_save_pattern("ls -la /tmp") == "ls *"
+    assert command_save_pattern("") is None
+    assert save_patterns("pytest && git push origin main") == ["pytest *", "git push *"]
+    assert save_patterns("pytest && rm a") is None
+    assert save_patterns("echo a > b") is None
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("git checkout -b x", "git checkout *"), ("git stash pop", "git stash pop *"),
+        ("npm run build", "npm run build *"), ("npm run", None), ("ls -la", "ls *"),
+        ("pytest -x", "pytest *"), ("uv run pytest", "uv run pytest *"),
+        ("uv pip install x", "uv pip *"), ("uv run", None),
+        ("uv run python -c x", None), ("uv run python3 a.py", None),
+        ("uv run --with rich python -c x", None), ("python a.py", "python a.py *"),
+        ("python -c x", None), ("python3 a.py", None), ("python3 -c x", None),
+        ("bash -lc make", None), ("rm a", None), ("sudo ls", None),
+        ("env FOO=1 ls", None), ("FOO=1 pytest", None), ("git", None),
+        ("python -m pytest", None), ("python -I -c x", None),
+        ("/usr/bin/python3 a.py", None), ("/usr/bin/bash -c x", None),
+        ("python3.11 a.py", None), ("git -c key=value status", None),
+        ("uvx --from pkg tool", None), ("uv run /usr/bin/python3 a.py", None),
+        ("uv run env pytest", None), ("uv run perl script.pl", None),
+        ("uvx /usr/bin/python3 a.py", None),
+        ("npm run --workspace=app test", None), ("python a*.py", None),
+        ("python 'a b.py'", "python 'a b.py' *"),
+    ],
+)
+def test_generated_persistent_prefixes(command, expected):
+    assert command_save_pattern(command) == expected
+
+
+def test_memory_applies_per_segment_and_respects_mode_and_floor(tmp_path):
+    memory = ApprovalMemory()
+    memory.add("run_shell", ["git status *", "pytest *", "cat *"])
+    manual = ToolPolicyEvaluator(mode="manual", workspace=tmp_path, memory=memory)
+    default = ToolPolicyEvaluator(mode="default", workspace=tmp_path, memory=memory)
+    assert manual.evaluate("run_shell", "git status -s") == PermissionEffect.ALLOW
+    assert manual.evaluate("run_shell", "git push") == PermissionEffect.ASK
+    assert manual.evaluate("run_shell", "git status && git log") == PermissionEffect.ASK
+    assert default.evaluate("run_shell", "git status && git log") == PermissionEffect.ALLOW
+    assert default.evaluate("run_shell", "git status && rm a.txt") == PermissionEffect.ASK
+    for evaluator in (manual, default):
+        assert evaluator.evaluate("run_shell", "pytest && rm -rf /") == PermissionEffect.DENY
+        assert evaluator.evaluate("run_shell", "cat .env") == PermissionEffect.DENY
+    memory.add("edit", ["*"])
+    assert manual.evaluate("write_file", "data.txt") == PermissionEffect.ALLOW
+    assert manual.evaluate("read_file", "data.txt") == PermissionEffect.ASK
+    assert manual.evaluate("write_file", ".env") == PermissionEffect.DENY
+
+
+def test_remembered_prefix_preserves_argument_boundaries(tmp_path):
+    memory = ApprovalMemory()
+    pattern = command_save_pattern("python 'a b.py'")
+    assert pattern is not None
+    memory.add("run_shell", [pattern])
+    evaluator = ToolPolicyEvaluator(mode="manual", workspace=tmp_path, memory=memory)
+    assert evaluator.evaluate("run_shell", "python 'a b.py' x") == PermissionEffect.ALLOW
+    assert evaluator.evaluate("run_shell", "python a b.py x") == PermissionEffect.ASK
+
+
+def test_memory_persists_per_workspace_and_deduplicates(tmp_path):
+    workspace = tmp_path / "project-a"
+    other = tmp_path / "project-b"
+    workspace.mkdir()
+    other.mkdir()
+    store = tmp_path / "permissions"
+    memory = ApprovalMemory.load(workspace, store)
+    memory.add("run_shell", ["git status *", "git status *"])
+    memory.add("edit", ["*"])
+    restored = ApprovalMemory.load(workspace, store)
+    assert restored.rules_for("run_shell") == ["git status *"]
+    assert restored.rules_for("edit") == ["*"]
+    assert restored.path is not None and not restored.path.is_relative_to(workspace)
+    assert restored.path.stat().st_mode & 0o777 == 0o600
+    assert restored.path.parent.stat().st_mode & 0o777 == 0o700
+    assert restored.path.with_suffix(".lock").stat().st_mode & 0o777 == 0o600
+    payload = json.loads(restored.path.read_text())
+    assert len(payload["rules"]) == 2
+    other_memory = ApprovalMemory.load(other, store)
+    assert other_memory.path != restored.path and not other_memory.rules
+
+
+def test_default_memory_location_and_workspace_conflict(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    memory = ApprovalMemory.load(workspace)
+    assert memory.store_dir == tmp_path / ".palbot" / "permissions"
+    assert memory.can_persist
+    conflicted = ApprovalMemory.load(tmp_path)
+    assert not conflicted.can_persist and conflicted.path is None
+    assert conflicted.warning and "工作区内" in conflicted.warning
+
+
+def test_corrupt_store_is_backed_up_without_overwriting_previous_backup(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    store = tmp_path / "permissions"
+    memory = ApprovalMemory.load(workspace, store)
+    assert memory.path is not None
+    store.mkdir()
+    memory.path.write_text("not json")
+    backup = memory.path.with_name(memory.path.name + ".corrupt")
+    backup.write_text("older backup")
+    restored = ApprovalMemory.load(workspace, store)
+    assert not restored.rules and restored.warning and not memory.path.exists()
+    assert backup.read_text() == "older backup"
+    assert backup.with_name(backup.name + ".1").read_text() == "not json"
+    restored.add("run_shell", ["pytest *"])
+    assert ApprovalMemory.load(workspace, store).rules_for("run_shell") == ["pytest *"]
+
+
+@pytest.mark.parametrize("contents", ["[]", '{"version": 1, "rules": "invalid"}', "\udcff"])
+def test_corrupt_store_shapes_and_encoding_do_not_crash(tmp_path, contents):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    store = tmp_path / "permissions"
+    memory = ApprovalMemory.load(workspace, store)
+    assert memory.path is not None
+    store.mkdir()
+    memory.path.write_bytes(contents.encode("utf-8", errors="surrogateescape"))
+    restored = ApprovalMemory.load(workspace, store)
+    assert not restored.rules and restored.warning
+    assert memory.path.with_name(memory.path.name + ".corrupt").exists()
+
+
+def test_invalid_records_are_skipped_and_wrong_workspace_is_not_overwritten(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    store = tmp_path / "permissions"
+    memory = ApprovalMemory.load(workspace, store)
+    assert memory.path is not None
+    store.mkdir()
+    payload = {
+        "version": 1, "workspace": str(workspace.resolve()),
+        "rules": [{"action": [], "pattern": "*", "created": "now"},
+                  {"action": "read", "pattern": "*", "created": "now"}],
+    }
+    memory.path.write_text(json.dumps(payload))
+    restored = ApprovalMemory.load(workspace, store)
+    assert restored.rules_for("read") == ["*"] and "1 条" in restored.warning
+    payload["workspace"] = "/some-other-workspace"
+    memory.path.write_text(json.dumps(payload))
+    other = ApprovalMemory.load(workspace, store)
+    assert not other.rules and not other.can_persist and other.warning
+    assert json.loads(memory.path.read_text())["workspace"] == "/some-other-workspace"
+
+
+def test_write_failure_keeps_in_memory_rule_and_warns(tmp_path, monkeypatch):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    memory = ApprovalMemory.load(workspace, tmp_path / "permissions")
+
+    def fail():
+        raise OSError("磁盘不可写")
+
+    monkeypatch.setattr(memory, "_write_disk", fail)
+    memory.add("run_shell", ["pytest *"])
+    assert memory.rules_for("run_shell") == ["pytest *"]
+    assert memory.warning and "仅本次运行有效" in memory.warning
+
+
+def test_concurrent_memory_saves_merge_rules(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    store = tmp_path / "permissions"
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(4)
+    processes = [
+        ctx.Process(target=_save_in_process, args=(workspace, store, barrier, index))
+        for index in range(4)
+    ]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(20)
+        assert not process.is_alive() and process.exitcode == 0
+    restored = ApprovalMemory.load(workspace, store)
+    assert set(restored.rules_for("run_shell")) == {f"tool{index} *" for index in range(4)}
 
 
 def test_jsonl_dataset_not_flagged_sensitive(tmp_path):
@@ -255,23 +545,14 @@ def test_jsonl_dataset_not_flagged_sensitive(tmp_path):
     assert not is_sensitive_path(dataset_file)
 
 
-def test_directory_approval_memory(tmp_path):
+def test_file_action_approval_memory(tmp_path):
     memory = ApprovalMemory()
-    target_dir = tmp_path / "screenshots"
-    target_dir.mkdir()
-    target_file = target_dir / "shot.png"
-
-    # 初始未记住
-    assert not memory.is_directory_remembered(target_file)
-
-    # 记住该目录
-    memory.remember_directory(target_dir)
-    assert memory.is_directory_remembered(target_file)
-    assert memory.is_directory_remembered(target_dir / "sub" / "deep.png")
-
-    # 清除后失效
+    memory.add("read", ["*"])
+    evaluator = ToolPolicyEvaluator(mode="manual", workspace=tmp_path, memory=memory)
+    assert evaluator.evaluate("read_file", "notes.txt") == PermissionEffect.ALLOW
+    assert evaluator.evaluate("write_file", "notes.txt") == PermissionEffect.ASK
     memory.clear()
-    assert not memory.is_directory_remembered(target_file)
+    assert evaluator.evaluate("read_file", "notes.txt") == PermissionEffect.ASK
 
 
 def test_tool_policy_evaluator_file_tools(tmp_path):

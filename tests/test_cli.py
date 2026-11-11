@@ -1,11 +1,13 @@
 import queue
 
 from palbot.cli import (
+    cli_approval_handler,
     drain_queue_steer,
     drain_queued_inputs,
     flush_pending_tty_input,
     suppress_echo,
 )
+from palbot.tools import ApprovalRequest
 
 
 def test_drain_queue_steer_filters_empty_and_stops_at_exit():
@@ -83,3 +85,13 @@ def test_drain_queue_steer_with_echo_suppressed_environment():
 
     assert msgs == ["不要写成死循环"]
     assert want_exit is False
+
+
+def test_cli_approval_shows_save_scope_and_rejects_unavailable_always(monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", lambda prompt: "a")
+    request = ApprovalRequest("run_shell", "run_shell", "python3 a.py", None)
+    assert cli_approval_handler(request) == "reject"
+    assert "不能长期记住" in capsys.readouterr().out
+    request = ApprovalRequest("run_shell", "run_shell", "pytest", ["pytest *"])
+    assert cli_approval_handler(request) == "always"
+    assert "pytest *" in capsys.readouterr().out

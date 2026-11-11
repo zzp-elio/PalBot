@@ -1,5 +1,7 @@
 # AI Agent 权限控制与安全体系深度调研与设计决策
 
+> 本文保留早期调研和设计背景，其中 PalBot 的环境变量、沙箱通信、工作区和审批等现状表述已过时；当前行为以[决定 006](../decisions/006-shell环境与工具输出隐藏.md)、[007](../decisions/007-Seatbelt沙箱路径策略.md)、[008](../decisions/008-系统证书与敏感路径.md)、[009](../decisions/009-Shell复合命令审批.md)、[010](../decisions/010-审批记忆按项目持久化.md)及代码为准。task-035、036 的固定版本证据见[复合命令调研](task-035-shell-permissions.md)和[审批记忆调研](task-036-approval-memory.md)。
+
 > **核心箴言**：  
 > *"The LLM is part of the reasoning loop, but it is NEVER the security boundary."*  
 > （大模型是推理回路的一部分，但绝不能作为安全边界。）
