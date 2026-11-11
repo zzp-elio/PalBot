@@ -19,7 +19,6 @@ from palbot.tools import (
     get_permission_mode,
     get_workspace,
     is_sandbox_terminal_enabled,
-    load_approval_memory,
     read_file,
     run_shell,
     safe_path,
@@ -444,91 +443,52 @@ def test_manual_mode_file_write_requires_approval(tmp_path):
     get_approval_memory().clear()
 
 
-def test_approval_choices_persist_only_when_always_selected(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    set_workspace(workspace)
-    set_permission_mode("default")
-    set_sandbox_terminal(False)
-    memory = load_approval_memory(workspace, tmp_path / "permissions")
+def test_approval_choices_remember_only_when_session_selected(tmp_path):
+    set_workspace(tmp_path)
+    set_permission_mode("manual")
+    memory = get_approval_memory()
     requests: list[ApprovalRequest] = []
 
-    def always(request):
+    def remember(request):
         requests.append(request)
-        return "always"
+        return "session"
 
     try:
-        set_approval_handler(always)
-        check_command_safety("git checkout -b example")
-        assert requests[0].save == ["git checkout *"]
-        assert memory.path is not None and memory.path.exists()
-        assert memory.rules_for("run_shell") == ["git checkout *"]
+        set_approval_handler(remember)
+        check_command_safety("printf first")
+        check_command_safety("printf first")
+        assert [request.display for request in requests] == ["printf first"]
+        assert memory.is_command_allowed("printf first")
         set_approval_handler(lambda request: "once")
-        check_command_safety("npm run build")
-        assert memory.rules_for("run_shell") == ["git checkout *"]
+        check_command_safety("printf second")
+        assert not memory.is_command_allowed("printf second")
         set_approval_handler(lambda request: "reject")
         with pytest.raises(ToolPermissionError, match="用户拒绝"):
-            check_command_safety("npm run build")
+            check_command_safety("printf second")
     finally:
         set_approval_handler(None)
         set_permission_mode("default")
+        memory.clear()
 
 
-def test_manual_file_always_remembers_edit_but_not_read(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    set_workspace(workspace)
+def test_manual_file_approval_remembers_only_action_and_resolved_path(tmp_path):
+    set_workspace(tmp_path)
     set_permission_mode("manual")
     set_sandbox_terminal(False)
-    memory = load_approval_memory(workspace, tmp_path / "permissions")
-    seen: list[ApprovalRequest] = []
-
-    def always(request):
-        seen.append(request)
-        return "always"
-
     try:
-        set_approval_handler(always)
+        set_approval_handler(lambda request: "session")
         write_file("note.txt", "old")
-        assert seen[0].action == "edit" and seen[0].save == ["*"]
-        assert memory.rules_for("edit") == ["*"]
-        edit_file("note.txt", "old", "new")
-        assert len(seen) == 1
         set_approval_handler(lambda request: "reject")
+        edit_file(str(tmp_path / "note.txt"), "old", "new")
+        with pytest.raises(ToolPermissionError, match="用户拒绝"):
+            write_file("other.txt", "unapproved")
         with pytest.raises(ToolPermissionError, match="用户拒绝"):
             read_file("note.txt")
-        assert (workspace / "note.txt").read_text() == "new"
+        assert (tmp_path / "note.txt").read_text() == "new"
     finally:
         set_approval_handler(None)
         set_permission_mode("default")
-
-
-def test_memory_directory_write_is_denied_in_every_mode(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(home))
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    store = home / ".palbot" / "permissions"
-    store.mkdir(parents=True)
-    secret = store / "fake.json"
-    secret.write_text("original")
-    set_workspace(workspace)
-    set_sandbox_terminal(False)
-    load_approval_memory(workspace)
-    try:
-        for mode in ("manual", "default", "turbo"):
-            set_permission_mode(mode)
-            set_approval_handler(lambda request: "once")
-            with pytest.raises(ToolPermissionError, match="禁止访问"):
-                write_file(str(secret), "changed")
-            with pytest.raises(ToolPermissionError, match="禁止访问"):
-                edit_file(str(secret), "original", "changed")
-        assert secret.read_text() == "original"
-    finally:
-        set_approval_handler(None)
-        set_permission_mode("default")
+        get_approval_memory().clear()
 
 
 def test_remembered_file_permission_does_not_override_sandbox(tmp_path):
@@ -537,7 +497,7 @@ def test_remembered_file_permission_does_not_override_sandbox(tmp_path):
     set_workspace(workspace)
     set_permission_mode("manual")
     set_sandbox_terminal(True)
-    get_approval_memory().add("edit", ["*"])
+    get_approval_memory().allow_path("edit", str(tmp_path.resolve() / "outside.txt"))
     try:
         with pytest.raises(ToolPermissionError, match="沙箱拦截"):
             write_file(str(tmp_path / "outside.txt"), "blocked")
@@ -554,10 +514,13 @@ def test_changing_workspace_does_not_reuse_previous_memory(tmp_path):
     workspace_a.mkdir()
     workspace_b.mkdir()
     set_workspace(workspace_a)
-    memory = load_approval_memory(workspace_a, tmp_path / "permissions")
-    memory.add("run_shell", ["pytest *"])
+    get_approval_memory().allow_command("printf first")
+    set_workspace(workspace_a)
+    assert get_approval_memory().is_command_allowed("printf first")
     set_workspace(workspace_b)
-    assert not get_approval_memory().rules
+    assert not get_approval_memory().is_command_allowed("printf first")
+    set_workspace(workspace_a)
+    assert not get_approval_memory().is_command_allowed("printf first")
 
 
 def test_sandbox_on_strictly_blocks_external_file_access(tmp_path):

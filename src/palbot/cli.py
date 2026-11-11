@@ -27,22 +27,18 @@ try:
     from palbot.tools import (
         ApprovalDecision,
         ApprovalRequest,
-        approval_save_description,
-        get_approval_memory,
+        approval_session_description,
         get_permission_mode,
         is_sandbox_terminal_enabled,
-        load_approval_memory,
         set_approval_handler,
         set_permission_mode,
         set_sandbox_terminal,
         set_workspace,
     )
 except ImportError:  # pragma: no cover
-    approval_save_description = None
-    get_approval_memory = None
+    approval_session_description = None
     get_permission_mode = None
     is_sandbox_terminal_enabled = None
-    load_approval_memory = None
     set_approval_handler = None
     set_permission_mode = None
     set_sandbox_terminal = None
@@ -52,21 +48,16 @@ except ImportError:  # pragma: no cover
 def cli_approval_handler(request: ApprovalRequest) -> ApprovalDecision:
     """展示实际授权范围并返回用户选择。"""
     print(f"\n⚠️  [操作审批申请]\n  {request.display}")
-    if request.save:
-        print(approval_save_description(request))
-        prompt = "是否允许？ [y] 允许本次 / [a] 总是允许 / [n] 拒绝 (默认 n): "
-    else:
-        prompt = "是否允许？ [y] 允许本次 / [n] 拒绝 (默认 n): "
+    print(approval_session_description(request))
+    prompt = "是否允许？ [y] 允许本次 / [a] 本会话允许 / [n] 拒绝 (默认 n): "
     try:
         choice = input(prompt).strip().lower()
     except (EOFError, KeyboardInterrupt):
         return "reject"
     if choice == "y":
         return "once"
-    if choice == "a" and request.save:
-        return "always"
     if choice == "a":
-        print("此操作不能长期记住。")
+        return "session"
     return "reject"
 
 
@@ -75,10 +66,6 @@ def main() -> None:
     config = load_config()
     if set_workspace is not None:
         set_workspace(config.workspace_dir)
-    approval_memory = load_approval_memory(config.workspace_dir) if load_approval_memory else None
-    shown_warning = approval_memory.warning if approval_memory else None
-    if shown_warning:
-        print(f"审批记忆提示：{shown_warning}")
     if set_permission_mode is not None:
         set_permission_mode(config.permission_mode)
     if set_sandbox_terminal is not None:
@@ -238,7 +225,7 @@ def main() -> None:
                 elif first_item == "/manual":
                     if set_permission_mode is not None:
                         set_permission_mode("manual")
-                    print("已切换至 Manual 模式：所有工具调用一律需要人工审批")
+                    print("已切换至 Manual 模式：本会话未授权的工具操作需人工审批")
                 elif first_item == "/sandbox" or first_item.startswith("/sandbox "):
                     parts = first_item.split(maxsplit=1)
                     cur = (
@@ -316,10 +303,5 @@ def main() -> None:
             for item in repair_unpaired_calls(history, output="用户中断，该工具未执行"):
                 save(item)
 
-        if get_approval_memory is not None:
-            warning = get_approval_memory().warning
-            if warning and warning != shown_warning:
-                print(f"审批记忆提示：{warning}")
-                shown_warning = warning
         if should_exit:
             break

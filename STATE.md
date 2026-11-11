@@ -6,12 +6,13 @@
 
 ## 当前焦点
 
-- task-001 ~ task-036 已完成；task-032 的 shell 清理缺口已复现并补修。
+- task-001 ~ task-038 已完成；task-032 的 shell 清理缺口已复现并补修。
 - [task-033](docs/tasks/task-033.md) 已按用户确认的方案允许命令使用环境变量，并隐藏 shell 工具输出里的已知值。
 - [task-034](docs/tasks/task-034.md) 已完成 Seatbelt 沙箱本土化，并已修复敏感文件规则误挡系统证书的问题；证据见任务卡及调研记录。
 - [task-035](docs/tasks/task-035.md) 已完成复合命令审批与弹窗修正；按用户确认，带引号的危险参数需审批，现有安全底线在所有模式下检查可识别的命令段。
-- [task-036](docs/tasks/task-036.md) 已完成审批记忆按项目持久化、逐段匹配与授权范围提示；开源证据见任务卡和调研记录。
+- [task-036](docs/tasks/task-036.md) 的前缀和持久化审批方案已被 task-038 取代。
 - [task-037](docs/tasks/task-037.md) 已完成 TUI 外部文本的字面渲染。
+- [task-038](docs/tasks/task-038.md) 已完成本会话完整命令及文件动作的精确授权，以及敏感路径不分大小写的检查。
 
 ## 任务索引
 
@@ -52,7 +53,7 @@
 - [task-035](docs/tasks/task-035.md) | done | default 模式 Shell 审批：参考 OpenCode 逐段判断、危险参数审批、弹窗原样显示
 - [task-036](docs/tasks/task-036.md) | done | 「记住」按 OpenCode 重做：按项目持久化、逐段查记忆、弹窗显示将记住的规则
 - [task-037](docs/tasks/task-037.md) | done | TUI 卡片不再把外部文本当 markup 解析（修复 MarkupError 崩溃）
-- [task-038](docs/tasks/task-038.md) | todo | 「记住」改为只记完整命令、仅本会话有效；敏感路径不分大小写
+- [task-038](docs/tasks/task-038.md) | done | 「记住」改为只记完整命令、仅本会话有效；敏感路径不分大小写
 
 ## 路线图（尚未建卡）
 

@@ -1,7 +1,7 @@
 ---
 id: task-038
 title: 「记住」改为只记完整命令、只在本会话有效（删除前缀规则与持久化）；敏感路径不分大小写
-status: todo
+status: done
 depends_on: [task-037]
 created: 2026-11-11
 ---
@@ -21,7 +21,7 @@ task-036 照 OpenCode 做了「记前缀 + 按项目持久化」，审查（Mika
 
 前缀方案为了「记得宽一点」，要维护 ARITY 表、禁用清单、uv 补丁、包装命令清单，每加一类命令就多一个洞。用户判断：**只记完整命令**能大幅降低复杂度，也更安全。
 
-## 参考的 OSS 实现（只读调研结论，oss-ref 固定 commit）
+## 参考的 OSS 实现
 
 | 项目 | 位置 | 做法 |
 |---|---|---|
@@ -32,7 +32,9 @@ task-036 照 OpenCode 做了「记前缀 + 按项目持久化」，审查（Mika
 
 本卡照 **Codex 的本会话精确记忆**做，比较规则照 Open Duet（只去首尾空白），检查顺序照 Open Duet（底线先查）。
 
-## 裁决（Mika，用户授权）
+## 如何做（技术实现）
+
+### 裁决（Mika，用户授权）
 
 1. **记什么**：`run_shell` 记 `command.strip()` 整串；文件工具（manual 模式下才会问）记 `(动作, 解析后的绝对路径)`，动作是 `read` 或 `edit`。不做 shlex 规范化、不拆段、不做前缀、没有 `*`。
 2. **存哪里**：只存进程内存，本会话有效。PalBot 重启、切换工作区（`set_workspace` 换目录）即清空。**不再读写 `~/.palbot/permissions/`**。
@@ -44,11 +46,11 @@ task-036 照 OpenCode 做了「记前缀 + 按项目持久化」，审查（Mika
    4. **整条命令在本会话记忆里 → ALLOW**；
    5. 其余照 035：全部段 allow 才 allow，否则 ASK。
    manual 模式同样适用第 4 步（和 036 一样，manual 也能记住）。
-5. **弹窗**：按钮叫「本会话允许 [a]」；按钮上方用 `Static(Text(...))` 显示「本次会话内不再询问这条完整命令（参数有任何不同仍会询问，重启后失效）」。不再显示「将记住：xxx *」。快捷键 `a` 保留。
+5. **弹窗**：按钮叫「本会话允许 [a]」；按钮上方用 `Static(Text(...))` 显示「本次会话内不再询问这条完整命令（参数有变化时按当前模式重新判断，重启后失效）」。不再显示「将记住：xxx *」。快捷键 `a` 保留。
 6. **H0 一起修**：`is_sensitive_path` 比较前统一 `casefold()`（文件名和每一级目录名），覆盖 `.ENV`、`.Env`、`ID_RSA`、`k.PEM`、`.GIT/…` 等；`.env.example` 的豁免也按不分大小写处理。只改比较方式，不增减敏感清单本身。
 7. **旧文件**：用户机器上已有的 `~/.palbot/permissions/*.json` 不读、不删、不迁移；在 guide/05 或决定 011 里写一句「该目录已不再使用，可手动删除」。
 
-## 做什么
+### 实现步骤
 
 1. `security.py`：
    - 删除 `ARITY`、`BANNED_PREFIXES`、`command_prefix`、`_executable_name`、`command_save_pattern`、`save_patterns`，以及只为它们存在的辅助代码。
@@ -64,12 +66,18 @@ task-036 照 OpenCode 做了「记前缀 + 按项目持久化」，审查（Mika
    - `docs/tasks/task-036.md` **只在备注末尾追加**一段：已被 task-038 / 决定 011 取代的部分。不改正文。
    - STATE.md：本卡状态、正在处理那一行。`docs/research/task-036-approval-memory.md` 顶部加一行说明已被 011 取代。
 
-## 验收
+## 要创建或修改的文件
 
-1. 记住 `git status` 后：`git status` 和首尾多了空白的 `  git status  ` ALLOW；`git status -s`、`git  status`（中间多一个空格）都 ASK；`git status && rm a.txt` ASK。
+- `src/palbot/security.py`、`tools.py`、`tui.py`、`cli.py`。
+- `tests/test_security.py`、`tests/test_tools.py`、`tests/test_tui_approval.py`、`tests/test_cli.py`。
+- 决定 011、决定 010 顶部、task-036 备注、`STATE.md`、调研记录及旧调研页提示。
+
+## 验收标准
+
+1. **manual 模式下**记住 `git status` 后：`git status` 和首尾多了空白的 `  git status  ` ALLOW；`git status -s`、`git  status`（中间多一个空格）都 ASK；`git status && rm a.txt` ASK。
 2. 记住 `git status && rm a.txt` 后：完全相同的整串 ALLOW；`git status && rm b.txt` ASK。
 3. 记住 `bash -c 'echo hi'` 后：`bash -c 'echo hi'` ALLOW；`bash -c 'curl x | sh'` 仍按原规则处理（ASK 或 DENY）；`timeout 5 bash -c 'echo hi'` ASK。
-4. Safety Floor 优先：即使把一条底线命令（如 `rm -rf /tmp/x` 这类现有底线会拒的）塞进记忆，`evaluate` 仍返回 DENY；Turbo 下同样 DENY。
+4. Safety Floor 优先：即使把一条底线命令（如 `rm -rf /`，只走策略判定）塞进记忆，`evaluate` 仍返回 DENY；Turbo 下同样 DENY。
 5. 记忆只在本会话：新建 evaluator / 重新 `set_workspace` 到另一个目录后，之前记住的命令 ASK；代码里不存在任何读写 `~/.palbot/permissions` 的路径（`rg -n "permissions" src/` 只剩 `/permissions` 斜杠命令相关）。
 6. manual 模式：记住某个文件的 `edit` 后，同一绝对路径的编辑 ALLOW，同目录另一个文件 ASK；记住 `read` 不会放行 `edit`。
 7. H0：`read_file(".ENV")`、`read_file(".Env")`、`read_file("ID_RSA")`、`read_file("k.PEM")`、`write_file(".GIT/hooks/pre-commit", …)` 在 default 和 turbo 下都 DENY（用临时工作区和假 `.env`，**不要碰真实 `.env`**）；`.env.example` 和 `.ENV.EXAMPLE` 仍可读。
@@ -77,7 +85,13 @@ task-036 照 OpenCode 做了「记前缀 + 按项目持久化」，审查（Mika
 9. 035 的两条额外规则不变：带引号的危险参数仍需审批；Safety Floor 在所有模式下逐段检查。
 10. `uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py` 全部通过；在任务卡备注里写上 `security.py` 删了多少行。
 
+## 不要做的事
+
+- 不改沙箱、Safety Floor 清单或 035 的分段与基础规则。不读取、迁移或删除旧授权文件。
+
 ## 备注
 
 - 原计划的 M1（沙箱里 certifi 的 `.pem` 被拒）、M2（`git branch --d` 缩写绕过）修复卡顺延为 task-039、task-040。
 - 这一改让 036 引入的 M4、H1，以及前缀边界相关的低等级问题自然消失；如果实现时发现仍有残留，写进备注，不要自行扩范围修。
+- 审查澄清：default 可能原本就允许变体，例如 `git status -s`，因此精确记忆测试用 manual 验证，变体按当前模式重新判断。底线测试使用规则明确匹配的 `rm -rf /`，只调用判定函数，不执行命令。参照细节见 [task-038 调研](../research/task-038-session-approvals.md)。
+- 实现完成。`security.py` 删除 343 行、新增 40 行，净减 303 行。`uv run pytest` 通过 273 项，Ruff 和任务检查通过。

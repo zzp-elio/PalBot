@@ -87,11 +87,13 @@ def test_drain_queue_steer_with_echo_suppressed_environment():
     assert want_exit is False
 
 
-def test_cli_approval_shows_save_scope_and_rejects_unavailable_always(monkeypatch, capsys):
-    monkeypatch.setattr("builtins.input", lambda prompt: "a")
-    request = ApprovalRequest("run_shell", "run_shell", "python3 a.py", None)
-    assert cli_approval_handler(request) == "reject"
-    assert "不能长期记住" in capsys.readouterr().out
-    request = ApprovalRequest("run_shell", "run_shell", "pytest", ["pytest *"])
-    assert cli_approval_handler(request) == "always"
-    assert "pytest *" in capsys.readouterr().out
+def test_cli_approval_shows_session_scope(monkeypatch, capsys):
+    def choose_session(prompt):
+        assert "[a] 本会话允许" in prompt
+        return "a"
+
+    monkeypatch.setattr("builtins.input", choose_session)
+    request = ApprovalRequest("run_shell", "printf example")
+    assert cli_approval_handler(request) == "session"
+    output = capsys.readouterr().out
+    assert "printf example" in output and "重启后失效" in output

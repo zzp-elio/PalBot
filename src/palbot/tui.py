@@ -47,11 +47,9 @@ try:
     from palbot.tools import (
         ApprovalDecision,
         ApprovalRequest,
-        approval_save_description,
-        get_approval_memory,
+        approval_session_description,
         get_permission_mode,
         is_sandbox_terminal_enabled,
-        load_approval_memory,
         set_approval_handler,
         set_permission_mode,
         set_sandbox_terminal,
@@ -59,11 +57,9 @@ try:
     )
 except ImportError:  # pragma: no cover
     ApprovalRequest = None
-    approval_save_description = None
-    get_approval_memory = None
+    approval_session_description = None
     get_permission_mode = None
     is_sandbox_terminal_enabled = None
-    load_approval_memory = None
     set_approval_handler = None
     set_permission_mode = None
     set_sandbox_terminal = None
@@ -520,7 +516,7 @@ class ApprovalModal(ModalScreen[str]):
 
     BINDINGS = [
         Binding("y", "allow_once", "允许本次", show=True),
-        Binding("a", "remember_session", "总是允许", show=False),
+        Binding("a", "remember_session", "本会话允许", show=False),
         Binding("n", "deny", "拒绝", show=True),
         Binding("escape", "deny", "取消", show=False),
         Binding("ctrl+c", "interrupt_turn", "中断", show=False),
@@ -533,33 +529,23 @@ class ApprovalModal(ModalScreen[str]):
         self.is_file_op = request.tool != "run_shell"
 
     def compose(self) -> ComposeResult:
+        if self.is_file_op:
+            title = "⚠️  文件操作审批"
+            subtitle = "PalBot 正在申请以下文件操作，请核对："
+        else:
+            title = "⚠️  工具执行安全审批申请"
+            subtitle = "PalBot 请求在终端执行以下命令，请核对："
         with Vertical(id="approval-dialog"):
-            if self.is_file_op:
-                yield Label("⚠️  文件操作审批", id="approval-title")
-                yield Static("PalBot 正在申请以下文件操作，请核对：", id="approval-subtitle")
-                yield Static(Text(self.command), id="approval-cmd-box")
-                if self.request.save:
-                    yield Static(
-                        Text(approval_save_description(self.request)), id="approval-save-info",
-                    )
-                with Horizontal(id="approval-actions-row"):
-                    yield Button("允许本次 [y]", variant="success", id="btn-allow-once")
-                    if self.request.save:
-                        yield Button("总是允许 [a]", variant="primary", id="btn-remember")
-                    yield Button("拒绝执行 [n]", variant="error", id="btn-deny")
-            else:
-                yield Label("⚠️  工具执行安全审批申请", id="approval-title")
-                yield Static("PalBot 请求在终端执行以下命令，请核对：", id="approval-subtitle")
-                yield Static(Text(self.command), id="approval-cmd-box")
-                if self.request.save:
-                    yield Static(
-                        Text(approval_save_description(self.request)), id="approval-save-info",
-                    )
-                with Horizontal(id="approval-actions-row"):
-                    yield Button("允许本次 [y]", variant="success", id="btn-allow-once")
-                    if self.request.save:
-                        yield Button("总是允许 [a]", variant="primary", id="btn-remember")
-                    yield Button("拒绝执行 [n]", variant="error", id="btn-deny")
+            yield Label(title, id="approval-title")
+            yield Static(subtitle, id="approval-subtitle")
+            yield Static(Text(self.command), id="approval-cmd-box")
+            yield Static(
+                Text(approval_session_description(self.request)), id="approval-save-info",
+            )
+            with Horizontal(id="approval-actions-row"):
+                yield Button(Text("允许本次 [y]"), variant="success", id="btn-allow-once")
+                yield Button(Text("本会话允许 [a]"), variant="primary", id="btn-remember")
+                yield Button(Text("拒绝执行 [n]"), variant="error", id="btn-deny")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn-allow-once":
@@ -573,8 +559,7 @@ class ApprovalModal(ModalScreen[str]):
         self.dismiss("once")
 
     def action_remember_session(self) -> None:
-        if self.request.save:
-            self.dismiss("always")
+        self.dismiss("session")
 
     def action_deny(self) -> None:
         self.dismiss("reject")
@@ -623,7 +608,6 @@ class PalBotApp(App):
         self._current_reasoning_card: ReasoningCard | None = None
         self._last_cached_tokens: int | None = None
         self._last_total_tokens: int | None = None
-        self._shown_approval_warning: str | None = None
         self.pending_attachments: list[Path] = []
         self._handling_input_change: bool = False
 
@@ -669,8 +653,8 @@ class PalBotApp(App):
         action = result_holder["action"]
         if action == "once":
             return "once"
-        if action == "always" and request.save:
-            return "always"
+        if action == "session":
+            return "session"
         return "reject"
 
     def _status_mode_tag(self) -> str:
@@ -736,11 +720,6 @@ class PalBotApp(App):
         names = available_dotenv_names(self.dotenv_data)
         if names:
             await scroll.mount(SystemNoticeCard(f"命令可使用的环境变量：{', '.join(names)}"))
-        if get_approval_memory is not None:
-            warning = get_approval_memory().warning
-            if warning:
-                await scroll.mount(SystemNoticeCard(warning))
-                self._shown_approval_warning = warning
 
         for raw_entry in self.history:
             item = raw_entry.get("item", raw_entry) if isinstance(raw_entry, dict) else {}
@@ -915,7 +894,7 @@ class PalBotApp(App):
             notice = (
                 f"🛡️  [bold #38bdf8]权限与物理沙箱状态[/bold #38bdf8]\n"
                 f"· 当前审批模式: [bold yellow]{mode}[/bold yellow] "
-                f"(manual: 全量审批 | default: 敏感审批 | turbo: 全速放行)\n"
+                f"(manual: 未授权操作需审批 | default: 敏感审批 | turbo: 全速放行)\n"
                 f"· 终端内核沙箱: [bold green]{sb}[/bold green] "
                 f"(macOS Seatbelt 物理隔离：仅当前工作区可写)\n\n"
                 f"快捷命令:\n"
@@ -937,7 +916,7 @@ class PalBotApp(App):
                 desc = {
                     "turbo": "全速放行模式（所有命令自动执行，Safety Floor 保底）",
                     "default": "默认安全模式（只读命令放行，变更及未知命令需审批）",
-                    "manual": "全量审批模式（所有工具与命令均需人工审批）",
+                    "manual": "全量审批模式（本会话未授权的工具操作需人工审批）",
                 }[target_mode]
                 await scroll.mount(
                     SystemNoticeCard(
@@ -989,7 +968,7 @@ class PalBotApp(App):
             await scroll.mount(
                 SystemNoticeCard(
                     "🔒 已切换至 [bold yellow]Manual[/bold yellow] 模式："
-                    "所有工具调用一律需要人工审批。",
+                    "本会话未授权的工具操作需人工审批。",
                     markup=True,
                 )
             )
@@ -1152,11 +1131,6 @@ class PalBotApp(App):
             self._turn_worker = None
             self._turn_control = None
             self._turn_state = "idle"
-            if get_approval_memory is not None:
-                warning = get_approval_memory().warning
-                if warning and warning != self._shown_approval_warning:
-                    self._mount_notice(warning)
-                    self._shown_approval_warning = warning
             self._on_turn_completed()
 
     # --- UI 线程更新调度器 ---
@@ -1322,8 +1296,6 @@ def main() -> None:
     config = load_config()
     if set_workspace is not None:
         set_workspace(config.workspace_dir)
-    if load_approval_memory is not None:
-        load_approval_memory(config.workspace_dir)
     if set_permission_mode is not None:
         set_permission_mode(config.permission_mode)
     if set_sandbox_terminal is not None:

@@ -9,67 +9,10 @@ Mode 判断动作是放行、询问还是拒绝；工作区范围由可选沙箱
 
 from __future__ import annotations
 
-import fcntl
-import hashlib
-import json
-import os
 import re
 import shlex
-import tempfile
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
-from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-
-# OpenCode shell/parse.ts 的前缀长度；uv 系列由 PalBot 补充。
-ARITY: dict[str, int] = {
-    "cat": 1, "cd": 1, "chmod": 1, "chown": 1, "cp": 1, "echo": 1, "env": 1,
-    "export": 1, "grep": 1, "kill": 1, "killall": 1, "ln": 1, "ls": 1, "mkdir": 1,
-    "mv": 1, "ps": 1, "pwd": 1, "rm": 1, "rmdir": 1, "sleep": 1, "source": 1,
-    "tail": 1, "touch": 1, "unset": 1, "which": 1,
-    "aws": 3, "az": 3, "bazel": 2, "brew": 2, "bun": 2, "bun run": 3, "bun x": 3,
-    "cargo": 2, "cargo add": 3, "cargo run": 3, "cdk": 2, "cf": 2, "cmake": 2,
-    "composer": 2, "consul": 2, "consul kv": 3, "crictl": 2, "deno": 2,
-    "deno task": 3, "doctl": 3, "docker": 2, "docker builder": 3, "docker compose": 3,
-    "docker container": 3, "docker image": 3, "docker network": 3, "docker volume": 3,
-    "eksctl": 2, "eksctl create": 3, "firebase": 2, "flyctl": 2, "gcloud": 3, "gh": 3,
-    "git": 2, "git config": 3, "git remote": 3, "git stash": 3, "go": 2, "gradle": 2,
-    "helm": 2, "heroku": 2, "hugo": 2, "ip": 2, "ip addr": 3, "ip link": 3,
-    "ip netns": 3, "ip route": 3, "kind": 2, "kind create": 3, "kubectl": 2,
-    "kubectl kustomize": 3, "kubectl rollout": 3, "kustomize": 2, "make": 2, "mc": 2,
-    "mc admin": 3, "minikube": 2, "mongosh": 2, "mysql": 2, "mvn": 2, "ng": 2,
-    "npm": 2, "npm exec": 3, "npm init": 3, "npm run": 3, "npm view": 3, "npx": 2,
-    "nvm": 2, "nx": 2, "openssl": 2, "openssl req": 3, "openssl x509": 3, "pip": 2,
-    "pipenv": 2, "pnpm": 2, "pnpm dlx": 3, "pnpm exec": 3, "pnpm run": 3, "poetry": 2,
-    "podman": 2, "podman container": 3, "podman image": 3, "psql": 2, "pulumi": 2,
-    "pulumi stack": 3, "python": 2, "pyenv": 2, "rake": 2, "rbenv": 2, "redis-cli": 2,
-    "rustup": 2, "serverless": 2, "sfdx": 3, "skaffold": 2, "sls": 2, "sst": 2,
-    "swift": 2, "systemctl": 2, "terraform": 2, "terraform workspace": 3, "tmux": 2,
-    "turbo": 2, "ufw": 2, "vault": 2, "vault auth": 3, "vault kv": 3, "vercel": 2,
-    "volta": 2, "wp": 2, "yarn": 2, "yarn dlx": 3, "yarn run": 3,
-    "uv": 2, "uv run": 3, "uvx": 2,  # PalBot 补充
-}
-PREFIX_LENGTH = max(ARITY.values())
-
-# Codex 的 Unix 禁用建议，另补充 uv run 相关前缀。
-BANNED_PREFIXES: frozenset[tuple[str, ...]] = frozenset({
-    ("bash",), ("bash", "-c"), ("bash", "-lc"),
-    ("sh",), ("sh", "-c"), ("sh", "-lc"),
-    ("zsh",), ("zsh", "-c"), ("zsh", "-lc"),
-    ("Rscript",), ("bun",), ("bun", "-e"), ("bun", "run"),
-    ("dash",), ("dash", "-c"), ("deno",), ("deno", "eval"), ("env",),
-    ("fish",), ("fish", "-c"), ("git",), ("julia",), ("julia", "-e"),
-    ("ksh",), ("ksh", "-c"), ("lua",), ("lua", "-e"), ("node",),
-    ("node", "-e"), ("nodejs",), ("nodejs", "-e"), ("npm", "run"),
-    ("osascript",), ("perl",), ("perl", "-e"), ("php",), ("php", "-r"),
-    ("pnpm", "run"), ("pypy",), ("pypy3",), ("python",), ("python", "-"),
-    ("python", "-c"), ("python3",), ("python3", "-"), ("python3", "-c"),
-    ("rm",), ("ruby",), ("ruby", "-e"), ("sudo",), ("yarn", "run"),
-    ("uv", "run"), ("uv", "run", "python"), ("uv", "run", "python3"),
-    ("uv", "run", "bash"), ("uv", "run", "sh"), ("uv", "run", "node"),
-})
 
 
 class PermissionEffect(StrEnum):
@@ -150,68 +93,6 @@ def split_shell_segments(command: str) -> list[str] | None:
     if segment:
         parts.append(segment)
     return parts
-
-
-def command_prefix(tokens: list[str]) -> list[str]:
-    """按 OpenCode 的 arity 表选择命令前缀。"""
-    for length in range(len(tokens), 0, -1):
-        arity = ARITY.get(" ".join(tokens[:length]))
-        if arity is not None:
-            return tokens[:arity]
-    return tokens[:1]
-
-
-def _executable_name(value: str) -> str:
-    name = Path(value).name.lower()
-    if re.fullmatch(r"python\d+(?:\.\d+)*", name):
-        return "python3"
-    return "Rscript" if name == "rscript" else name
-
-
-def command_save_pattern(segment: str) -> str | None:
-    """生成用户可见的持久授权；不能明确界定前缀时不提供总是允许。"""
-    try:
-        tokens = shlex.split(segment)
-    except ValueError:
-        return None
-    if not tokens or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
-        return None
-    prefix = command_prefix(tokens[:PREFIX_LENGTH])
-    required = max(ARITY.get(" ".join(prefix[:i]), 0) for i in range(1, len(prefix) + 1))
-    if len(prefix) < required:
-        return None
-    if any(any(char in token for char in "*?$~") for token in prefix):
-        return None
-    name = _executable_name(prefix[0])
-    normalized = (name, *prefix[1:])
-    if normalized in BANNED_PREFIXES:
-        return None
-    if len(prefix) > 1 and name in {"python", "git", "uv", "uvx", "npm", "pnpm", "yarn", "bun"}:
-        if prefix[1].startswith("-"):
-            return None
-    if name == "uvx" and len(prefix) > 1 and (_executable_name(prefix[1]),) in BANNED_PREFIXES:
-        return None
-    if len(prefix) > 2 and prefix[1] == "run":
-        if name in {"uv", "npm", "pnpm", "yarn", "bun"} and prefix[2].startswith("-"):
-            return None
-        if name == "uv" and (_executable_name(prefix[2]),) in BANNED_PREFIXES:
-            return None
-    return f"{shlex.join(prefix)} *"
-
-
-def save_patterns(command: str) -> list[str] | None:
-    """对每个可识别的命令段给出拟记住的前缀。"""
-    segments = split_shell_segments(command)
-    if not segments:
-        return None
-    patterns: list[str] = []
-    for segment in segments:
-        pattern = command_save_pattern(segment)
-        if pattern is None:
-            return None
-        if pattern not in patterns:
-            patterns.append(pattern)
-    return patterns
 
 
 # ---------------------------------------------------------------------------
@@ -346,7 +227,7 @@ SENSITIVE_SUFFIXES = (
 def is_sensitive_path(path: Path | str) -> bool:
     """检查是否属于受保护的敏感凭证路径。放行 .env.example 模板与业务 .jsonl 文件。"""
     p = Path(path)
-    name = p.name
+    name = p.name.casefold()
 
     # 1. 明确放行 .env.example
     if name == ".env.example":
@@ -354,7 +235,7 @@ def is_sensitive_path(path: Path | str) -> bool:
 
     # 2. 拦截敏感系统目录
     for part in p.parts:
-        if part in (".git", ".ssh"):
+        if part.casefold() in (".git", ".ssh"):
             return True
 
     # 3. 拦截精确敏感名
@@ -377,204 +258,31 @@ def is_sensitive_path(path: Path | str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# 4. 按工作区保存审批记忆
+# 4. 本会话精确审批记忆
 # ---------------------------------------------------------------------------
 
-class _CorruptApprovalStore(ValueError):
-    """文件格式损坏，可以保留备份后重新开始。"""
+class SessionApprovals:
+    """记住当前工作区已批准的完整命令与文件操作。"""
 
+    def __init__(self) -> None:
+        self._commands: set[str] = set()
+        self._paths: set[tuple[str, str]] = set()
 
-class _UnsupportedApprovalStore(ValueError):
-    """版本或工作区不匹配，不应覆盖原文件。"""
+    def allow_command(self, command: str) -> None:
+        self._commands.add(command.strip())
 
+    def is_command_allowed(self, command: str) -> bool:
+        return command.strip() in self._commands
 
-@contextmanager
-def _lock_approval_store(path: Path) -> Iterator[None]:
-    """让多个 PalBot 进程串行执行读取、合并和替换。"""
-    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    lock_path = path.with_suffix(".lock")
-    with lock_path.open("a+b") as lock:
-        os.fchmod(lock.fileno(), 0o600)
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    def allow_path(self, action: str, resolved_path: str) -> None:
+        self._paths.add((action, resolved_path))
 
-
-@dataclass
-class ApprovalMemory:
-    """工作区的已授权规则；path 为空时仅用于内存测试。"""
-
-    rules: list[tuple[str, str]] = field(default_factory=list)
-    path: Path | None = None
-    workspace: Path | None = None
-    store_dir: Path | None = None
-    warning: str | None = None
-    _available: bool = True
-    _compiled: dict[str, list[tuple[re.Pattern, PermissionEffect]]] = field(
-        default_factory=dict, init=False, repr=False,
-    )
-    _created: dict[tuple[str, str], str] = field(default_factory=dict, init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        initial = list(self.rules)
-        self.rules.clear()
-        for action, pattern in initial:
-            self._remember_rule(action, pattern, datetime.now().astimezone().isoformat())
-
-    @property
-    def can_persist(self) -> bool:
-        """是否可以向用户提供跨重启的授权。"""
-        return self.path is not None and self._available
-
-    @classmethod
-    def load(cls, workspace: Path | str, store_dir: Path | str | None = None) -> ApprovalMemory:
-        """从工作区对应的文件加载记忆，不读取其他工作区的规则。"""
-        ws = Path(workspace).expanduser().resolve()
-        directory = Path(store_dir or Path.home() / ".palbot" / "permissions")
-        directory = directory.expanduser().resolve()
-        name = re.sub(r"[^\w.-]", "_", ws.name or "root")[:80] or "workspace"
-        digest = hashlib.sha256(str(ws).encode("utf-8")).hexdigest()[:12]
-        path = directory / f"{name}-{digest}.json"
-        if path.is_relative_to(ws):
-            return cls(
-                workspace=ws, store_dir=directory, _available=False,
-                warning="审批记忆目录位于工作区内，已禁用长期记住；仍可允许本次。",
-            )
-        memory = cls(path=path, workspace=ws, store_dir=directory)
-        if not path.exists():
-            return memory
-        try:
-            with _lock_approval_store(path):
-                memory._merge_disk()
-        except (OSError, _UnsupportedApprovalStore) as exc:
-            memory._available = False
-            memory.warning = f"无法加载审批记忆，已禁用长期记住：{exc}"
-        return memory
-
-    def _remember_rule(self, action: str, pattern: str, created: str) -> None:
-        key = (action, pattern)
-        if key not in self._created:
-            self.rules.append(key)
-            self._created[key] = created
-            self._compiled.setdefault(action, []).append(
-                (pattern_to_regex(pattern), PermissionEffect.ALLOW)
-            )
-
-    def _read_disk(self) -> tuple[list[tuple[str, str, str]], int]:
-        assert self.path is not None and self.workspace is not None
-        try:
-            raw = self.path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return [], 0
-        except UnicodeDecodeError as exc:
-            raise _CorruptApprovalStore("不是有效 UTF-8") from exc
-        try:
-            payload = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeError) as exc:
-            raise _CorruptApprovalStore("不是有效 JSON") from exc
-        if not isinstance(payload, dict) or not isinstance(payload.get("rules"), list):
-            raise _CorruptApprovalStore("数据结构无效")
-        if payload.get("version") != 1 or payload.get("workspace") != str(self.workspace):
-            raise _UnsupportedApprovalStore("版本或工作区不匹配")
-        records: list[tuple[str, str, str]] = []
-        skipped = 0
-        for item in payload["rules"]:
-            if not isinstance(item, dict):
-                skipped += 1
-                continue
-            action, pattern, created = item.get("action"), item.get("pattern"), item.get("created")
-            if not all(isinstance(value, str) and value for value in (action, pattern, created)):
-                skipped += 1
-                continue
-            if action not in {"run_shell", "read", "edit"}:
-                skipped += 1
-                continue
-            records.append((action, pattern, created))
-        return records, skipped
-
-    def _backup_corrupt(self) -> None:
-        assert self.path is not None
-        base = self.path.with_name(self.path.name + ".corrupt")
-        backup = base
-        index = 1
-        while backup.exists():
-            backup = base.with_name(f"{base.name}.{index}")
-            index += 1
-        os.replace(self.path, backup)
-        self.warning = f"审批记忆文件已损坏，已备份至 {backup}，本次从空开始。"
-
-    def _merge_disk(self) -> None:
-        try:
-            records, skipped = self._read_disk()
-        except _CorruptApprovalStore:
-            self._backup_corrupt()
-            return
-        for action, pattern, created in records:
-            self._remember_rule(action, pattern, created)
-        if skipped:
-            self.warning = f"审批记忆有 {skipped} 条无效规则，已跳过。"
-
-    def _write_disk(self) -> None:
-        assert self.path is not None and self.workspace is not None
-        payload = {
-            "version": 1,
-            "workspace": str(self.workspace),
-            "rules": [
-                {"action": action, "pattern": pattern, "created": self._created[(action, pattern)]}
-                for action, pattern in self.rules
-            ],
-        }
-        temp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.path.parent,
-                prefix=f".{self.path.name}.", delete=False,
-            ) as temp:
-                temp_path = Path(temp.name)
-                os.fchmod(temp.fileno(), 0o600)
-                json.dump(payload, temp, ensure_ascii=False, indent=2)
-                temp.write("\n")
-            os.replace(temp_path, self.path)
-        finally:
-            if temp_path is not None:
-                with suppress(OSError):
-                    temp_path.unlink(missing_ok=True)
-
-    def add(self, action: str, patterns: Sequence[str]) -> None:
-        """立即记住规则；写盘失败时仅在当前运行期间有效。"""
-        if action not in {"run_shell", "read", "edit"}:
-            raise ValueError(f"未知审批动作：{action}")
-        created = datetime.now().astimezone().isoformat(timespec="seconds")
-        for pattern in patterns:
-            if pattern:
-                self._remember_rule(action, pattern, created)
-        if self.path is None or not self._available:
-            return
-        try:
-            with _lock_approval_store(self.path):
-                self._merge_disk()
-                self._write_disk()
-        except _UnsupportedApprovalStore as exc:
-            self._available = False
-            self.warning = f"审批记忆未能保存，仅本次运行有效：{exc}"
-        except OSError as exc:
-            self.warning = f"审批记忆未能保存，仅本次运行有效：{exc}"
-
-    def rules_for(self, action: str) -> list[str]:
-        """返回指定动作的持久授权模式。"""
-        return [pattern for rule_action, pattern in self.rules if rule_action == action]
-
-    def compiled_for(self, action: str) -> tuple[tuple[re.Pattern, PermissionEffect], ...]:
-        """返回预编译的已授权规则。"""
-        return tuple(self._compiled.get(action, ()))
+    def is_path_allowed(self, action: str, resolved_path: str) -> bool:
+        return (action, resolved_path) in self._paths
 
     def clear(self) -> None:
-        """清空内存规则，不删除磁盘文件。"""
-        self.rules.clear()
-        self._compiled.clear()
-        self._created.clear()
+        self._commands.clear()
+        self._paths.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -588,7 +296,7 @@ class ToolPolicyEvaluator:
         self,
         mode: str = "default",
         workspace: Path | str | None = None,
-        memory: ApprovalMemory | None = None,
+        memory: SessionApprovals | None = None,
         workspace_dir: Path | str | None = None,
     ) -> None:
         self.mode = mode.lower()
@@ -596,7 +304,7 @@ class ToolPolicyEvaluator:
         self.workspace = (
             Path(ws).expanduser().resolve() if ws is not None else Path.cwd().resolve()
         )
-        self.memory = memory if memory is not None else ApprovalMemory()
+        self.memory = memory if memory is not None else SessionApprovals()
 
     def is_safety_floor_command(self, command: str) -> bool:
         cmd = command.strip()
@@ -618,7 +326,6 @@ class ToolPolicyEvaluator:
         """核心统一评估函数。"""
         segments: list[str] | None = None
         unquoted: list[str] | None = None
-        canonical: list[str] | None = None
         # 1. Safety Floor 底线检查（任何模式绝对拒绝）
         if tool_name == "run_shell":
             if self.is_safety_floor_command(resource) or self.is_sensitive_command(resource):
@@ -628,7 +335,6 @@ class ToolPolicyEvaluator:
                 try:
                     words = [shlex.split(segment) for segment in segments]
                     unquoted = [" ".join(items) for items in words]
-                    canonical = [shlex.join(items) for items in words]
                 except ValueError:
                     pass
                 candidates = (*segments, *(unquoted or ()))
@@ -642,13 +348,6 @@ class ToolPolicyEvaluator:
             if not resolved.is_absolute():
                 resolved = self.workspace / resolved
             resolved = resolved.resolve()
-            stores = [Path.home() / ".palbot" / "permissions"]
-            if self.memory.store_dir is not None:
-                stores.append(self.memory.store_dir)
-            if tool_name in ("write_file", "edit_file") and any(
-                resolved.is_relative_to(store.resolve()) for store in stores
-            ):
-                return PermissionEffect.DENY
             if is_sensitive_path(resolved):
                 return PermissionEffect.DENY
 
@@ -656,26 +355,24 @@ class ToolPolicyEvaluator:
         if self.mode == "turbo":
             return PermissionEffect.ALLOW
 
-        # 3. 安全底线之后按每个命令段判断已有授权。
+        # 3. 基础拒绝仍优先，精确授权只覆盖需要询问的操作。
         if tool_name == "run_shell":
-            if not segments or unquoted is None or canonical is None:
-                return PermissionEffect.ASK
-            base = _COMPILED_MANUAL_RULES if self.mode == "manual" else _COMPILED_SHELL_RULES
-            saved = self.memory.compiled_for("run_shell")
-            for raw, normalized, original_words in zip(segments, unquoted, canonical, strict=True):
-                effects = (evaluate_rules(raw, base), evaluate_rules(normalized, base))
-                if PermissionEffect.DENY in effects:
-                    return PermissionEffect.DENY
-                if evaluate_rules(original_words, saved) == PermissionEffect.ALLOW:
-                    continue
-                if any(effect != PermissionEffect.ALLOW for effect in effects):
-                    return PermissionEffect.ASK
-            return PermissionEffect.ALLOW
+            all_allowed = False
+            if segments and unquoted is not None:
+                base = _COMPILED_MANUAL_RULES if self.mode == "manual" else _COMPILED_SHELL_RULES
+                all_allowed = True
+                for raw, normalized in zip(segments, unquoted, strict=True):
+                    effects = (evaluate_rules(raw, base), evaluate_rules(normalized, base))
+                    if PermissionEffect.DENY in effects:
+                        return PermissionEffect.DENY
+                    if PermissionEffect.ASK in effects:
+                        all_allowed = False
+            if all_allowed or self.memory.is_command_allowed(resource):
+                return PermissionEffect.ALLOW
 
         if tool_name in ("read_file", "write_file", "edit_file"):
-            if self.mode != "manual":
-                return PermissionEffect.ALLOW
             action = "read" if tool_name == "read_file" else "edit"
-            return evaluate_rules(str(resolved), self.memory.compiled_for(action))
+            if self.mode != "manual" or self.memory.is_path_allowed(action, str(resolved)):
+                return PermissionEffect.ALLOW
 
         return PermissionEffect.ASK
