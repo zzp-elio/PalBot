@@ -50,6 +50,8 @@
 - [task-034](docs/tasks/task-034.md) | done | Seatbelt 沙箱按 nanobot 重写（本土化：~/.palbot 屏蔽、工具链只读路径可配置、内核拒读敏感文件）
 - [task-035](docs/tasks/task-035.md) | done | default 模式 Shell 审批：参考 OpenCode 逐段判断、危险参数审批、弹窗原样显示
 - [task-036](docs/tasks/task-036.md) | done | 「记住」按 OpenCode 重做：按项目持久化、逐段查记忆、弹窗显示将记住的规则
+- [task-037](docs/tasks/task-037.md) | todo | TUI 卡片不再把外部文本当 markup 解析（修复 MarkupError 崩溃）
+- [task-038](docs/tasks/task-038.md) | todo | 「记住」改为只记完整命令、仅本会话有效；敏感路径不分大小写
 
 ## 路线图（尚未建卡）
 
