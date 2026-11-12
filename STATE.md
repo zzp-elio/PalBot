@@ -65,9 +65,9 @@
 - 调研并实现：任务系统，能感知多个任务及其进展
 - 调研并实现：agent team / 子 agent，但是我觉得什么事情应该直接交给当前正在跟我对话的这个“主”Agent，什么事情应该使用agent team，这个是一个应该讨论的事情，要不要设计为Agentic的形式让Agent自己判断？
 - 权限相关的后续事项见 [task-042](docs/tasks/task-042.md)
-- 调研并实现：记忆系统
+- 调研并实现：记忆系统（参考备忘见 [agent-memory-references](docs/research/agent-memory-references.md)）
 - 调研并实现：Skills
-- 调研并实现：上下文压缩
+- 调研并实现：上下文压缩（与长期记忆分开；参考备忘同上）
 - 调研并实现：定时任务
 - 调研并实现：聊天渠道和TUI接入（如 Telegram、weixin、qq），并且实现多槽渲染不同的item流
 - 调研并实现：崩溃恢复（进程级；会话层的未配对调用修复与逐条落盘已由 005/007 完成）
