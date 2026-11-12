@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import mimetypes
 import os
 import shutil
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MEDIA_DIR = Path.home() / ".palbot" / "media"
 INLINE_IMAGE_BYTE_BUDGET = 1_000_000  # 1MB 软上限（参考 nanobot 与 letta-code）
@@ -223,7 +226,7 @@ class MediaStore:
                     if detected_mime == "image/jpeg" and ext not in (".jpg", ".jpeg"):
                         ext = ".jpg"
             except Exception:
-                pass
+                logger.debug("event=media.dimensions_failed", exc_info=True)
 
         if is_audio and ext in (".wav", ".mp3"):
             if ext == ".wav":
@@ -310,6 +313,7 @@ class MediaStore:
                 compressed = out.getvalue()
                 return compressed, "image/jpeg"
         except Exception:
+            logger.debug("event=media.compress_failed", exc_info=True)
             return data, "image/jpeg"
 
 
@@ -405,6 +409,7 @@ def create_multimodal_message(
             import shlex
             tokens = shlex.split(stripped)
         except Exception:
+            logger.debug("event=media.parse_fallback", exc_info=True)
             tokens = stripped.split()
 
         if tokens:

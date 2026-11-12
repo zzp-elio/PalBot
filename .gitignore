@@ -6,7 +6,8 @@ __pycache__/
 .cache/
 /Library/
 .env
-.palbot/          # 本地运行时数据（预留）
+# 本地运行时数据
+.palbot/
 dist/
 build/
 *.egg-info/

@@ -1,20 +1,25 @@
 """最小 agent loop（OpenAI Responses API）：调模型 → 有工具调用就执行 → 结果追加回去 → 再调模型。"""
 
 import json
+import logging
 import time
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import openai
 
 from palbot.config import available_dotenv_names
+from palbot.logs import base_url_host, event, tool_context, turn_context
 from palbot.media import create_multimodal_message
 from palbot.stream import TurnAssembler
 from palbot.tools import TOOL_HANDLERS, TOOLS, redact_shell_output, truncate
 from palbot.turn_control import TurnControl, TurnInterrupted
 from palbot.wire import build_input, make_stale_marker
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = "你是 PalBot，一个在本地运行的个人秘书。回答简洁，必要时使用工具。"
 MAX_ROUNDS = 20  # 防止模型无限调工具
@@ -39,6 +44,79 @@ class StreamFailedError(StreamIncompleteError):
             title = "上游模型响应流失败"
         details = " / ".join(part for part in (kind, code, message) if part)
         super().__init__(f"{title}：{details}")
+
+
+@dataclass
+class RequestHistory:
+    """本次入口运行中，上次成功接收响应和之后的中断。"""
+
+    last_success: float | None = None
+    interrupted: bool = False
+
+
+@dataclass
+class _TurnStats:
+    rounds: int = 0
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    phase: str = "request"
+    outcome: str = "error"
+
+
+@contextmanager
+def _record_turn(model: str, history: RequestHistory) -> Iterator[_TurnStats]:
+    with turn_context():
+        stats = _TurnStats()
+        started = time.monotonic()
+        event(logger, "turn.start", model=model)
+        try:
+            yield stats
+        except (KeyboardInterrupt, TurnInterrupted):
+            stats.outcome = "interrupted"
+            history.interrupted = True
+            event(logger, "turn.interrupt", phase=stats.phase,
+                  elapsed_ms=round((time.monotonic() - started) * 1000))
+            raise
+        except StreamIncompleteError as e:
+            stats.outcome = "stream_failed"
+            event(
+                logger, "stream.failed", level=logging.WARNING, exc_info=True, stack_only=True,
+                kind=getattr(e, "kind", "incomplete"), code=getattr(e, "code", None) or "",
+                error_type=type(e).__name__,
+            )
+            raise
+        except openai.APIError as e:
+            event(
+                logger, "api.error", level=logging.WARNING, exc_info=True, stack_only=True,
+                error_type=type(e).__name__, phase=stats.phase,
+                status=getattr(e, "status_code", None), code=getattr(e, "code", None) or "",
+                request_id=getattr(e, "request_id", None) or "",
+            )
+            raise
+        except Exception as e:
+            event(logger, "turn.error", level=logging.ERROR, exc_info=True,
+                  stack_only=True, error_type=type(e).__name__, phase=stats.phase)
+            raise
+        finally:
+            event(
+                logger, "turn.end", outcome=stats.outcome, rounds=stats.rounds,
+                elapsed_ms=round((time.monotonic() - started) * 1000),
+                input_tokens=stats.input_tokens, cached_tokens=stats.cached_tokens,
+            )
+
+
+def _tool_log_fields(name: str, args: Any) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        return {}
+    fields = {}
+    preview_key = {"run_shell": "command", "read_file": "path",
+                   "write_file": "path", "edit_file": "path"}.get(name)
+    if preview_key is not None and isinstance(args.get(preview_key), str):
+        fields["preview"] = args[preview_key]
+    for key in ("content", "old_text", "new_text"):
+        if isinstance(args.get(key), str):
+            fields[f"{key}_chars"] = len(args[key])
+    return fields
 
 
 def interrupted_output(started: bool, elapsed: float | None) -> str:
@@ -69,28 +147,43 @@ def run_tool(
     session_path: Path | None = None,
 ) -> Any:
     """执行一个 function_call；任何错误都变成文本交还给模型，让它自己调整。"""
-    handler = TOOL_HANDLERS.get(item.name)
-    if handler is None:
-        return f"错误：未知工具 {item.name}"
-    try:
-        args = json.loads(item.arguments or "{}")
-        if control is not None:
-            control.raise_if_cancelled()
-        if item.name == "run_shell":
-            res = handler(
-                **args, control=control, dotenv_data=dotenv_data,
-                sandbox_read_paths=sandbox_read_paths, session_path=session_path,
+    with tool_context(getattr(item, "call_id", "")):
+        started = time.monotonic()
+        handler = TOOL_HANDLERS.get(item.name)
+        fields: dict[str, Any] = {"tool": item.name}
+        if handler is None:
+            event(logger, "tool.error", level=logging.WARNING, outcome="unknown_tool", **fields)
+            return f"错误：未知工具 {item.name}"
+        try:
+            args = json.loads(item.arguments or "{}")
+            fields.update(_tool_log_fields(item.name, args))
+            if control is not None:
+                control.raise_if_cancelled()
+            if item.name == "run_shell":
+                res = handler(
+                    **args, control=control, dotenv_data=dotenv_data,
+                    sandbox_read_paths=sandbox_read_paths, session_path=session_path,
+                )
+            else:
+                res = handler(**args)
+                event(
+                    logger, "tool.done", outcome="ok", **fields,
+                    elapsed_ms=round((time.monotonic() - started) * 1000),
+                    output_chars=len(res) if isinstance(res, str) else None,
+                )
+            return truncate(res) if isinstance(res, str) else res
+        except TurnInterrupted:
+            raise
+        except Exception as e:
+            event(
+                logger, "tool.error", level=logging.WARNING, exc_info=True,
+                error_type=type(e).__name__, outcome="error", **fields,
+                elapsed_ms=round((time.monotonic() - started) * 1000),
             )
-        else:
-            res = handler(**args)
-        if isinstance(res, str):
-            return truncate(res)
-        return res
-    except TurnInterrupted:
-        raise
-    except Exception as e:
-        message = f"错误：{type(e).__name__}: {e}"
-        return redact_shell_output(message, dotenv_data) if item.name == "run_shell" else message
+            message = f"错误：{type(e).__name__}: {e}"
+            if item.name == "run_shell":
+                return redact_shell_output(message, dotenv_data)
+            return message
 
 
 def _save_interrupted_messages(
@@ -119,6 +212,54 @@ def _save_interrupted_calls(
         on_item(output)
 
 
+def _read_stream(
+    stream: Any, assembler: TurnAssembler, control: TurnControl | None,
+    history: list[dict], on_item: Callable[[dict], None],
+) -> None:
+    """消费并结算一条响应流，保留原有中断和落盘顺序。"""
+    try:
+        if control is not None:
+            control.bind_stream(stream)
+            control.raise_if_cancelled()
+        for stream_event in stream:
+            if control is not None:
+                control.raise_if_cancelled()
+            assembler.feed(stream_event)
+            if assembler.completed or assembler.failure is not None:
+                break
+        if control is not None:
+            control.raise_if_cancelled()
+    except (KeyboardInterrupt, TurnInterrupted):
+        _save_interrupted_messages(assembler, history, on_item)
+        raise
+    except Exception as e:
+        if control is not None and control.cancelled:
+            _save_interrupted_messages(assembler, history, on_item)
+            raise TurnInterrupted() from e
+        if isinstance(e, openai.APIError):
+            _save_interrupted_messages(assembler, history, on_item)
+        raise
+    finally:
+        if control is not None:
+            control.unbind_stream(stream)
+        # 提前遇到终止事件时不再读取后续数据，需及时释放 SDK 的网络连接。
+        close_stream = getattr(stream, "close", None)
+        if callable(close_stream):
+            # 清理失败不应覆盖流本身的成功结果、中断或错误。
+            try:
+                close_stream()
+            except Exception:
+                event(logger, "stream.close_failed", level=logging.DEBUG,
+                      exc_info=True, stack_only=True)
+
+    if not assembler.completed:
+        _save_interrupted_messages(assembler, history, on_item)
+        if assembler.failure is not None:
+            failure = assembler.failure
+            raise StreamFailedError(failure.kind, failure.code, failure.message)
+        raise StreamIncompleteError("流未收到 response.completed 就结束")
+
+
 def agent_loop(
     client,
     model: str,
@@ -136,6 +277,8 @@ def agent_loop(
     dotenv_data: Mapping[str, str | None] | None = None,
     sandbox_read_paths: tuple[str, ...] = (),
     session_path: Path | None = None,
+    request_history: RequestHistory | None = None,
+    on_tool_call: Callable[[str, str], None] | None = None,
 ) -> str:
     """跑完一个回合，直接往 history 里追加；返回模型最后的文字回复。
 
@@ -156,169 +299,172 @@ def agent_loop(
     为什么注入 drain_steer 且不设默认值：
     agent.py 不必知道插话输入来自终端还是外部通道；不设默认值防止调用方漏传导致插话被忽略。
     """
-    last_text = ""
-    for _ in range(MAX_ROUNDS):
-        if control is not None:
-            control.raise_if_cancelled()
-        create_kwargs = {
-            "model": model,
-            "instructions": build_system_prompt(dotenv_data),
-            "input": build_input(history),
-            "tools": TOOLS,
-            "store": False,
-            "stream": True,
-            "prompt_cache_key": cache_key,
-            "include": ["reasoning.encrypted_content"],
-            "reasoning": {"summary": "auto"},
-        }
-        try:
+    requests = request_history if request_history is not None else RequestHistory()
+    with _record_turn(model, requests) as turn:
+        last_text = ""
+        for _ in range(MAX_ROUNDS):
+            turn.phase = "request"
+            if control is not None:
+                control.raise_if_cancelled()
+            turn.rounds += 1
+            create_kwargs = {
+                "model": model,
+                "instructions": build_system_prompt(dotenv_data),
+                "input": build_input(history),
+                "tools": TOOLS,
+                "store": False,
+                "stream": True,
+                "prompt_cache_key": cache_key,
+                "include": ["reasoning.encrypted_content"],
+                "reasoning": {"summary": "auto"},
+            }
+            stale_fields: dict[str, Any] | None = None
+            retry_outcome = "failed"
             try:
-                stream = client.responses.create(**create_kwargs)
-            except openai.BadRequestError as e:
-                if control is not None:
-                    control.raise_if_cancelled()
-                if getattr(e, "code", None) == "invalid_encrypted_content":
-                    # 追加标记保留作废状态；仅重试一次以避免掩盖真实错误。
-                    stale_marker = make_stale_marker()
-                    history.append(stale_marker)
-                    on_item(stale_marker)
-                    create_kwargs["input"] = build_input(history)
-                    stream = client.responses.create(**create_kwargs)
-                else:
+                try:
+                    try:
+                        stream = client.responses.create(**create_kwargs)
+                    except openai.BadRequestError as e:
+                        if control is not None:
+                            control.raise_if_cancelled()
+                        if getattr(e, "code", None) == "invalid_encrypted_content":
+                            last = requests.last_success
+                            age = None if last is None else time.monotonic() - last
+                            base_url = getattr(client, "base_url", "")
+                            returned = create_kwargs["input"]
+                            stale_fields = {
+                                "model": model, "host": base_url_host(base_url),
+                                "reasoning_count": sum(
+                                    item.get("type") == "reasoning" for item in returned
+                                ),
+                                "since_success_ms": "unknown" if age is None else round(age * 1000),
+                                "interrupted_since_success": (
+                                    "unknown" if last is None else requests.interrupted
+                                ),
+                                "request_id": getattr(e, "request_id", None) or "",
+                            }
+                            # 追加标记保留作废状态；仅重试一次以避免掩盖真实错误。
+                            stale_marker = make_stale_marker()
+                            history.append(stale_marker)
+                            on_item(stale_marker)
+                            create_kwargs["input"] = build_input(history)
+                            stream = client.responses.create(**create_kwargs)
+                        else:
+                            raise
+                except Exception as e:
+                    if control is not None and control.cancelled:
+                        raise TurnInterrupted() from e
                     raise
-        except Exception as e:
-            if control is not None and control.cancelled:
-                raise TurnInterrupted() from e
-            raise
 
-        assembler = TurnAssembler(
-            on_delta=on_delta,
-            on_text=on_text,
-            on_reasoning_delta=on_reasoning_delta,
-            on_reasoning_done=on_reasoning_done,
-            on_reasoning_summary=(
-                None
-                if on_reasoning_delta is not None
-                else lambda s: print(f"  [思考] {s}")
-            ),
-        )
-        try:
-            if control is not None:
-                control.bind_stream(stream)
-                control.raise_if_cancelled()
-            for event in stream:
-                if control is not None:
-                    control.raise_if_cancelled()
-                assembler.feed(event)
-                if assembler.completed or assembler.failure is not None:
-                    break
-            if control is not None:
-                control.raise_if_cancelled()
-        except (KeyboardInterrupt, TurnInterrupted):
-            _save_interrupted_messages(assembler, history, on_item)
-            raise
-        except Exception as e:
-            if control is not None and control.cancelled:
-                _save_interrupted_messages(assembler, history, on_item)
-                raise TurnInterrupted() from e
-            if isinstance(e, openai.APIError):
-                _save_interrupted_messages(assembler, history, on_item)
-            raise
-        finally:
-            if control is not None:
-                control.unbind_stream(stream)
-            # 提前遇到终止事件时不再读取后续数据，需及时释放 SDK 的网络连接。
-            close_stream = getattr(stream, "close", None)
-            if callable(close_stream):
-                # 清理失败不应覆盖流本身的成功结果、中断或错误。
-                with suppress(Exception):
-                    close_stream()
+                turn.phase = "stream"
+                assembler = TurnAssembler(
+                    on_delta=on_delta,
+                    on_text=on_text,
+                    on_reasoning_delta=on_reasoning_delta,
+                    on_reasoning_done=on_reasoning_done,
+                    on_reasoning_summary=(
+                        None
+                        if on_reasoning_delta is not None
+                        else lambda s: print(f"  [思考] {s}")
+                    ),
+                )
+                _read_stream(stream, assembler, control, history, on_item)
 
-        if not assembler.completed:
-            _save_interrupted_messages(assembler, history, on_item)
-            if assembler.failure is not None:
-                failure = assembler.failure
-                raise StreamFailedError(failure.kind, failure.code, failure.message)
-            raise StreamIncompleteError("流未收到 response.completed 就结束")
+                retry_outcome = "completed"
+                requests.last_success = time.monotonic()
+                requests.interrupted = False
+            except (KeyboardInterrupt, TurnInterrupted):
+                retry_outcome = "interrupted"
+                raise
+            finally:
+                if stale_fields is not None:
+                    event(logger, "reasoning.stale", level=logging.WARNING,
+                          retry_outcome=retry_outcome, **stale_fields)
 
-        if on_usage is not None:
-            on_usage(assembler.usage_cached_tokens, assembler.usage_input_tokens)
-        else:
-            hit = f"{assembler.usage_cached_tokens}/{assembler.usage_input_tokens}"
-            print(f"  [缓存] 命中 {hit} tokens")
+            turn.cached_tokens += assembler.usage_cached_tokens
+            turn.input_tokens += assembler.usage_input_tokens
+            if on_usage is not None:
+                on_usage(assembler.usage_cached_tokens, assembler.usage_input_tokens)
+            else:
+                hit = f"{assembler.usage_cached_tokens}/{assembler.usage_input_tokens}"
+                print(f"  [缓存] 命中 {hit} tokens")
 
-        # 回合级原子落盘：流成功完成，整轮 items 一次性写入
-        for item in assembler.done_items:
-            history.append(item)
-            on_item(item)
+            # 回合级原子落盘：流成功完成，整轮 items 一次性写入
+            for item in assembler.done_items:
+                history.append(item)
+                on_item(item)
 
-        if assembler.last_text:
-            last_text = assembler.last_text
+            if assembler.last_text:
+                last_text = assembler.last_text
 
-        calls = assembler.calls
+            calls = assembler.calls
 
-        # 为什么不边收边执行：边收边执行若流异常中断会导致不可撤销的文件改动或命令副作用；
-        # 先完整收完整条回复确保成功，再按序执行工具，逻辑简单鲁棒。
-        # 为什么最终回答之后不取插话：
-        # 没有工具调用说明本回合已结束，插话留在队列中作为下一回合用户输入。
-        if not calls:
-            return last_text
+            # 为什么不边收边执行：边收边执行若流异常中断会导致不可撤销的文件改动或命令副作用；
+            # 先完整收完整条回复确保成功，再按序执行工具，逻辑简单鲁棒。
+            # 为什么最终回答之后不取插话：
+            # 没有工具调用说明本回合已结束，插话留在队列中作为下一回合用户输入。
+            if not calls:
+                turn.outcome = "completed"
+                return last_text
 
-        # 顺序执行工具，并处理执行中 Ctrl+C
-        current_idx = 0
-        call_start_time: float | None = None
-        try:
-            for i, call in enumerate(calls):
-                current_idx = i
-                call_start_time = None
-                if control is not None:
-                    control.raise_if_cancelled()
-                print(f"  [工具] {call.name} {call.arguments}")
-                call_start_time = time.monotonic()
-                if dotenv_data or sandbox_read_paths or session_path is not None:
-                    tool_output = run_tool(
-                        call, control, dotenv_data=dotenv_data,
-                        sandbox_read_paths=sandbox_read_paths, session_path=session_path,
-                    )
-                elif control is not None:
-                    tool_output = run_tool(call, control)
-                else:
-                    tool_output = run_tool(call)
-                output_item = {
-                    "type": "function_call_output",
-                    "call_id": call.call_id,
-                    "output": tool_output,
-                }
-                history.append(output_item)
-                on_item(output_item)
-                current_idx = i + 1
-                call_start_time = None
-                if control is not None:
-                    control.raise_if_cancelled()
-        except (KeyboardInterrupt, TurnInterrupted) as e:
-            started = (
-                e.started if isinstance(e, TurnInterrupted) else call_start_time is not None
-            )
-            elapsed = e.elapsed if isinstance(e, TurnInterrupted) else None
-            if elapsed is None and call_start_time is not None:
-                elapsed = time.monotonic() - call_start_time
-            _save_interrupted_calls(calls, current_idx, started, elapsed, history, on_item)
-            raise
+            # 顺序执行工具，并处理执行中 Ctrl+C
+            turn.phase = "tool"
+            current_idx = 0
+            call_start_time: float | None = None
+            try:
+                for i, call in enumerate(calls):
+                    current_idx = i
+                    call_start_time = None
+                    if control is not None:
+                        control.raise_if_cancelled()
+                    if on_tool_call is not None:
+                        on_tool_call(call.name, call.arguments)
+                    call_start_time = time.monotonic()
+                    if dotenv_data or sandbox_read_paths or session_path is not None:
+                        tool_output = run_tool(
+                            call, control, dotenv_data=dotenv_data,
+                            sandbox_read_paths=sandbox_read_paths, session_path=session_path,
+                        )
+                    elif control is not None:
+                        tool_output = run_tool(call, control)
+                    else:
+                        tool_output = run_tool(call)
+                    output_item = {
+                        "type": "function_call_output",
+                        "call_id": call.call_id,
+                        "output": tool_output,
+                    }
+                    history.append(output_item)
+                    on_item(output_item)
+                    current_idx = i + 1
+                    call_start_time = None
+                    if control is not None:
+                        control.raise_if_cancelled()
+            except (KeyboardInterrupt, TurnInterrupted) as e:
+                started = (
+                    e.started if isinstance(e, TurnInterrupted) else call_start_time is not None
+                )
+                elapsed = e.elapsed if isinstance(e, TurnInterrupted) else None
+                if elapsed is None and call_start_time is not None:
+                    elapsed = time.monotonic() - call_start_time
+                _save_interrupted_calls(calls, current_idx, started, elapsed, history, on_item)
+                raise
 
-        # 为什么在这一轮工具结果都追加完之后插，并将多条排队插话原子合并：
-        # 1. 工具调用与结果之间不能插别的消息，避免破坏调用配对；等这批工具结果全部落盘后插入；
-        # 2. 借鉴 Pi 与 Nanobot：若排队中有多条插话（如用户连续敲回车发了多条短消息），
-        #    用换行 '\n' 原子合并为单条规范 user 消息，保证对话轮次严格交替，
-        #    并让模型在统一的注意力上下文中理解完整诉求，避免连续多个 role: user 导致碎片化。
-        steer_texts = [text for text in drain_steer() if text]
-        if steer_texts:
-            user_msg = {"role": "user", "content": "\n".join(steer_texts)}
-            history.append(user_msg)
-            on_item(user_msg)
+            # 为什么在这一轮工具结果都追加完之后插，并将多条排队插话原子合并：
+            # 1. 工具调用与结果之间不能插别的消息，避免破坏调用配对；等这批工具结果全部落盘后插入；
+            # 2. 借鉴 Pi 与 Nanobot：若排队中有多条插话（如用户连续敲回车发了多条短消息），
+            #    用换行 '\n' 原子合并为单条规范 user 消息，保证对话轮次严格交替，
+            #    并让模型在统一的注意力上下文中理解完整诉求，避免连续多个 role: user 导致碎片化。
+            steer_texts = [text for text in drain_steer() if text]
+            if steer_texts:
+                user_msg = {"role": "user", "content": "\n".join(steer_texts)}
+                history.append(user_msg)
+                on_item(user_msg)
 
-    limit_notice = "（已达到工具调用轮数上限，本回合停止）"
-    on_text(limit_notice, None)
-    return limit_notice
+        limit_notice = "（已达到工具调用轮数上限，本回合停止）"
+        on_text(limit_notice, None)
+        turn.outcome = "max_rounds"
+        return limit_notice
 
 
 def step(

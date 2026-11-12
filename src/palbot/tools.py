@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import signal
@@ -17,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from palbot.logs import event
 from palbot.media import DEFAULT_MEDIA_DIR
 from palbot.sandbox import is_seatbelt_available, wrap_seatbelt
 from palbot.security import (
@@ -25,6 +27,8 @@ from palbot.security import (
     ToolPolicyEvaluator,
 )
 from palbot.turn_control import TurnControl, TurnInterrupted
+
+logger = logging.getLogger(__name__)
 
 MAX_OUTPUT_CHARS = 10_000  # 工具输出太长会撑爆上下文，超过就截断
 SHELL_TIMEOUT = 30  # 秒
@@ -87,7 +91,10 @@ def get_workspace() -> Path:
 def set_permission_mode(mode: str) -> None:
     """设置权限模式：manual | default | turbo。"""
     global _PERMISSION_MODE
-    _PERMISSION_MODE = mode.lower()
+    new_mode = mode.lower()
+    if _PERMISSION_MODE != new_mode:
+        event(logger, "mode.change", before=_PERMISSION_MODE, after=new_mode)
+    _PERMISSION_MODE = new_mode
 
 
 def get_permission_mode() -> str:
@@ -97,6 +104,8 @@ def get_permission_mode() -> str:
 def set_sandbox_terminal(enabled: bool) -> None:
     """设置是否开启终端 macOS Seatbelt 物理沙箱。"""
     global _SANDBOX_TERMINAL
+    if _SANDBOX_TERMINAL != enabled:
+        event(logger, "sandbox.change", before=_SANDBOX_TERMINAL, after=enabled)
     _SANDBOX_TERMINAL = enabled
 
 
@@ -118,12 +127,24 @@ def get_approval_handler() -> Callable[[ApprovalRequest], ApprovalDecision] | No
     return _APPROVAL_HANDLER
 
 
+def _log_permission(tool: str, decision: PermissionEffect, choice: str = "-") -> None:
+    event(
+        logger, "perm.decision", tool=tool, decision=decision, choice=choice, mode=_PERMISSION_MODE,
+    )
+
+
 def _ask_approval(request: ApprovalRequest) -> None:
     handler = get_approval_handler()
     if handler is None:
+        _log_permission(request.tool, PermissionEffect.ASK, "unavailable")
         raise ToolPermissionError("权限拦截：操作需要用户审批，当前处于未授权状态")
     memory = get_approval_memory()
-    decision = handler(request)
+    try:
+        decision = handler(request)
+    except (TurnInterrupted, KeyboardInterrupt):
+        _log_permission(request.tool, PermissionEffect.ASK, "interrupted")
+        raise
+    _log_permission(request.tool, PermissionEffect.ASK, decision)
     if decision == "once":
         return
     if decision == "session":
@@ -162,6 +183,8 @@ def safe_path(
         memory=_APPROVAL_MEMORY,
     )
     verdict = evaluator.evaluate(action, str(resolved))
+    if verdict != PermissionEffect.ASK:
+        _log_permission(action, verdict)
 
     if verdict == PermissionEffect.DENY:
         raise ToolPermissionError(f"权限拒绝：禁止访问敏感凭证或受保护文件：{resolved.name}")
@@ -170,6 +193,8 @@ def safe_path(
 
     # 第二层：物理/内核沙箱屏障（第一层通过后，若沙箱开启则严格限制在工作区内）
     if is_sandbox_terminal_enabled() and not resolved.is_relative_to(workdir):
+        event(logger, "perm.decision", tool=action, decision="deny", mode=_PERMISSION_MODE,
+              choice="-", reason="outside_workspace")
         raise ToolPermissionError(f"沙箱拦截：物理沙箱已开启，禁止访问工作区外部路径：{resolved}")
 
     return resolved
@@ -334,6 +359,8 @@ def check_command_safety(command: str) -> None:
         mode=_PERMISSION_MODE, workspace=get_workspace(), memory=_APPROVAL_MEMORY,
     )
     verdict = evaluator.evaluate("run_shell", command)
+    if verdict != PermissionEffect.ASK:
+        _log_permission("run_shell", verdict)
 
     if verdict == PermissionEffect.DENY:
         raise ToolPermissionError("权限拒绝：检测到危险命令或敏感文件访问，已被安全拦截")
@@ -369,10 +396,24 @@ def run_shell(
     sandbox_read_paths: tuple[str, ...] = (),
     session_path: Path | None = None,
 ) -> str:
+    call_started_at = time.monotonic()
+    sandboxed = False
+    command_env: dict[str, str] | None = None
+
+    def finish(result: str, outcome: str, exit_code: int | None = None) -> str:
+        result = redact_shell_output(result, dotenv_data, env=command_env)
+        event(
+            logger, "tool.done", tool="run_shell", preview=command, outcome=outcome,
+            elapsed_ms=round((time.monotonic() - call_started_at) * 1000),
+            output_chars=len(result), sandboxed=sandboxed, exit_code=exit_code,
+            timed_out=outcome == "timeout", denied=outcome == "denied",
+        )
+        return result
+
     try:
         check_command_safety(command)
     except ToolPermissionError as e:
-        return redact_shell_output(str(e), dotenv_data)
+        return finish(str(e), "denied")
 
     if control is not None:
         control.raise_if_cancelled()
@@ -380,7 +421,10 @@ def run_shell(
     workdir = get_workspace()
     command_env = os.environ.copy()
 
-    sandboxed = is_sandbox_terminal_enabled() and is_seatbelt_available()
+    sandbox_requested = is_sandbox_terminal_enabled()
+    sandboxed = sandbox_requested and is_seatbelt_available()
+    if sandbox_requested and not sandboxed:
+        event(logger, "sandbox.unavailable", level=logging.WARNING, tool="run_shell")
     if sandboxed:
         actual_session = session_path or Path(
             os.environ.get("PALBOT_SESSION_PATH", "~/.palbot/main.jsonl")
@@ -415,11 +459,12 @@ def run_shell(
             if remaining <= 0:
                 _stop_shell(process)
                 result = f"命令超时（{SHELL_TIMEOUT} 秒）：{command}"
-                return redact_shell_output(result, dotenv_data, env=command_env)
+                return finish(result, "timeout")
             try:
                 stdout, stderr = process.communicate(timeout=min(0.1, remaining))
                 result = f"exit_code: {process.returncode}\n{stdout}{stderr}"
-                return redact_shell_output(result, dotenv_data, env=command_env)
+                outcome = "ok" if process.returncode == 0 else "error"
+                return finish(result, outcome, process.returncode)
             except subprocess.TimeoutExpired:
                 continue
     except KeyboardInterrupt:

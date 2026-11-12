@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import queue
 import threading
@@ -31,9 +32,11 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
 from textual.worker import Worker, WorkerState
 
-from palbot.agent import StreamIncompleteError, agent_loop
+from palbot.agent import RequestHistory, StreamIncompleteError, agent_loop
 from palbot.config import available_dotenv_names, load_config, load_environment
 from palbot.input import drain_queue_steer, drain_queued_inputs
+from palbot.logs import app_logging, setup_logging
+from palbot.logs import event as log_event
 from palbot.media import (
     SUPPORTED_AUDIO_EXTS,
     SUPPORTED_MEDIA_EXTS,
@@ -64,6 +67,8 @@ except ImportError:  # pragma: no cover
     set_permission_mode = None
     set_sandbox_terminal = None
     set_workspace = None
+
+logger = logging.getLogger(__name__)
 
 TUI_CSS = """
 Screen {
@@ -383,6 +388,8 @@ class AssistantMessageCard(Static):
                 try:
                     self.update(Group(header, Markdown(self.text_buffer)))
                 except Exception:
+                    log_event(logger, "render.markdown_fallback", level=logging.DEBUG,
+                              exc_info=True, stack_only=True)
                     body = Text(self.text_buffer)
                     self.update(Text.assemble(header, body))
             else:
@@ -597,6 +604,7 @@ class PalBotApp(App):
         self.cache_key = cache_key
         self.dotenv_data = dict(dotenv_data or {})
         self.sandbox_read_paths = sandbox_read_paths
+        self.request_history = RequestHistory()
 
         self.input_queue: queue.Queue[str | None] = queue.Queue()
         self._turn_state = "idle"
@@ -766,6 +774,8 @@ class PalBotApp(App):
         try:
             tray = self.query_one("#attachment-tray", Horizontal)
         except Exception:
+            log_event(logger, "attachment.tray_unavailable", level=logging.DEBUG,
+                      exc_info=True, stack_only=True)
             return
         tray.remove_children()
         if not self.pending_attachments:
@@ -819,6 +829,8 @@ class PalBotApp(App):
                 )
                 return
         except Exception:
+            log_event(logger, "attachment.path_probe_failed", level=logging.DEBUG,
+                      exc_info=True, stack_only=True)
             pass
 
         # 1.1 多文件同时拖拽（Finder 一次性拖入多个媒体文件）
@@ -848,6 +860,8 @@ class PalBotApp(App):
                     )
                     return
         except Exception:
+            log_event(logger, "attachment.multi_path_probe_failed", level=logging.DEBUG,
+                      exc_info=True, stack_only=True)
             pass
 
         # 2. /image 或 /attach 命令（无附加提问时仅作为附件暂存）
@@ -1026,6 +1040,9 @@ class PalBotApp(App):
 
         # 1. 若当前 Agent 处于忙碌状态：将输入送入插话队列，界面立即渲染插话反馈
         if self.is_busy:
+            if attachments:
+                log_event(logger, "input.attachment_dropped", level=logging.WARNING,
+                          reason="interjection", count=len(attachments))
             interject_text = text if text else (" ".join(p.name for p in attachments))
             self.input_queue.put(interject_text)
             await scroll.mount(InterjectionCard(interject_text))
@@ -1051,6 +1068,9 @@ class PalBotApp(App):
             self._update_status_bar("[dim]● 输入有误 | 就绪[/dim]")
             return
         except Exception:
+            log_event(logger, "input.attachment_dropped", level=logging.WARNING,
+                      exc_info=True, stack_only=True, reason="assembly_error",
+                      count=len(attachments))
             user_item = {"role": "user", "content": text}
 
         self._turn_state = "running"
@@ -1126,6 +1146,7 @@ class PalBotApp(App):
                 dotenv_data=self.dotenv_data,
                 sandbox_read_paths=self.sandbox_read_paths,
                 session_path=self.session_path,
+                request_history=self.request_history,
             )
         except TurnInterrupted:
             self.call_from_thread(self._mount_notice, "已中断本回合。")
@@ -1153,6 +1174,8 @@ class PalBotApp(App):
             if scroll.scroll_y >= max(0, scroll.max_scroll_y - 3):
                 scroll.scroll_end(animate=False)
         except Exception:
+            log_event(logger, "render.scroll_unavailable", level=logging.DEBUG,
+                      exc_info=True, stack_only=True)
             pass
 
     def _handle_reasoning_delta(self, delta: str) -> None:
@@ -1244,6 +1267,8 @@ class PalBotApp(App):
                 self._update_status_bar("[dim]● 排队指令有误 | 就绪[/dim]")
                 return
             except Exception:
+                log_event(logger, "input.attachment_dropped", level=logging.WARNING,
+                          exc_info=True, stack_only=True, reason="queued_assembly_error")
                 user_item = {"role": "user", "content": combined}
             self.history.append(user_item)
             append_items(self.session_path, [user_item])
@@ -1304,6 +1329,7 @@ class PalBotApp(App):
 def main() -> None:
     """TUI 主入口。"""
     dotenv_data = load_environment()
+    setup_logging(dotenv_data)
     config = load_config()
     if set_workspace is not None:
         set_workspace(config.workspace_dir)
@@ -1326,7 +1352,8 @@ def main() -> None:
         dotenv_data=dotenv_data,
         sandbox_read_paths=config.sandbox_read_paths,
     )
-    app.run()
+    with app_logging(logger, "tui", config, session_path, len(history)):
+        app.run()
 
 
 if __name__ == "__main__":

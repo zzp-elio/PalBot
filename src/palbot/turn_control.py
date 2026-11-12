@@ -1,9 +1,11 @@
 """一次回合的协作式停止信号，不依赖具体界面。"""
 
+import logging
 import socket
 import threading
-from contextlib import suppress
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class TurnInterrupted(Exception):
@@ -28,13 +30,15 @@ def _interrupt_stream(stream: Any) -> None:
                 sock.shutdown(socket.SHUT_RDWR)
                 return
         except Exception:
-            pass
+            logger.debug("event=stream.shutdown_failed", exc_info=True)
 
     # 假流或其他不暴露 socket 的流可能自行支持跨线程关闭。
     close = getattr(stream, "close", None)
     if callable(close):
-        with suppress(Exception):
+        try:
             close()
+        except Exception:
+            logger.debug("event=stream.interrupt_close_failed", exc_info=True)
 
 
 class TurnControl:

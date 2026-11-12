@@ -1,0 +1,397 @@
+"""日志验收读取实际文件，模型调用使用假流。"""
+
+import asyncio
+import json
+import logging
+import re
+import stat
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx2
+import openai
+import pytest
+from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
+from textual.widgets import Input
+
+from palbot import cli, tools, tui
+from palbot.agent import RequestHistory, StreamFailedError, agent_loop, run_tool
+from palbot.config import load_environment
+from palbot.logs import setup_logging
+from palbot.sandbox import is_seatbelt_available
+from palbot.session import append_items
+from palbot.turn_control import TurnInterrupted
+
+logger = logging.getLogger(__name__)
+_USER_TEXT = "PALBOT_PRIVATE_USER_BODY"
+_ASSISTANT_TEXT = "PALBOT_PRIVATE_ASSISTANT_BODY"
+_FILE_TEXT = "PALBOT_PRIVATE_WRITE_BODY"
+_EDIT_TEXT = "PALBOT_PRIVATE_EDIT_BODY"
+_STDOUT = "PALBOT_PRIVATE_TOOL_STDOUT"
+
+
+@pytest.fixture
+def log_home(tmp_path, monkeypatch):
+    root = logging.getLogger()
+    handlers = root.handlers[:]
+    loggers = [root, *(logging.getLogger(name) for name in ("openai", "httpx", "httpcore"))]
+    levels = [log.level for log in loggers]
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in (
+        "PALBOT_API_KEY", "PALBOT_BASE_URL", "PALBOT_MODEL", "PALBOT_LOG_LEVEL", "LOG_FIXTURE_KEY",
+    ):
+        # 即使原本没有该变量，dotenv 加载后也能由 monkeypatch 还原。
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    for name, value in {
+        "PALBOT_WORKSPACE": str(tmp_path), "PALBOT_SESSION_PATH": str(tmp_path / "session.jsonl"),
+        "PALBOT_PERMISSION_MODE": "default", "PALBOT_SANDBOX_TERMINAL": "false",
+    }.items():
+        monkeypatch.setenv(name, value)
+    for name in ("_WORKSPACE", "_PERMISSION_MODE", "_SANDBOX_TERMINAL", "_APPROVAL_HANDLER",
+                 "_APPROVAL_MEMORY"):
+        monkeypatch.setattr(tools, name, getattr(tools, name))
+    tools.set_workspace(tmp_path)
+    tools.set_permission_mode("default")
+    tools.set_sandbox_terminal(False)
+    tools.set_approval_handler(None)
+    try:
+        yield tmp_path
+    finally:
+        for handler in root.handlers[:]:
+            if handler not in handlers:
+                root.removeHandler(handler)
+                handler.close()
+        for handler in handlers:
+            if handler not in root.handlers:
+                root.addHandler(handler)
+        for log, level in zip(loggers, levels, strict=True):
+            log.setLevel(level)
+
+
+def _dotenv(home: Path, **values: str):
+    path = home / ".env"
+    config = {
+        "PALBOT_API_KEY": "fake-api-key-for-logs",
+        "PALBOT_BASE_URL": "https://api.example.invalid/v1",
+        "PALBOT_MODEL": "fixture-model",
+        **values,
+    }
+    path.write_text("".join(f"{key}={value}\n" for key, value in config.items()), encoding="utf-8")
+    return lambda: load_environment(path)
+
+
+def _log_path(home: Path) -> Path:
+    return home / ".palbot" / "logs" / "palbot.log"
+
+
+def _done(item):
+    return SimpleNamespace(type="response.output_item.done", item=item)
+
+
+def _complete():
+    usage = SimpleNamespace(input_tokens=19, input_tokens_details=SimpleNamespace(cached_tokens=5))
+    return SimpleNamespace(type="response.completed", response=SimpleNamespace(usage=usage))
+
+
+def _tool(name, call_id, **args):
+    return ResponseFunctionToolCall(
+        type="function_call", call_id=call_id, name=name, arguments=json.dumps(args),
+    )
+
+
+def _reply():
+    return _done(ResponseOutputMessage(
+        id="msg", type="message", role="assistant", status="completed",
+        content=[{"type": "output_text", "text": _ASSISTANT_TEXT, "annotations": []}],
+    ))
+
+
+class _Client:
+    base_url = "https://api.example.invalid/v1"
+
+    def __init__(self, outputs):
+        self.responses = self
+        self.outputs = iter(outputs)
+
+    def create(self, **kwargs):
+        value = next(self.outputs)
+        if isinstance(value, Exception):
+            raise value
+        return iter(value)
+
+
+def test_tui_file_log_tracks_worker_turn_without_content(log_home, monkeypatch, capsys):
+    load = _dotenv(log_home)
+    monkeypatch.setattr(tui, "load_environment", load)
+    # 启动修复数量单独记录，启动事件不需要回合 ID。
+    append_items(log_home / "session.jsonl", [
+        _tool("read_file", "orphan", path="note.txt").model_dump(mode="json"),
+    ])
+    client = _Client([
+        [
+            _done(_tool("write_file", "write-1", path="note.txt", content=_FILE_TEXT)),
+            _done(_tool("edit_file", "edit-1", path="note.txt", old_text=_FILE_TEXT,
+                        new_text=_EDIT_TEXT)),
+            _done(_tool("run_shell", "shell-1", command="echo shell-output")),
+            _complete(),
+        ],
+        [_reply(), _complete()],
+    ])
+    monkeypatch.setattr(tui, "OpenAI", lambda **kwargs: client)
+
+    def run_in_test(app):
+        async def drive():
+            async with app.run_test() as pilot:
+                app.query_one("#prompt-input", Input).value = _USER_TEXT
+                await pilot.press("enter")
+                for _ in range(200):
+                    answered = any(item.get("role") == "assistant" for item in app.history)
+                    if not app.is_busy and answered:
+                        return
+                    await asyncio.sleep(0.01)
+                pytest.fail("TUI 回合未结束")
+        asyncio.run(drive())
+
+    monkeypatch.setattr(tui.PalBotApp, "run", run_in_test)
+    tui.main()
+
+    text = _log_path(log_home).read_text()
+    assert "turn=- palbot.tui: event=app.start" in text
+    assert "turn=- palbot.tui: event=app.exit" in text
+    assert "event=session.repair repaired_count=1" in text
+    assert "host=api.example.invalid" in text
+    assert "model=fixture-model" in text
+    worker_lines = [line for line in text.splitlines() if re.search(
+        r"event=(turn\.(start|end)|tool\.done|perm\.decision)\b", line,
+    )]
+    assert len(worker_lines) == 8
+    ids = {line.split("turn=", 1)[1].split()[0] for line in worker_lines}
+    assert len(ids) == 1 and "-" not in ids
+    assert "outcome=completed rounds=2" in text
+    assert "input_tokens=38 cached_tokens=10" in text
+    assert "tool=write_file preview=note.txt" in text and "call_id=write-1" in text
+    assert f"content_chars={len(_FILE_TEXT)}" in text
+    assert "tool=edit_file preview=note.txt" in text and "call_id=edit-1" in text
+    assert f"new_text_chars={len(_EDIT_TEXT)}" in text
+    assert (log_home / "note.txt").read_text() == _EDIT_TEXT
+    for body in (_USER_TEXT, _ASSISTANT_TEXT, _FILE_TEXT, _EDIT_TEXT):
+        assert body not in text
+    assert "[工具]" not in capsys.readouterr().out
+
+
+def test_cli_keeps_tool_prompt_without_logging_stdout(log_home, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "load_environment", _dotenv(log_home))
+    monkeypatch.setattr(cli, "input_reader", lambda q: (q.put(_USER_TEXT), q.put(None)))
+    # 预览中只有命令，stdout 内容来自文件而非命令的字面参数。
+    (log_home / "output.txt").write_text(_STDOUT)
+    client = _Client([
+        [_done(_tool("run_shell", "cli-shell", command="cat output.txt")), _complete()],
+        [_reply(), _complete()],
+    ])
+    monkeypatch.setattr(cli, "OpenAI", lambda **kwargs: client)
+    cli.main()
+    text = _log_path(log_home).read_text()
+    assert "event=app.start ui=cli" in text and "event=app.exit ui=cli" in text
+    assert "tool=run_shell" in text and "call_id=cli-shell" in text
+    assert _STDOUT not in text
+    assert "[工具] run_shell" in capsys.readouterr().out
+
+
+def test_preview_and_exception_redact_before_truncation(log_home, monkeypatch):
+    secret = "known-fixture-credential-23456789"
+    setup_logging(_dotenv(log_home, LOG_FIXTURE_KEY=secret)())
+    sk = "sk-xxxxxxxxxxxx"
+    bearer = "Bearer abc"
+
+    def fail(path):
+        raise ValueError(f"{secret} {sk} {bearer}")
+
+    monkeypatch.setitem(tools.TOOL_HANDLERS, "read_file", fail)
+    run_tool(_tool("read_file", "long", path="a" * 198 + secret))
+    run_tool(_tool("read_file", "tokens", path=f"{secret} {sk} {bearer}"))
+    text = _log_path(log_home).read_text()
+    assert "WARNING" in text and "event=tool.error" in text
+    assert "Traceback (most recent call last):" in text and "ValueError:" in text
+    assert secret not in text
+    assert sk not in text and bearer not in text
+    assert "[已隐藏:LOG_FIXTURE_KEY]" in text and "[已隐藏:凭证]" in text
+    preview = re.search(r"preview=(a{198}\S*)", text)
+    assert preview and len(preview.group(1)) == 200 and preview.group(1).endswith("[已")
+
+
+def test_shell_outcomes_distinguish_failure_timeout_denial_and_fallback(log_home, monkeypatch):
+    setup_logging({})
+    tools.set_permission_mode("turbo")
+    tools.set_sandbox_terminal(True)
+    monkeypatch.setattr(tools, "is_seatbelt_available", lambda: False)
+    assert "exit_code: 1" in run_tool(_tool("run_shell", "nonzero", command="false"))
+    monkeypatch.setattr(tools, "SHELL_TIMEOUT", 0.02)
+    assert "命令超时" in run_tool(_tool("run_shell", "timeout", command="sleep 3"))
+    tools.set_permission_mode("manual")
+    tools.set_approval_handler(lambda _: "reject")
+    assert "用户拒绝" in run_tool(_tool("run_shell", "denied", command="echo never"))
+    text = _log_path(log_home).read_text()
+    records = {
+        line.rsplit("call_id=", 1)[1]: line
+        for line in text.splitlines() if "event=tool.done" in line
+    }
+    assert "sandboxed=False exit_code=1 timed_out=False denied=False" in records["nonzero"]
+    assert "outcome=error" in records["nonzero"]
+    assert "outcome=timeout" in records["timeout"] and "timed_out=True" in records["timeout"]
+    assert "outcome=denied" in records["denied"] and "denied=True" in records["denied"]
+    assert "event=sandbox.unavailable tool=run_shell call_id=nonzero" in text
+    assert "decision=ask choice=reject mode=manual call_id=denied" in text
+
+
+@pytest.mark.skipif(not is_seatbelt_available(), reason="需要 macOS 的 sandbox-exec")
+def test_shell_reports_when_seatbelt_is_used(log_home, monkeypatch):
+    setup_logging({})
+    workspace = log_home / "workspace"
+    workspace.mkdir()
+    tools.set_workspace(workspace)
+    tools.set_sandbox_terminal(True)
+    monkeypatch.setattr(tools, "DEFAULT_MEDIA_DIR", log_home / ".palbot" / "media")
+    result = run_tool(
+        _tool("run_shell", "sandbox-1", command="echo sandbox-ok"),
+        session_path=log_home / ".palbot" / "main.jsonl",
+    )
+    assert "exit_code: 0" in result and "sandbox-ok" in result
+    text = _log_path(log_home).read_text()
+    assert "sandboxed=True exit_code=0" in text and "call_id=sandbox-1" in text
+
+
+def _turn(client, history, request_history=None):
+    return agent_loop(
+        client, "fake-model", history, lambda _: None, lambda *_: None, lambda _: None,
+        cache_key="test-key", drain_steer=lambda: [], on_usage=lambda *_: None,
+        request_history=request_history,
+    )
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "interrupted"])
+def test_reasoning_stale_tracks_actual_retry_stream_result(log_home, outcome):
+    setup_logging({})
+    rejected = openai.BadRequestError(
+        "upstream may echo " + _USER_TEXT,
+        response=httpx2.Response(
+            400, request=httpx2.Request("POST", "https://api.example.invalid"),
+            headers={"x-request-id": "first-rejection"} if outcome != "failed" else {},
+        ),
+        body={"code": "invalid_encrypted_content"},
+    )
+
+    def broken_stream():
+        yield SimpleNamespace(type="response.created")
+        if outcome == "interrupted":
+            raise TurnInterrupted()
+        raise RuntimeError("read failed")
+
+    retry = [_reply(), _complete()] if outcome == "completed" else broken_stream()
+    requests = (
+        RequestHistory(last_success=time.monotonic() - 2, interrupted=True)
+        if outcome == "completed" else RequestHistory()
+    )
+    history = [
+        {"type": "reasoning", "summary": [], "encrypted_content": "never-log-this-ciphertext"},
+    ]
+    client = _Client([rejected, retry])
+    if outcome == "completed":
+        assert _turn(client, history, requests) == _ASSISTANT_TEXT
+    else:
+        with pytest.raises(RuntimeError if outcome == "failed" else TurnInterrupted):
+            _turn(client, history, requests)
+    text = _log_path(log_home).read_text()
+    stale, = [line for line in text.splitlines() if "event=reasoning.stale" in line]
+    assert "WARNING" in stale and f"retry_outcome={outcome}" in stale
+    assert "model=fake-model host=api.example.invalid reasoning_count=1" in stale
+    request_id = '""' if outcome == "failed" else "first-rejection"
+    assert f"request_id={request_id}" in stale
+    if outcome == "completed":
+        assert re.search(r"since_success_ms=\d+ interrupted_since_success=True", stale)
+        assert not requests.interrupted
+    else:
+        assert "since_success_ms=unknown interrupted_since_success=unknown" in stale
+    assert "never-log-this-ciphertext" not in text and _USER_TEXT not in text
+    assert _ASSISTANT_TEXT not in text
+
+
+def test_stream_invalid_encrypted_content_is_stream_failure(log_home):
+    setup_logging({})
+    client = _Client([[SimpleNamespace(
+        type="error", code="invalid_encrypted_content", message=_USER_TEXT,
+    )]])
+    with pytest.raises(StreamFailedError):
+        _turn(client, [])
+    text = _log_path(log_home).read_text()
+    assert "event=stream.failed" in text and "code=invalid_encrypted_content" in text
+    assert "event=reasoning.stale" not in text and _USER_TEXT not in text
+
+
+@pytest.mark.parametrize("level", ["INFO", "DEBUG"])
+def test_log_levels_from_dotenv_and_sdk_stderr_is_removed(log_home, level, capsys):
+    root = logging.getLogger()
+    sdk_stderr = logging.StreamHandler(sys.stderr)
+    root.addHandler(sdk_stderr)
+    values = {"PALBOT_LOG_LEVEL": "DEBUG"} if level == "DEBUG" else {}
+    setup_logging(_dotenv(log_home, **values)())
+    logger.debug("diagnostic-debug")
+    logger.info("diagnostic-info")
+    logging.getLogger("openai._base_client").debug("never-log-sdk-debug")
+    logging.getLogger("openai._base_client").info("sdk-retry")
+    logging.getLogger("httpx").info("never-log-httpx-info")
+    text = _log_path(log_home).read_text()
+    assert ("diagnostic-debug" in text) == (level == "DEBUG")
+    assert "diagnostic-info" in text and "sdk-retry" in text
+    assert "never-log" not in text
+    assert not capsys.readouterr().err
+
+
+def test_rotation_retains_three_private_backups_and_setup_is_idempotent(log_home):
+    setup_logging({}, max_bytes=200)
+    handlers = logging.getLogger().handlers[:]
+    setup_logging({}, max_bytes=200)
+    assert logging.getLogger().handlers == handlers
+    for i in range(20):
+        logger.info("record %d %s", i, "x" * 100)
+    path = _log_path(log_home)
+    files = sorted(path.parent.glob("palbot.log*"))
+    assert [file.name for file in files] == ["palbot.log", "palbot.log.1", "palbot.log.2",
+                                             "palbot.log.3"]
+    assert all(stat.S_IMODE(file.stat().st_mode) == 0o600 for file in files)
+    assert "record 19 " in path.read_text()
+    assert "record 0 " not in "".join(file.read_text() for file in files)
+
+
+@pytest.mark.parametrize("threaded", [False, True], ids=["main", "worker"])
+def test_uncaught_exceptions_log_safe_stack_and_display_default_traceback(
+    log_home, capsys, threaded,
+):
+    setup_logging({})
+
+    def crash():
+        raise RuntimeError(_USER_TEXT)
+
+    if threaded:
+        worker = threading.Thread(target=crash)
+        worker.start()
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        level, event_name = "ERROR", "thread.crash"
+    else:
+        try:
+            crash()
+        except RuntimeError as e:
+            sys.excepthook(type(e), e, e.__traceback__)
+        level, event_name = "CRITICAL", "app.crash"
+    text = _log_path(log_home).read_text()
+    assert f"{level} turn=- palbot.logs: event={event_name} error_type=RuntimeError" in text
+    assert "Traceback" in text and _USER_TEXT not in text
+    stderr = capsys.readouterr().err
+    assert stderr.count("Traceback (most recent call last):") == 1
+    assert f"RuntimeError: {_USER_TEXT}" in stderr

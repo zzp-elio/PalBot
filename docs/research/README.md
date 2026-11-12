@@ -20,3 +20,4 @@
 - [task-038：本会话精确审批（决定 011）](task-038-session-approvals.md)
 - [task-039：依赖目录证书包的实测（决定 013）](task-034-seatbelt.md#m1依赖目录证书包被误挡2026-11-11)
 - [task-040：Git 分支只读白名单的实测（决定 014）](task-035-shell-permissions.md#m2git-长参数缩写2026-11-11)
+- [task-044：日志系统调研与方案（决定 015）](task-044-logging.md)

@@ -17,8 +17,11 @@
 
 import atexit
 import contextlib
+import logging
 import queue
 import sys
+
+logger = logging.getLogger(__name__)
 
 _initial_term_attrs = None
 try:
@@ -27,7 +30,7 @@ try:
 
         _initial_term_attrs = termios.tcgetattr(sys.stdin.fileno())
 except Exception:
-    pass
+    logger.debug("event=terminal.init_failed", exc_info=True)
 
 
 def _restore_initial_terminal() -> None:
@@ -39,7 +42,7 @@ def _restore_initial_terminal() -> None:
 
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, _initial_term_attrs)
         except Exception:
-            pass
+            logger.debug("event=terminal.restore_failed", exc_info=True)
 
 
 atexit.register(_restore_initial_terminal)
@@ -60,7 +63,7 @@ def set_terminal_echo(enabled: bool) -> None:
             attrs[3] &= ~termios.ECHO
         termios.tcsetattr(fd, termios.TCSANOW, attrs)
     except Exception:
-        pass
+        logger.debug("event=terminal.echo_failed", exc_info=True)
 
 
 @contextlib.contextmanager
@@ -78,7 +81,7 @@ def suppress_echo():
             new_attrs[3] &= ~termios.ECHO
             termios.tcsetattr(fd, termios.TCSANOW, new_attrs)
     except Exception:
-        pass
+        logger.debug("event=terminal.suppress_echo_failed", exc_info=True)
 
     try:
         yield
@@ -89,7 +92,7 @@ def suppress_echo():
 
                 termios.tcsetattr(fd, termios.TCSADRAIN, saved_attrs)
             except Exception:
-                pass
+                logger.debug("event=terminal.restore_echo_failed", exc_info=True)
 
 
 def flush_pending_tty_input() -> None:
@@ -102,7 +105,7 @@ def flush_pending_tty_input() -> None:
 
         termios.tcflush(fd, termios.TCIFLUSH)
     except Exception:
-        pass
+        logger.debug("event=terminal.flush_failed", exc_info=True)
 
 
 def input_reader(q: queue.Queue) -> None:

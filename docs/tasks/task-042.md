@@ -22,6 +22,8 @@ created: 2026-11-11
 
 ### 1. 日志系统（用户明确要求，优先讨论）
 
+→ [task-044](task-044.md)（2026-11-11 拍板，决定 015）
+
 - **要求**：Agent 运行时的关键事件要落日志，能在事后掌握全流程、及时捕获异常。用户点名**必须记录** `reasoning_stale`（`invalid_encrypted_content`）这类事件。
 - **现状**：PalBot 没有调试日志；`invalid_encrypted_content` 只在 `agent.py:180-186` 被捕获，生成 `wire.py:21-26` 的 `reasoning_stale` 墓碑写进会话历史，然后重试一次。用户观察到它**触发频率很高**（例如 2026-11-11 15:25 的会话里出现过）。
 - **还要查的**：为什么频繁出现。常见原因有三类：中途换了模型或账号 / Key（中转站代理池切换）、请求参数前后不一致、本地历史被改过。先只读查清触发时机，再决定是修复还是只记录。
@@ -50,9 +52,13 @@ created: 2026-11-11
 
 ### 6. S19：`agent.py` 直接 `print`
 
+→ `:276` 并入 [task-044](task-044.md)；`:202`、`:248` 仍待讨论
+
 - `agent.py:202`（`[思考]`）、`:248`（`[缓存]`）、`:276`（`[工具]`）在没有传回调时直接 `print`。多 UI 时应全部改成回调，核心循环不碰终端。和第 5 条一起讨论。
 
 ### 7. S20：`.gitignore` 行尾注释无效
+
+→ 并入 [task-044](task-044.md)
 
 - `.gitignore:9`：`.palbot/          # 本地运行时数据（预留）`。gitignore 不支持行尾注释，整行会变成一条带空格和 `#` 的模式，匹配不到 `.palbot/`。修法很小：把注释挪到上一行。
 - `.env.example` 变量偏少的问题已基本解决：现在 `config.py` 和 `cli.py` 读的 `PALBOT_*` 变量（API_KEY、BASE_URL、MODEL、WORKSPACE、PERMISSION_MODE、SANDBOX_TERMINAL、SANDBOX_READ_PATHS、SESSION_PATH）在 `.env.example` 里都有。拆卡时再核对一次即可。

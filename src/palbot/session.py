@@ -1,8 +1,13 @@
 """会话历史持久化：追加写 JSONL、启动时加载并修复未配对工具调用。"""
 
 import json
+import logging
 from datetime import datetime
 from pathlib import Path
+
+from palbot.logs import event
+
+logger = logging.getLogger(__name__)
 
 
 def repair_unpaired_calls(
@@ -49,6 +54,7 @@ def append_items(path: Path, items: list[dict]) -> None:
 def load_history(path: Path) -> list[dict]:
     """从 JSONL 读取历史记录，跳过坏行与非 item 行，并修复未配对工具调用。"""
     if not path.exists():
+        event(logger, "session.repair", repaired_count=0)
         return []
     history: list[dict] = []
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -64,4 +70,5 @@ def load_history(path: Path) -> list[dict]:
     repaired = repair_unpaired_calls(history)
     if repaired:
         append_items(path, repaired)
+    event(logger, "session.repair", repaired_count=len(repaired))
     return history
