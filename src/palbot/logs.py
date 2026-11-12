@@ -27,13 +27,7 @@ if TYPE_CHECKING:
 
 _TURN_ID: ContextVar[str] = ContextVar("palbot_turn", default="-")
 _CALL_ID: ContextVar[str] = ContextVar("palbot_call", default="")
-_SECRET_PATTERN = r"(?P<credential>(?i:\bsk-[\w-]+|\bBearer[ \t]+[^\s,;\"']+))"
-_CONFIG_FIELDS = {
-    "model": "PALBOT_MODEL",
-    "mode": "PALBOT_PERMISSION_MODE",
-    "workspace": "PALBOT_WORKSPACE",
-    "session": "PALBOT_SESSION_PATH",
-}
+_SECRET_PATTERN = r"(?i:\bsk-[\w-]+|\bBearer[ \t]+[^\s,;\"']+)"
 
 
 class _ContextFilter(logging.Filter):
@@ -69,12 +63,9 @@ class _RedactingFormatter(logging.Formatter):
             "|".join([_SECRET_PATTERN, *map(re.escape, sorted(secrets, key=len, reverse=True))]),
         )
 
-    def redact(self, text: str, config_name: str | None = None) -> str:
+    def redact(self, text: str) -> str:
         def mask(match: re.Match[str]) -> str:
-            value = match.group()
-            name = self._secrets.get(value, "凭证")
-            if config_name == name and value == text and not match.lastgroup:
-                return value
+            name = self._secrets.get(match.group(), "凭证")
             return f"[已隐藏:{name}]"
 
         return self._values.sub(mask, text)
@@ -87,10 +78,7 @@ class _RedactingFormatter(logging.Formatter):
         else:
             parts = [f"event={record.msg}"]
             for key, value in fields.items():
-                config_name = _CONFIG_FIELDS.get(key)
-                if record.msg == "mode.change" and key in ("before", "after"):
-                    config_name = _CONFIG_FIELDS["mode"]
-                text = self.redact(value, config_name) if isinstance(value, str) else str(value)
+                text = self.redact(value) if isinstance(value, str) else str(value)
                 if key == "preview":
                     text = text[:200]
                 if not text or any(ch.isspace() or ch in '\"\\' for ch in text):
@@ -122,8 +110,7 @@ def _secret_values(dotenv_data: Mapping[str, str | None]) -> dict[str, str]:
             ("_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD")
         )):
             values.setdefault(value, name)
-    # 只有指定元数据字段可显示自己的配置值，值与其他秘密重合时仍隐藏。
-    for name in sorted(dotenv_data, key=lambda name: name in _CONFIG_FIELDS.values()):
+    for name in sorted(dotenv_data):
         for value in (dotenv_data[name], os.environ.get(name)):
             if value:
                 values.setdefault(value, name)
@@ -157,6 +144,7 @@ def _log_thread_uncaught(args: threading.ExceptHookArgs) -> None:
 def setup_logging(
     dotenv_data: Mapping[str, str | None],
     *,
+    level: str = "INFO",
     home: Path | None = None,
     max_bytes: int = 5 * 1024 * 1024,
 ) -> None:
@@ -172,9 +160,6 @@ def setup_logging(
     )
     handler.setFormatter(_RedactingFormatter(_secret_values(dotenv_data)))
     handler.addFilter(_ContextFilter())
-    level = logging.getLevelNamesMapping().get(
-        os.environ.get("PALBOT_LOG_LEVEL", "INFO").strip().upper(), logging.INFO,
-    )
     handler.setLevel(level)
     root.setLevel(level)
     # OPENAI_LOG 可能在 SDK 导入时已经通过 basicConfig 注册 stderr。

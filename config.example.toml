@@ -1,0 +1,15 @@
+# 复制为 ~/.palbot/config.toml。模型和地址来自你选用的 OpenAI 兼容服务。
+model = "your-model-name"
+base_url = "https://your-provider.example.com/v1"
+
+# workspace = "~/projects/my-project"  # 默认使用启动时的当前目录
+# permission_mode = "default"          # manual | default | turbo
+# sandbox_terminal = false
+# 开启 macOS 沙箱后，可按本机安装位置添加只读工具链目录。
+# sandbox_read_paths = [
+#     "/opt/homebrew/bin", "/opt/homebrew/Cellar", "/opt/homebrew/opt",
+#     "/opt/homebrew/lib", "/opt/homebrew/Frameworks", "/opt/homebrew/etc",
+#     "~/.local/share/uv/python",
+# ]
+# session_path = "~/.palbot/main.jsonl"
+# log_level = "INFO"

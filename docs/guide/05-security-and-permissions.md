@@ -42,7 +42,7 @@ PalBot 执行工具时有三层检查。**安全底线**在任何模式下都会
 ### 运行日志
 
 - PalBot 把关键运行事件写到 `~/.palbot/logs/palbot.log`，每个文件约 5 MiB，保留三个轮转备份。
-- 默认记录 INFO。需要查看更多诊断时，在 `.env` 中设置 `PALBOT_LOG_LEVEL=DEBUG` 并重启 PalBot。
+- 默认记录 INFO。需要查看更多诊断时，在 `~/.palbot/config.toml` 中设置 `log_level = "DEBUG"` 并重启 PalBot。未填该项时可用环境变量 `PALBOT_LOG_LEVEL`。
 - 运行 `tail -F ~/.palbot/logs/palbot.log` 可实时查看，轮转后仍会跟随活动文件。
 
 ## 规则细则
@@ -93,7 +93,7 @@ TUI 通过 [ApprovalModal](../../src/palbot/tui.py) 展示命令或文件操作�
 
 开启沙箱后，macOS 上具备 `sandbox-exec` 时，Shell 子进程使用 [Seatbelt](../../src/palbot/sandbox.py)。文件工具仍在 Python 的 `safe_path()` 中检查工作区范围。Seatbelt 不可用时，Shell 走普通执行路径。
 
-Seatbelt 将 Shell 的 `HOME` 和 `TMPDIR` 指向工作区。系统工具链或工作区外的只读依赖可用 `PALBOT_SANDBOX_READ_PATHS` 配置。规则屏蔽 `~/.palbot`，单独对媒体目录开放读取，并保护实际会话目录。会话目录包含工作区，或自定义会话目录覆盖媒体库时，规则生成会报错，Shell 不会在该配置下启动。规则顺序见 [task-034 的规则表](../tasks/task-034.md#讲解) 和 [决定 007](../decisions/007-Seatbelt沙箱路径策略.md)。
+Seatbelt 将 Shell 的 `HOME` 和 `TMPDIR` 指向工作区。系统工具链或工作区外的只读依赖可用 `~/.palbot/config.toml` 中的 `sandbox_read_paths` 配置。未填该项时可用环境变量 `PALBOT_SANDBOX_READ_PATHS`。规则屏蔽 `~/.palbot`，单独对媒体目录开放读取，并保护实际会话目录。会话目录包含工作区，或自定义会话目录覆盖媒体库时，规则生成会报错，Shell 不会在该配置下启动。规则顺序见 [task-034 的规则表](../tasks/task-034.md#讲解) 和 [决定 007](../decisions/007-Seatbelt沙箱路径策略.md)。
 
 工作区和真实家目录内的 PEM 和 KEY 文件受扩展名规则限制。系统 CA 证书在原有路径许可内仍可读。依赖目录的例外仅匹配 `.venv`、`site-packages` 或 `.cache` 下至少再嵌套一级目录的 `cacert.pem`，并沿用该路径原有的读写许可。规则按文件名判断，无法鉴别内容。 [决定 008](../decisions/008-系统证书与敏感路径.md) · [决定 013](../decisions/013-依赖目录中的证书包.md)
 

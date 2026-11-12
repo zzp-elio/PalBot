@@ -1,13 +1,23 @@
-"""从环境变量读取模型配置。key、地址、模型名都不写死，换服务只改 .env。"""
+"""从用户 TOML 读取普通设置，从环境读取密钥。"""
 
+import logging
 import os
+import re
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from dotenv import dotenv_values, find_dotenv, load_dotenv
 
-REQUIRED_VARS = ("PALBOT_API_KEY", "PALBOT_BASE_URL", "PALBOT_MODEL")
+_PERMISSION_MODES = ("manual", "default", "turbo")
+_LOG_LEVELS = frozenset(logging.getLevelNamesMapping())
+_SETTING_TYPES = (
+    ("model", str), ("base_url", str), ("workspace", str),
+    ("permission_mode", str), ("sandbox_terminal", bool), ("sandbox_read_paths", list),
+    ("session_path", str), ("log_level", str),
+)
 
 
 def load_environment(dotenv_path: Path | str | None = None) -> dict[str, str | None]:
@@ -28,26 +38,90 @@ class Config:
     base_url: str
     model: str
     workspace_dir: Path
+    session_path: Path
     permission_mode: str = "default"  # manual | default | turbo
     sandbox_terminal: bool = False     # 是否对终端命令开启 macOS Seatbelt 物理沙箱
     sandbox_read_paths: tuple[str, ...] = ()
+    log_level: str = "INFO"
+
+
+def _read_settings() -> dict[str, Any]:
+    path = Path.home() / ".palbot" / "config.toml"
+    try:
+        with path.open("rb") as stream:
+            settings = tomllib.load(stream)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"{path}：无法读取 TOML：{exc}") from None
+
+    types = dict(_SETTING_TYPES)
+    for key, value in settings.items():
+        name = key.upper()
+        if name in {"APIKEY", "API_KEY", "TOKEN", "SECRET", "PASSWORD", "OWNER_ID"} or (
+            name.endswith(("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_OWNER_ID"))
+        ):
+            raise SystemExit(f"{path}：{key} 是敏感配置，请放到 .env")
+        if key not in types:
+            raise SystemExit(f"{path}：不认识的配置键 {key}")
+        expected = types[key]
+        if not isinstance(value, expected):
+            type_name = {str: "字符串", bool: "布尔值 true 或 false", list: "字符串数组"}
+            raise SystemExit(f"{path}：{key} 应为{type_name[expected]}")
+
+    for key in ("model", "base_url", "workspace", "session_path"):
+        if key in settings and not settings[key].strip():
+            raise SystemExit(f"{path}：{key} 不能为空")
+    if "permission_mode" in settings and settings["permission_mode"] not in _PERMISSION_MODES:
+        raise SystemExit(f"{path}：permission_mode 应为 manual、default 或 turbo")
+    if "log_level" in settings:
+        level = settings["log_level"].strip().upper()
+        if level not in _LOG_LEVELS:
+            raise SystemExit(f"{path}：log_level 不是合法的日志级别名")
+        settings["log_level"] = level
+    for read_path in settings.get("sandbox_read_paths", ()):
+        if not isinstance(read_path, str):
+            raise SystemExit(f"{path}：sandbox_read_paths 应为字符串数组")
+        # Seatbelt 会展开环境变量引用；TOML 只接受字面路径和 ~。
+        if re.search(r"\$(?:\w+|\{[^}]*\})", read_path):
+            raise SystemExit(f"{path}：sandbox_read_paths 请使用字面路径或 ~")
+    return settings
+
+
+def _session_path(settings: Mapping[str, Any]) -> Path:
+    fallback = os.environ.get("PALBOT_SESSION_PATH", "~/.palbot/main.jsonl")
+    value = settings.get("session_path", fallback)
+    return Path(value).expanduser()
+
+
+def load_session_path() -> Path:
+    """为没有入口配置的 Shell 调用解析会话路径。"""
+    return _session_path(_read_settings())
 
 
 def load_config() -> Config:
-    """读取入口已加载的环境变量；缺变量就直接退出并提示。"""
-    missing = [name for name in REQUIRED_VARS if not os.environ.get(name)]
-    if missing:
-        raise SystemExit(f"缺少环境变量：{', '.join(missing)}，请复制 .env.example 为 .env 并填写")
+    """读取入口已加载的环境变量和用户 TOML，并补齐默认值。"""
+    settings = _read_settings()
+    required = {
+        "PALBOT_API_KEY": os.environ.get("PALBOT_API_KEY", ""),
+        "PALBOT_BASE_URL": settings.get("base_url", os.environ.get("PALBOT_BASE_URL", "")),
+        "PALBOT_MODEL": settings.get("model", os.environ.get("PALBOT_MODEL", "")),
+    }
+    if missing := [name for name, value in required.items() if not value]:
+        raise SystemExit(
+            f"缺少配置：{', '.join(missing)}。请检查 ~/.palbot/config.toml 和 .env，"
+            "参照 config.example.toml 与 .env.example"
+        )
 
-    workspace_env = os.environ.get("PALBOT_WORKSPACE")
+    workspace = settings.get("workspace", os.environ.get("PALBOT_WORKSPACE"))
     workspace_dir = (
-        Path(workspace_env).expanduser().resolve()
-        if workspace_env
+        Path(workspace).expanduser().resolve()
+        if workspace
         else Path.cwd().resolve()
     )
 
     permission_mode = os.environ.get("PALBOT_PERMISSION_MODE", "default").lower()
-    if permission_mode not in ("manual", "default", "turbo"):
+    if permission_mode not in _PERMISSION_MODES:
         permission_mode = "default"
 
     sandbox_terminal_env = os.environ.get("PALBOT_SANDBOX_TERMINAL", "").lower()
@@ -56,13 +130,18 @@ def load_config() -> Config:
         path.strip() for path in os.environ.get("PALBOT_SANDBOX_READ_PATHS", "").split(os.pathsep)
         if path.strip()
     )
+    log_level = os.environ.get("PALBOT_LOG_LEVEL", "INFO").strip().upper()
+    if log_level not in _LOG_LEVELS:
+        log_level = "INFO"
 
     return Config(
-        api_key=os.environ["PALBOT_API_KEY"],
-        base_url=os.environ["PALBOT_BASE_URL"],
-        model=os.environ["PALBOT_MODEL"],
+        api_key=required["PALBOT_API_KEY"],
+        base_url=required["PALBOT_BASE_URL"],
+        model=required["PALBOT_MODEL"],
         workspace_dir=workspace_dir,
-        permission_mode=permission_mode,
-        sandbox_terminal=sandbox_terminal,
-        sandbox_read_paths=sandbox_read_paths,
+        session_path=_session_path(settings),
+        permission_mode=settings.get("permission_mode", permission_mode),
+        sandbox_terminal=settings.get("sandbox_terminal", sandbox_terminal),
+        sandbox_read_paths=tuple(settings.get("sandbox_read_paths", sandbox_read_paths)),
+        log_level=settings.get("log_level", log_level),
     )

@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- task-001 ~ task-041、task-043 和 task-044 已完成。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)。
+- task-001 ~ task-041、task-043 ~ task-045 已完成。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。
 
 ## 任务索引
 
@@ -53,6 +53,7 @@
 - [task-040](docs/tasks/task-040.md) | done | git branch 改为只读参数白名单（修复长参数缩写绕过危险参数例外）
 - [task-041](docs/tasks/task-041.md) | done | 文档整批更新（guide/05 重写、testing、STATE 路线图、README、guide 与 research 索引、已完成卡追加备注）
 - [task-044](docs/tasks/task-044.md) | done | 日志系统第一版：~/.palbot/logs/palbot.log 轮转文本日志，记录关键运行事件（含 reasoning_stale），顺带修 agent.py:276 print 和 .gitignore:9
+- [task-045](docs/tasks/task-045.md) | done | 普通配置改由 ~/.palbot/config.toml 提供，.env 只放密钥和身份
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）

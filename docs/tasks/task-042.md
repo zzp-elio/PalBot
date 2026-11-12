@@ -32,9 +32,21 @@ created: 2026-11-11
 
 ### 2. `run_shell` 输出隐藏值的最小长度
 
+→ [task-045](task-045.md)（2026-11-12 拍板，决定 016；根因按配置分离处理，不再做隐藏长度下限）
+
 - **问题**：`redact_shell_output`（`tools.py:303` 起）对 `.env` 里**所有非空值**按原文替换。如果某个值很短（比如 `1`、`true`、`dev`），输出里所有同样的字符都会被换成 `[已隐藏:NAME]`，输出就乱了。
 - **参考**：Hermes `agent/redact.py:404-415` `_looks_like_opaque_credential`（少于 12 个字符的值不当作密钥，长值再看字符组成）；Codex `codex-rs/secrets/src/sanitizer.rs:15` `redact_secrets` 按已知密钥格式的正则匹配，而不是按值替换。
 - **待定**：最小长度取多少；名字明确是密钥的变量（`*_API_KEY` 等）是否不受长度限制。
+
+- **2026-11-12 讨论（尚未拆卡）**：根因不是「最短隐藏长度」，而是 `.env` 里密钥和普通配置混放。已拍板：
+  - `.env` 只放不想让别人拿到的内容：`PALBOT_API_KEY`、`TELEGRAM_BOT_TOKEN`、`OWNER_ID`（身份信息也留在 `.env`）。
+  - 普通设置（模型、审批模式、沙箱、工作区、日志级别等）放到 `~/.palbot/config.toml`。
+  - `config.py` 继续当读取器：读 TOML + 读 `.env`，校验并合成 `Config`；用户不改这个 `.py`。
+  - 格式用 TOML（与 Codex 相同；Python 3.11+ 自带 `tomllib`；可写注释）。先只做一个文件，不做 Codex 那种多层合并。
+  - `PALBOT_BASE_URL` 仍是灰区（普通地址进 TOML，私有中转可留在 `.env`），拆卡时再定。
+  - 日志「隐藏 `.env` 里出现过的全部值」在此约束下成立，不再需要长度下限和 `_CONFIG_FIELDS` 例外名单。task-044 审查里的这个问题一并在这里解决。
+
+- **2026-11-12 补记**：已拆为 [task-045](task-045.md)。`base_url` 已定放进 TOML（决定 016）；若不想写在 TOML 里，仍可通过环境变量回退。上一段「仍是灰区，拆卡时再定」是拆卡前的记录，已由 016 取代。
 
 ### 3. `/permissions`：查看本会话已允许的命令
 

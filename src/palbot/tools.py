@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from palbot.config import load_session_path
 from palbot.logs import event
 from palbot.media import DEFAULT_MEDIA_DIR
 from palbot.sandbox import is_seatbelt_available, wrap_seatbelt
@@ -426,9 +427,7 @@ def run_shell(
     if sandbox_requested and not sandboxed:
         event(logger, "sandbox.unavailable", level=logging.WARNING, tool="run_shell")
     if sandboxed:
-        actual_session = session_path or Path(
-            os.environ.get("PALBOT_SESSION_PATH", "~/.palbot/main.jsonl")
-        ).expanduser()
+        actual_session = session_path or load_session_path()
         cmd_args = wrap_seatbelt(
             command, workdir, cwd=workdir, palbot_home=Path.home() / ".palbot",
             media_dir=DEFAULT_MEDIA_DIR, extra_read=sandbox_read_paths, session_path=actual_session,

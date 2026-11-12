@@ -1,8 +1,31 @@
 import os
+import tomllib
+from pathlib import Path
 
 import pytest
+from dotenv import dotenv_values
 
 from palbot.config import load_config, load_environment
+
+
+@pytest.fixture(autouse=True)
+def isolated_environment(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in (
+        "PALBOT_API_KEY", "PALBOT_BASE_URL", "PALBOT_MODEL", "PALBOT_WORKSPACE",
+        "PALBOT_PERMISSION_MODE", "PALBOT_SANDBOX_TERMINAL", "PALBOT_SANDBOX_READ_PATHS",
+        "PALBOT_SESSION_PATH", "PALBOT_LOG_LEVEL", "PALBOT_FAKE_REF",
+    ):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+
+
+def _write_toml(home, content):
+    path = home / ".palbot" / "config.toml"
+    path.parent.mkdir()
+    path.write_text(content, encoding="utf-8")
+    return path
 
 
 def test_missing_vars(monkeypatch):
@@ -25,6 +48,12 @@ def test_load_config_default_workspace(monkeypatch, tmp_path):
     assert cfg.base_url == "https://api.openai.com/v1"
     assert cfg.model == "gpt-4o"
     assert cfg.workspace_dir == tmp_path.resolve()
+    assert cfg.session_path == tmp_path / ".palbot" / "main.jsonl"
+    assert cfg.permission_mode == "default"
+    assert cfg.sandbox_terminal is False
+    assert cfg.sandbox_read_paths == ()
+    assert cfg.log_level == "INFO"
+    assert not (tmp_path / ".palbot").exists()
 
 
 def test_load_config_custom_workspace(monkeypatch, tmp_path):
@@ -79,3 +108,112 @@ def test_load_environment_preserves_existing_values_and_dotenv_metadata(monkeypa
 
 def test_load_environment_missing_file_is_empty(tmp_path):
     assert load_environment(tmp_path / "missing.env") == {}
+
+
+def test_all_settings_from_toml_with_only_key_in_dotenv(tmp_path):
+    path = _write_toml(tmp_path, """
+model = "toml-model"
+base_url = "https://example.invalid/v1"
+workspace = "~/project"
+permission_mode = "manual"
+sandbox_terminal = true
+sandbox_read_paths = ["/tool/a", "~/tool/b"]
+session_path = "~/sessions/main.jsonl"
+log_level = "DEBUG"
+""")
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("PALBOT_API_KEY=fake-key\n")
+    before = path.read_bytes(), dotenv.read_bytes()
+
+    assert load_environment(dotenv) == {"PALBOT_API_KEY": "fake-key"}
+    config = load_config()
+
+    assert config.api_key == "fake-key"
+    assert config.model == "toml-model"
+    assert config.base_url == "https://example.invalid/v1"
+    assert config.workspace_dir == (tmp_path / "project").resolve()
+    assert config.permission_mode == "manual"
+    assert config.sandbox_terminal is True
+    assert config.sandbox_read_paths == ("/tool/a", "~/tool/b")
+    assert config.session_path == tmp_path / "sessions" / "main.jsonl"
+    assert config.log_level == "DEBUG"
+    assert (path.read_bytes(), dotenv.read_bytes()) == before
+
+
+def test_toml_overrides_environment_per_key(monkeypatch, tmp_path):
+    _write_toml(tmp_path, 'model = "toml-model"\nsandbox_terminal = false\nsandbox_read_paths = []')
+    for name, value in {
+        "PALBOT_API_KEY": "fake-key",
+        "PALBOT_BASE_URL": "https://legacy.invalid/v1",
+        "PALBOT_MODEL": "legacy-model",
+        "PALBOT_SANDBOX_TERMINAL": "ON",
+        "PALBOT_SANDBOX_READ_PATHS": "/tool/a",
+        "PALBOT_SESSION_PATH": "~/legacy.jsonl",
+        "PALBOT_PERMISSION_MODE": "invalid",
+        "PALBOT_LOG_LEVEL": " warning ",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    config = load_config()
+
+    assert config.model == "toml-model"
+    assert config.base_url == "https://legacy.invalid/v1"
+    assert config.sandbox_terminal is False
+    assert config.sandbox_read_paths == ()
+    assert config.session_path == tmp_path / "legacy.jsonl"
+    assert config.permission_mode == "default"
+    assert config.log_level == "WARNING"
+
+
+@pytest.mark.parametrize("missing", ["PALBOT_API_KEY", "PALBOT_BASE_URL", "PALBOT_MODEL"])
+def test_only_missing_required_setting_is_reported(monkeypatch, tmp_path, missing):
+    if missing != "PALBOT_API_KEY":
+        monkeypatch.setenv("PALBOT_API_KEY", "fake-key")
+    lines = {
+        "PALBOT_BASE_URL": 'base_url = "https://example.invalid/v1"',
+        "PALBOT_MODEL": 'model = "toml-model"',
+    }
+    _write_toml(tmp_path, "\n".join(line for name, line in lines.items() if name != missing))
+
+    with pytest.raises(SystemExit) as err:
+        load_config()
+
+    assert f"缺少配置：{missing}。" in str(err.value)
+    assert "~/.palbot/config.toml" in str(err.value)
+    assert "config.example.toml" in str(err.value)
+    assert ".env.example" in str(err.value)
+
+
+@pytest.mark.parametrize(("content", "reason"), [
+    ("model =", "无法读取 TOML"),
+    ('sandbox_terminal = "true"', "sandbox_terminal 应为布尔值"),
+    ('sandbox_read_paths = ["/tool/a", 42]', "sandbox_read_paths 应为字符串数组"),
+    ('sandbox_read_paths = ["$HOME/bin"]', "sandbox_read_paths 请使用字面路径或 ~"),
+    ('unexpected = "value"', "不认识的配置键 unexpected"),
+    ('permission_mode = "fast"', "permission_mode 应为"),
+    ('log_level = "TRACE"', "log_level 不是合法"),
+    ("workspace = false", "workspace 应为字符串"),
+    ("session_path = 1", "session_path 应为字符串"),
+    ('model = ""', "model 不能为空"),
+    *[(f'{key} = "secret-test-value"', f"{key} 是敏感配置，请放到 .env") for key in (
+        "api_key", "PALBOT_API_KEY", "TELEGRAM_BOT_TOKEN", "OWNER_ID",
+    )],
+])
+def test_invalid_toml_reports_path_and_reason(tmp_path, content, reason):
+    path = _write_toml(tmp_path, content)
+
+    with pytest.raises(SystemExit) as err:
+        load_config()
+
+    message = str(err.value)
+    assert str(path) in message
+    assert reason in message
+    assert "secret-test-value" not in message
+
+
+def test_templates_keep_settings_and_credentials_separate():
+    root = Path(__file__).resolve().parents[1]
+    with (root / "config.example.toml").open("rb") as stream:
+        config = tomllib.load(stream)
+    assert set(config) == {"model", "base_url"}
+    assert set(dotenv_values(root / ".env.example")) == {"PALBOT_API_KEY"}

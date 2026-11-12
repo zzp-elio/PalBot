@@ -19,7 +19,7 @@ from textual.widgets import Input
 
 from palbot import cli, tools, tui
 from palbot.agent import RequestHistory, StreamFailedError, agent_loop, run_tool
-from palbot.config import load_environment
+from palbot.config import load_config, load_environment
 from palbot.logs import setup_logging
 from palbot.sandbox import is_seatbelt_available
 from palbot.session import append_items
@@ -74,16 +74,23 @@ def log_home(tmp_path, monkeypatch):
             log.setLevel(level)
 
 
-def _dotenv(home: Path, **values: str):
+def _dotenv(home: Path, *, legacy_settings: bool = True, **values: str):
     path = home / ".env"
-    config = {
-        "PALBOT_API_KEY": "fake-api-key-for-logs",
-        "PALBOT_BASE_URL": "https://api.example.invalid/v1",
-        "PALBOT_MODEL": "fixture-model",
-        **values,
-    }
+    config = {"PALBOT_API_KEY": "fake-api-key-for-logs"}
+    if legacy_settings:
+        config.update({
+            "PALBOT_BASE_URL": "https://api.example.invalid/v1",
+            "PALBOT_MODEL": "fixture-model",
+        })
+    config.update(values)
     path.write_text("".join(f"{key}={value}\n" for key, value in config.items()), encoding="utf-8")
     return lambda: load_environment(path)
+
+
+def _toml(home: Path, content: str) -> None:
+    path = home / ".palbot" / "config.toml"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(content, encoding="utf-8")
 
 
 def _log_path(home: Path) -> Path:
@@ -127,10 +134,18 @@ class _Client:
 
 
 def test_tui_file_log_tracks_worker_turn_without_content(log_home, monkeypatch, capsys):
-    load = _dotenv(log_home)
+    monkeypatch.delenv("PALBOT_SESSION_PATH")
+    _toml(log_home, """
+model = "fixture-model"
+base_url = "https://api.example.invalid/v1"
+session_path = "~/tui-session.jsonl"
+log_level = "DEBUG"
+""")
+    load = _dotenv(log_home, legacy_settings=False)
     monkeypatch.setattr(tui, "load_environment", load)
     # 启动修复数量单独记录，启动事件不需要回合 ID。
-    append_items(log_home / "session.jsonl", [
+    session_path = log_home / "tui-session.jsonl"
+    append_items(session_path, [
         _tool("read_file", "orphan", path="note.txt").model_dump(mode="json"),
     ])
     client = _Client([
@@ -146,6 +161,8 @@ def test_tui_file_log_tracks_worker_turn_without_content(log_home, monkeypatch, 
     monkeypatch.setattr(tui, "OpenAI", lambda **kwargs: client)
 
     def run_in_test(app):
+        logger.debug("diagnostic-debug %s", "fake-api-key-for-logs")
+
         async def drive():
             async with app.run_test() as pilot:
                 app.query_one("#prompt-input", Input).value = _USER_TEXT
@@ -167,6 +184,11 @@ def test_tui_file_log_tracks_worker_turn_without_content(log_home, monkeypatch, 
     assert "event=session.repair repaired_count=1" in text
     assert "host=api.example.invalid" in text
     assert "model=fixture-model" in text
+    assert f"session={session_path}" in text
+    assert "diagnostic-debug [已隐藏:PALBOT_API_KEY]" in text
+    assert "fake-api-key-for-logs" not in text
+    assert _USER_TEXT in session_path.read_text()
+    assert not (log_home / ".palbot" / "main.jsonl").exists()
     worker_lines = [line for line in text.splitlines() if re.search(
         r"event=(turn\.(start|end)|tool\.done|perm\.decision)\b", line,
     )]
@@ -186,6 +208,8 @@ def test_tui_file_log_tracks_worker_turn_without_content(log_home, monkeypatch, 
 
 
 def test_cli_keeps_tool_prompt_without_logging_stdout(log_home, monkeypatch, capsys):
+    monkeypatch.delenv("PALBOT_SESSION_PATH")
+    _toml(log_home, 'session_path = "~/cli-session.jsonl"')
     monkeypatch.setattr(cli, "load_environment", _dotenv(log_home))
     monkeypatch.setattr(cli, "input_reader", lambda q: (q.put(_USER_TEXT), q.put(None)))
     # 预览中只有命令，stdout 内容来自文件而非命令的字面参数。
@@ -198,6 +222,9 @@ def test_cli_keeps_tool_prompt_without_logging_stdout(log_home, monkeypatch, cap
     cli.main()
     text = _log_path(log_home).read_text()
     assert "event=app.start ui=cli" in text and "event=app.exit ui=cli" in text
+    assert "model=[已隐藏:PALBOT_MODEL]" in text
+    assert _USER_TEXT in (log_home / "cli-session.jsonl").read_text()
+    assert not (log_home / ".palbot" / "main.jsonl").exists()
     assert "tool=run_shell" in text and "call_id=cli-shell" in text
     assert _STDOUT not in text
     assert "[工具] run_shell" in capsys.readouterr().out
@@ -254,14 +281,19 @@ def test_shell_reports_when_seatbelt_is_used(log_home, monkeypatch):
     setup_logging({})
     workspace = log_home / "workspace"
     workspace.mkdir()
+    session_path = workspace / "history" / "main.jsonl"
+    session_path.parent.mkdir()
+    session_path.write_text("test-session-record")
+    monkeypatch.delenv("PALBOT_SESSION_PATH")
+    _toml(log_home, 'session_path = "~/workspace/history/main.jsonl"')
     tools.set_workspace(workspace)
     tools.set_sandbox_terminal(True)
     monkeypatch.setattr(tools, "DEFAULT_MEDIA_DIR", log_home / ".palbot" / "media")
-    result = run_tool(
-        _tool("run_shell", "sandbox-1", command="echo sandbox-ok"),
-        session_path=log_home / ".palbot" / "main.jsonl",
-    )
+    result = run_tool(_tool("run_shell", "sandbox-1", command="echo sandbox-ok"))
     assert "exit_code: 0" in result and "sandbox-ok" in result
+    denied = run_tool(_tool("run_shell", "sandbox-2", command="cat history/main.jsonl"))
+    assert "Operation not permitted" in denied
+    assert "test-session-record" not in denied
     text = _log_path(log_home).read_text()
     assert "sandboxed=True exit_code=0" in text and "call_id=sandbox-1" in text
 
@@ -339,7 +371,8 @@ def test_log_levels_from_dotenv_and_sdk_stderr_is_removed(log_home, level, capsy
     sdk_stderr = logging.StreamHandler(sys.stderr)
     root.addHandler(sdk_stderr)
     values = {"PALBOT_LOG_LEVEL": "DEBUG"} if level == "DEBUG" else {}
-    setup_logging(_dotenv(log_home, **values)())
+    dotenv_data = _dotenv(log_home, **values)()
+    setup_logging(dotenv_data, level=load_config().log_level)
     logger.debug("diagnostic-debug")
     logger.info("diagnostic-info")
     logging.getLogger("openai._base_client").debug("never-log-sdk-debug")

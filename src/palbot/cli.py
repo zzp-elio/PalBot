@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import queue
 import threading
-from pathlib import Path
 
 import openai
 from openai import OpenAI
@@ -68,8 +66,8 @@ def cli_approval_handler(request: ApprovalRequest) -> ApprovalDecision:
 
 def main() -> None:
     dotenv_data = load_environment()  # 保留原有环境加载，并记录需要隐藏的值。
-    setup_logging(dotenv_data)
     config = load_config()
+    setup_logging(dotenv_data, level=config.log_level)
     if set_workspace is not None:
         set_workspace(config.workspace_dir)
     if set_permission_mode is not None:
@@ -82,7 +80,7 @@ def main() -> None:
 
     client = OpenAI(api_key=config.api_key, base_url=config.base_url)
 
-    session_path = Path(os.environ.get("PALBOT_SESSION_PATH", "~/.palbot/main.jsonl")).expanduser()
+    session_path = config.session_path
     cache_key = "palbot-" + hashlib.sha256(str(session_path).encode("utf-8")).hexdigest()[:12]
     history = load_history(session_path)
     request_history = RequestHistory()

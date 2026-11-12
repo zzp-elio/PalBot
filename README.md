@@ -4,7 +4,8 @@ PalBot 是一个运行在本地的单窗口 personal agent，像一个常驻的�
 
 ## 常用命令
 
-先把 [`.env.example`](.env.example) 复制为 `.env`，填写 `PALBOT_API_KEY`、`PALBOT_BASE_URL` 和 `PALBOT_MODEL` 三项必填配置。可选项见模板。
+将 [`.env.example`](.env.example) 复制为项目目录下的 `.env`，填写 `PALBOT_API_KEY`。
+创建 `~/.palbot/` 目录并将 [`config.example.toml`](config.example.toml) 复制为 `~/.palbot/config.toml`，填写服务的 `model` 和 `base_url`。可选设置见模板。旧环境变量仍可为 TOML 中未填写的设置提供值。
 
 ```bash
 uv sync                              # 同步环境与依赖
