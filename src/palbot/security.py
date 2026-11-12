@@ -3,7 +3,8 @@
 Mode 判断动作是放行、询问还是拒绝；工作区范围由可选沙箱处理。
 1. manual：工具操作需审批，安全底线仍拒绝；
 2. default：常见只读命令放行，复合命令逐段判断，重定向、命令替换和危险参数需审批；
-   文件工具放行非敏感路径；本会话精确授权（决定 011）只覆盖需要询问的操作，安全底线和明确拒绝优先；
+   文件工具放行非敏感路径，写启动脚本或 PalBot 私有目录需审批；
+   本会话精确授权（决定 011）只覆盖需要询问的操作，安全底线和明确拒绝优先；
 3. turbo：全速放行，但安全底线仍拒绝。
 """
 
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Iterator
 from enum import StrEnum
 from pathlib import Path
 
@@ -42,7 +44,7 @@ def pattern_to_regex(pattern: str, *, ignore_case: bool = False) -> re.Pattern:
 
 
 def split_shell_segments(command: str) -> list[str] | None:
-    """拆分受支持的简单复合命令；不能可靠判断的语法交给用户审批。"""
+    """拆分受支持的简单复合命令；遇到其他语法时返回 None。"""
     parts: list[str] = []
     current: list[str] = []
     i = 0
@@ -93,6 +95,41 @@ def split_shell_segments(command: str) -> list[str] | None:
     if segment:
         parts.append(segment)
     return parts
+
+
+def _fallback_shell_candidates(command: str) -> Iterator[str]:
+    """提取明显的命令边界供底线规则检查。"""
+    start = skip_until = 0
+    quote: str | None = None
+    substitutions: list[tuple[str, str | None]] = []
+    for match in re.finditer(r"""\$\(|[\\'"();&|`\r\n]""", command):
+        marker = match.group()
+        if match.start() < skip_until:
+            continue
+        if quote == "'":
+            if marker == "'":
+                quote = None
+            continue
+        if marker == "\\":
+            skip_until = match.end() + 1
+            continue
+        if marker == '"' or (marker == "'" and quote is None):
+            quote = None if quote else marker
+            continue
+
+        closing = quote is None and bool(substitutions) and marker == substitutions[-1][0]
+        if closing:
+            _, quote = substitutions.pop()
+        elif marker in ("$(", "`") or (marker == "(" and quote is None):
+            substitutions.append(("`" if marker == "`" else ")", quote))
+            quote = None
+        elif quote is not None:
+            continue
+
+        yield command[start:match.start()]
+        # 展开结束后的文字可能仍是同一个词，不视为新命令。
+        start = match.start() if closing else match.end()
+    yield command[start:]
 
 
 # ---------------------------------------------------------------------------
@@ -252,6 +289,18 @@ SENSITIVE_SUFFIXES = (
     ".key",
 )
 
+_SHELL_STARTUP_FILES = (
+    ".zshrc", ".zprofile", ".zshenv", ".zlogin",
+    ".bashrc", ".bash_profile", ".bash_login", ".profile",
+)
+
+
+def _is_private_write_path(resolved: Path) -> bool:
+    return (
+        resolved.name.casefold() in _SHELL_STARTUP_FILES
+        or resolved.is_relative_to((Path.home() / ".palbot").resolve())
+    )
+
 
 def is_sensitive_path(path: Path | str) -> bool:
     """检查是否属于受保护的敏感凭证路径。放行 .env.example 模板与业务 .jsonl 文件。"""
@@ -326,13 +375,10 @@ class ToolPolicyEvaluator:
         mode: str = "default",
         workspace: Path | str | None = None,
         memory: SessionApprovals | None = None,
-        workspace_dir: Path | str | None = None,
     ) -> None:
         self.mode = mode.lower()
-        ws = workspace if workspace is not None else workspace_dir
-        self.workspace = (
-            Path(ws).expanduser().resolve() if ws is not None else Path.cwd().resolve()
-        )
+        path = Path(workspace).expanduser() if workspace is not None else Path.cwd()
+        self.workspace = path.resolve()
         self.memory = memory if memory is not None else SessionApprovals()
 
     def is_safety_floor_command(self, command: str) -> bool:
@@ -374,6 +420,13 @@ class ToolPolicyEvaluator:
                     for segment in candidates
                 ):
                     return PermissionEffect.DENY
+            boundary_inputs = (resource,) if segments is None else segments
+            if any(
+                self.is_safety_floor_command(candidate)
+                for segment in boundary_inputs
+                for candidate in _fallback_shell_candidates(segment)
+            ):
+                return PermissionEffect.DENY
         elif tool_name in ("read_file", "write_file", "edit_file"):
             resolved = Path(resource).expanduser()
             if not resolved.is_absolute():
@@ -413,7 +466,10 @@ class ToolPolicyEvaluator:
 
         if tool_name in ("read_file", "write_file", "edit_file"):
             action = "read" if tool_name == "read_file" else "edit"
-            if self.mode != "manual" or self.memory.is_path_allowed(action, str(resolved)):
+            needs_approval = self.mode == "manual" or (
+                self.mode == "default" and action == "edit" and _is_private_write_path(resolved)
+            )
+            if not needs_approval or self.memory.is_path_allowed(action, str(resolved)):
                 return PermissionEffect.ALLOW
 
         return PermissionEffect.ASK

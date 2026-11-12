@@ -20,6 +20,9 @@ import contextlib
 import logging
 import queue
 import sys
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -122,45 +125,43 @@ def input_reader(q: queue.Queue) -> None:
             break
 
 
-def drain_queue_steer(q: queue.Queue) -> tuple[list[str], bool]:
-    """从队列中取走所有排队的插话文本，过滤空行；遇到退出命令或 EOF 时标记 want_exit。
+@dataclass
+class QueuedInput:
+    text: str
+    attachments: list[Path] = field(default_factory=list)
 
-    返回值：(插话文本列表, 是否请求退出)
-    """
+
+def merge_queued_inputs(items: Iterable[QueuedInput | str]) -> QueuedInput:
+    """把同一批输入合成一条消息，分别保留文字和附件的顺序。"""
     texts: list[str] = []
-    want_exit = False
+    attachments: list[Path] = []
+    for item in items:
+        if isinstance(item, QueuedInput):
+            attachments.extend(item.attachments)
+            text = item.text
+        else:
+            text = item
+        if text:
+            texts.append(text)
+    return QueuedInput("\n".join(texts), attachments)
+
+
+def drain_queue_steer(q: queue.Queue[QueuedInput | str | None]) -> tuple[list[QueuedInput], bool]:
+    """在工具结果闭合后提取插话，沿用普通队列的退出规则。"""
+    return drain_queued_inputs(q)
+
+
+def drain_queued_inputs(q: queue.Queue[QueuedInput | str | None]) -> tuple[list[QueuedInput], bool]:
+    """取走已有输入，保留纯附件；遇到 stdin 退出命令或 EOF 时返回退出标记。"""
+    inputs: list[QueuedInput] = []
     while True:
         try:
             item = q.get_nowait()
         except queue.Empty:
-            break
+            return inputs, False
         if item is None or (isinstance(item, str) and item.strip() in ("/exit", "/quit")):
-            want_exit = True
-            break
+            return inputs, True
         if isinstance(item, str):
-            line = item.strip()
-            if line:
-                texts.append(line)
-    return texts, want_exit
-
-
-def drain_queued_inputs(q: queue.Queue) -> tuple[list[str], bool]:
-    """取走队列中目前已有的所有输入，过滤空行；遇到退出命令或 EOF 时标记 want_exit。
-
-    返回值：(输入行列表, 是否请求退出)
-    """
-    lines: list[str] = []
-    want_exit = False
-    while True:
-        try:
-            item = q.get_nowait()
-        except queue.Empty:
-            break
-        if item is None or (isinstance(item, str) and item.strip() in ("/exit", "/quit")):
-            want_exit = True
-            break
-        if isinstance(item, str):
-            line = item.strip()
-            if line:
-                lines.append(line)
-    return lines, want_exit
+            item = QueuedInput(item.strip())
+        if item.text.strip() or item.attachments:
+            inputs.append(item)

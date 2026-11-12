@@ -1,5 +1,9 @@
 import queue
+import threading
 
+import pytest
+
+from palbot import cli
 from palbot.cli import (
     cli_approval_handler,
     drain_queue_steer,
@@ -7,6 +11,7 @@ from palbot.cli import (
     flush_pending_tty_input,
     suppress_echo,
 )
+from palbot.config import Config
 from palbot.tools import ApprovalRequest
 
 
@@ -20,7 +25,7 @@ def test_drain_queue_steer_filters_empty_and_stops_at_exit():
 
     messages, want_exit = drain_queue_steer(q)
 
-    assert messages == ["第一句", "第二句"]
+    assert [item.text for item in messages] == ["第一句", "第二句"]
     assert want_exit is True
     # 验证 /exit 后面的内容依然留在队列中
     assert q.get_nowait() == "不应该被取出的句子"
@@ -32,7 +37,7 @@ def test_drain_queue_steer_with_quit():
     q.put("/quit")
 
     messages, want_exit = drain_queue_steer(q)
-    assert messages == ["修改文件"]
+    assert [item.text for item in messages] == ["修改文件"]
     assert want_exit is True
 
 
@@ -42,7 +47,7 @@ def test_drain_queue_steer_normal():
     q.put("顺便做下这个")
 
     messages, want_exit = drain_queue_steer(q)
-    assert messages == ["你好", "顺便做下这个"]
+    assert [item.text for item in messages] == ["你好", "顺便做下这个"]
     assert want_exit is False
     assert q.empty()
 
@@ -54,7 +59,7 @@ def test_drain_queued_inputs_multiple_lines():
     q.put("第3行")
 
     lines, want_exit = drain_queued_inputs(q)
-    assert lines == ["第1行", "第2行", "第3行"]
+    assert [item.text for item in lines] == ["第1行", "第2行", "第3行"]
     assert want_exit is False
     assert q.empty()
 
@@ -65,7 +70,7 @@ def test_drain_queued_inputs_with_eof_none():
     q.put(None)
 
     lines, want_exit = drain_queued_inputs(q)
-    assert lines == ["某条消息"]
+    assert [item.text for item in lines] == ["某条消息"]
     assert want_exit is True
 
 
@@ -83,7 +88,7 @@ def test_drain_queue_steer_with_echo_suppressed_environment():
     with suppress_echo():
         msgs, want_exit = drain_queue_steer(q)
 
-    assert msgs == ["不要写成死循环"]
+    assert [item.text for item in msgs] == ["不要写成死循环"]
     assert want_exit is False
 
 
@@ -97,3 +102,40 @@ def test_cli_approval_shows_session_scope(monkeypatch, capsys):
     assert cli_approval_handler(request) == "session"
     output = capsys.readouterr().out
     assert "printf example" in output and "重启后失效" in output
+
+
+@pytest.mark.parametrize("command", ["/mode", "/permission", "/permissions"])
+def test_cli_only_mode_shows_permission_status(tmp_path, monkeypatch, capsys, command):
+    config = Config(
+        api_key="fake-key", base_url="https://example.invalid", model="fake-model",
+        workspace_dir=tmp_path, session_path=tmp_path / "session.jsonl",
+    )
+    monkeypatch.setattr(cli, "load_config", lambda: config)
+    monkeypatch.setattr(cli, "load_environment", dict)
+    monkeypatch.setattr(cli, "setup_logging", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli, "OpenAI", lambda **kwargs: None)
+    monkeypatch.setattr("palbot.media.DEFAULT_MEDIA_DIR", tmp_path / "media")
+    for setter in ("set_workspace", "set_permission_mode", "set_sandbox_terminal",
+                   "set_approval_handler"):
+        monkeypatch.setattr(cli, setter, None)
+
+    # 等 CLI 进入空闲读输入的分支，避免把斜杠命令作为排队的旧输入合并。
+    waiting = threading.Event()
+    monkeypatch.setattr(cli, "flush_pending_tty_input", waiting.set)
+
+    def read_input(q):
+        waiting.wait(5)
+        q.put(command)
+        q.put(None)
+
+    seen = []
+
+    def fake_agent(_client, _model, history, *_args, **_kwargs):
+        seen.extend(history)
+
+    monkeypatch.setattr(cli, "input_reader", read_input)
+    monkeypatch.setattr(cli, "agent_loop", fake_agent)
+    cli.main()
+
+    assert ("当前审批模式" in capsys.readouterr().out) == (command == "/mode")
+    assert seen == ([] if command == "/mode" else [{"role": "user", "content": command}])

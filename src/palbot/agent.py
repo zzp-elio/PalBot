@@ -12,6 +12,7 @@ from typing import Any
 import openai
 
 from palbot.config import available_dotenv_names
+from palbot.input import QueuedInput, merge_queued_inputs
 from palbot.logs import base_url_host, event, tool_context, turn_context
 from palbot.media import create_multimodal_message
 from palbot.stream import TurnAssembler
@@ -269,7 +270,7 @@ def agent_loop(
     on_delta: Callable[[str], None],
     *,
     cache_key: str,
-    drain_steer: Callable[[], list[str]],
+    drain_steer: Callable[[], list[QueuedInput] | list[str]],
     on_reasoning_delta: Callable[[str], None] | None = None,
     on_reasoning_done: Callable[[], None] | None = None,
     on_usage: Callable[[int, int], None] | None = None,
@@ -455,11 +456,23 @@ def agent_loop(
             # 2. 借鉴 Pi 与 Nanobot：若排队中有多条插话（如用户连续敲回车发了多条短消息），
             #    用换行 '\n' 原子合并为单条规范 user 消息，保证对话轮次严格交替，
             #    并让模型在统一的注意力上下文中理解完整诉求，避免连续多个 role: user 导致碎片化。
-            steer_texts = [text for text in drain_steer() if text]
-            if steer_texts:
-                user_msg = {"role": "user", "content": "\n".join(steer_texts)}
-                history.append(user_msg)
-                on_item(user_msg)
+            steer = merge_queued_inputs(drain_steer())
+            if steer.attachments:
+                try:
+                    user_msg = create_multimodal_message(steer.text, attachments=steer.attachments)
+                except Exception:
+                    event(logger, "input.attachment_dropped", level=logging.WARNING,
+                          exc_info=True, stack_only=True, reason="interjection_assembly_error",
+                          count=len(steer.attachments))
+                    if not steer.text:
+                        continue
+                    user_msg = {"role": "user", "content": steer.text}
+            elif steer.text:
+                user_msg = {"role": "user", "content": steer.text}
+            else:
+                continue
+            history.append(user_msg)
+            on_item(user_msg)
 
         limit_notice = "（已达到工具调用轮数上限，本回合停止）"
         on_text(limit_notice, None)
@@ -478,7 +491,7 @@ def step(
     *,
     cache_key: str,
     attachments: list[Path | str] | None = None,
-    drain_steer: Callable[[], list[str]] | None = None,
+    drain_steer: Callable[[], list[QueuedInput] | list[str]] | None = None,
     on_reasoning_delta: Callable[[str], None] | None = None,
     on_reasoning_done: Callable[[], None] | None = None,
     on_usage: Callable[[int, int], None] | None = None,

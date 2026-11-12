@@ -34,7 +34,7 @@ from textual.worker import Worker, WorkerState
 
 from palbot.agent import RequestHistory, StreamIncompleteError, agent_loop
 from palbot.config import available_dotenv_names, load_config, load_environment
-from palbot.input import drain_queue_steer, drain_queued_inputs
+from palbot.input import QueuedInput, drain_queue_steer, drain_queued_inputs, merge_queued_inputs
 from palbot.logs import app_logging, setup_logging
 from palbot.logs import event as log_event
 from palbot.media import (
@@ -606,7 +606,7 @@ class PalBotApp(App):
         self.sandbox_read_paths = sandbox_read_paths
         self.request_history = RequestHistory()
 
-        self.input_queue: queue.Queue[str | None] = queue.Queue()
+        self.input_queue: queue.Queue[QueuedInput | str | None] = queue.Queue()
         self._turn_state = "idle"
         self._turn_control: TurnControl | None = None
         self._turn_worker: Worker | None = None
@@ -909,7 +909,7 @@ class PalBotApp(App):
             return
 
         # 权限模式查看与切换命令
-        if text in ("/mode", "/permissions", "/permission"):
+        if text == "/mode":
             mode = get_permission_mode() if get_permission_mode is not None else "default"
             sb = (
                 "开启 (ON)"
@@ -1040,12 +1040,9 @@ class PalBotApp(App):
 
         # 1. 若当前 Agent 处于忙碌状态：将输入送入插话队列，界面立即渲染插话反馈
         if self.is_busy:
-            if attachments:
-                log_event(logger, "input.attachment_dropped", level=logging.WARNING,
-                          reason="interjection", count=len(attachments))
-            interject_text = text if text else (" ".join(p.name for p in attachments))
-            self.input_queue.put(interject_text)
-            await scroll.mount(InterjectionCard(interject_text))
+            self.input_queue.put(QueuedInput(text, attachments))
+            preview = " ".join([text, *(p.name for p in attachments)]).strip()
+            await scroll.mount(InterjectionCard(preview))
             scroll.scroll_end(animate=True)
             if self._turn_state == "stopping":
                 self._update_status_bar("[bold yellow]● 正在停止，消息已排队...[/bold yellow]")
@@ -1125,7 +1122,7 @@ class PalBotApp(App):
         def on_usage(cached: int, total: int) -> None:
             self.call_from_thread(self._handle_usage, cached, total)
 
-        def drain_steer() -> list[str]:
+        def drain_steer() -> list[QueuedInput]:
             msgs, _ = drain_queue_steer(self.input_queue)
             return msgs
 
@@ -1256,12 +1253,14 @@ class PalBotApp(App):
             self.exit()
             return
         # 检查队列中是否有尚未消化的遗留输入
-        queued_lines, _ = drain_queued_inputs(self.input_queue)
-        if queued_lines:
-            combined = "\n".join(queued_lines)
+        queued_inputs, _ = drain_queued_inputs(self.input_queue)
+        if queued_inputs:
+            combined = merge_queued_inputs(queued_inputs)
             scroll = self.query_one("#chat-scroll", VerticalScroll)
             try:
-                user_item = create_multimodal_message(combined)
+                user_item = create_multimodal_message(
+                    combined.text, attachments=combined.attachments,
+                )
             except ValueError as e:
                 scroll.mount(SystemNoticeCard(str(e)))
                 self._update_status_bar("[dim]● 排队指令有误 | 就绪[/dim]")
@@ -1269,10 +1268,12 @@ class PalBotApp(App):
             except Exception:
                 log_event(logger, "input.attachment_dropped", level=logging.WARNING,
                           exc_info=True, stack_only=True, reason="queued_assembly_error")
-                user_item = {"role": "user", "content": combined}
+                if not combined.text:
+                    self._refresh_default_status()
+                    return
+                user_item = {"role": "user", "content": combined.text}
             self.history.append(user_item)
             append_items(self.session_path, [user_item])
-            scroll = self.query_one("#chat-scroll", VerticalScroll)
             display_text = extract_text_content(user_item["content"])
             scroll.mount(UserMessageCard(display_text))
             self._turn_state = "running"

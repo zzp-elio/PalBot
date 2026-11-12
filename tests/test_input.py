@@ -7,6 +7,7 @@ import termios
 from unittest.mock import MagicMock
 
 from palbot.input import (
+    QueuedInput,
     drain_queue_steer,
     drain_queued_inputs,
     flush_pending_tty_input,
@@ -24,7 +25,7 @@ def test_drain_queue_steer_extracts_texts_and_ignores_empty_lines():
     q.put("第二句插话  ")
 
     texts, want_exit = drain_queue_steer(q)
-    assert texts == ["第一句插话", "第二句插话"]
+    assert texts == [QueuedInput("第一句插话"), QueuedInput("第二句插话")]
     assert want_exit is False
     assert q.empty()
 
@@ -36,7 +37,7 @@ def test_drain_queue_steer_handles_exit_command():
     q.put("被丢弃的后续")
 
     texts, want_exit = drain_queue_steer(q)
-    assert texts == ["你好"]
+    assert texts == [QueuedInput("你好")]
     assert want_exit is True
 
 
@@ -55,8 +56,18 @@ def test_drain_queued_inputs_handles_quit():
     q.put("/quit")
 
     lines, want_exit = drain_queued_inputs(q)
-    assert lines == ["line 1"]
+    assert lines == [QueuedInput("line 1")]
     assert want_exit is True
+
+
+def test_queue_keeps_attachments_without_text(tmp_path):
+    attachment = QueuedInput("", [tmp_path / "photo.png"])
+    q = queue.Queue()
+    q.put(QueuedInput("  "))
+    q.put(attachment)
+    q.put("第二条")
+
+    assert drain_queued_inputs(q) == ([attachment, QueuedInput("第二条")], False)
 
 
 def test_input_reader_reads_lines_and_puts_none_on_eof(monkeypatch):

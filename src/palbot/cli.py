@@ -13,6 +13,7 @@ from openai import OpenAI
 from palbot.agent import RequestHistory, StreamIncompleteError, agent_loop
 from palbot.config import load_config, load_environment
 from palbot.input import (
+    QueuedInput,
     drain_queue_steer,
     drain_queued_inputs,
     flush_pending_tty_input,
@@ -90,7 +91,7 @@ def main() -> None:
     # 为什么输入用 daemon 后台线程读取、agent 留在主线程：
     # Python 的信号（KeyboardInterrupt）只在主线程分发。agent 留在主线程才能响应 Ctrl+C 中断；
     # 输入线程设为 daemon 可以在主线程退出时随之退出，避免阻止进程关闭。
-    input_queue: queue.Queue = queue.Queue()
+    input_queue: queue.Queue[QueuedInput | str | None] = queue.Queue()
     reader_thread = threading.Thread(target=input_reader, args=(input_queue,), daemon=True)
     reader_thread.start()
 
@@ -140,7 +141,7 @@ def main() -> None:
         else:
             print(f"PalBot> {text}")
 
-    def drain_steer() -> list[str]:
+    def drain_steer() -> list[QueuedInput]:
         """忙碌时取走排队的插话文本；若用户输入了 /exit 则标记退出但不发给模型。"""
         nonlocal should_exit, streaming, reasoning_streaming
         msgs, want_exit = drain_queue_steer(input_queue)
@@ -154,7 +155,7 @@ def main() -> None:
                 print()
                 streaming = False
             for msg in msgs:
-                print(f"  [已接收插话] {msg}")
+                print(f"  [已接收插话] {msg.text}")
         return msgs
 
     with app_logging(logger, "cli", config, session_path, len(history)):
@@ -166,7 +167,7 @@ def main() -> None:
                 break
             if queued_lines:
                 print(f"还有 {len(queued_lines)} 条排队的输入，将合并作为下一条发送")
-                lines = queued_lines
+                lines = [item.text for item in queued_lines]
                 if want_exit:
                     should_exit = True
             else:
@@ -199,12 +200,12 @@ def main() -> None:
 
                 # 快速斜杠指令拦截
                 if (
-                    first_item in ("/mode", "/permissions", "/permission")
+                    first_item == "/mode"
                     or first_item.startswith("/mode ")
                     or first_item in ("/turbo", "/default", "/manual", "/sandbox")
                     or first_item.startswith("/sandbox ")
                 ):
-                    if first_item in ("/mode", "/permissions", "/permission"):
+                    if first_item == "/mode":
                         m = get_permission_mode() if get_permission_mode is not None else "default"
                         s = (
                             "开启 [ON]"
@@ -249,7 +250,7 @@ def main() -> None:
                 lines = [first_item]
                 # 取出伴随第一条同时在队列中的其余已有输入
                 more_lines, want_exit = drain_queued_inputs(input_queue)
-                lines.extend(more_lines)
+                lines.extend(item.text for item in more_lines)
                 if want_exit:
                     should_exit = True
 

@@ -18,10 +18,14 @@ from unittest.mock import MagicMock
 
 import pytest
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
+from PIL import Image
 from textual.containers import VerticalScroll
 from textual.widgets import Button, Input, Label
 
 import palbot.__main__
+from palbot.input import QueuedInput
+from palbot.session import load_history
+from palbot.tools import TOOL_HANDLERS
 from palbot.tui import (
     AssistantMessageCard,
     CacheStatsCard,
@@ -296,7 +300,7 @@ def test_tui_app_busy_interjection_handling(tmp_path):
             assert inp.value == ""
 
             # 验证队列中安全捕获插话
-            assert app.input_queue.get_nowait() == "插话：不要写循环"
+            assert app.input_queue.get_nowait() == QueuedInput("插话：不要写循环")
 
             # 验证视口中立即呈现插话反馈卡片
             assert len(scroll.children) == 1
@@ -305,6 +309,109 @@ def test_tui_app_busy_interjection_handling(tmp_path):
             assert "不要写循环" in str(interjection.render())
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("command", ["/mode", "/permission", "/permissions"])
+def test_tui_only_mode_shows_permission_status(tmp_path, monkeypatch, command):
+    monkeypatch.setattr("palbot.media.DEFAULT_MEDIA_DIR", tmp_path / "media")
+    monkeypatch.setattr(PalBotApp, "run_agent_turn_worker", lambda *_: None)
+
+    async def drive():
+        app = PalBotApp(client=None, session_path=tmp_path / "session.jsonl")
+        async with app.run_test() as pilot:
+            app.query_one("#prompt-input", Input).value = command
+            await pilot.press("enter")
+            if command == "/mode":
+                assert "当前审批模式" in str(app.query_one(SystemNoticeCard).render())
+                assert not app.history
+            else:
+                assert not app.query(SystemNoticeCard)
+                assert app.history == [{"role": "user", "content": command}]
+
+    asyncio.run(drive())
+
+
+@pytest.mark.parametrize("after_tool", [True, False])
+@pytest.mark.parametrize("prompt", ["请看图片", ""])
+def test_tui_busy_interjection_sends_attachment(tmp_path, monkeypatch, caplog, after_tool, prompt):
+    photo = tmp_path / "photo.png"
+    Image.new("RGB", (8, 8), "blue").save(photo)
+    monkeypatch.setattr("palbot.media.DEFAULT_MEDIA_DIR", tmp_path / "media")
+    monkeypatch.setitem(TOOL_HANDLERS, "read_file", lambda path: "测试工具结果")
+    ready = threading.Event()
+    released = threading.Event()
+    tool = ResponseFunctionToolCall(
+        type="function_call", call_id="interjection-read", name="read_file",
+        arguments='{"path":"note.txt"}',
+    )
+    answer = ResponseOutputMessage(
+        id="interjection-answer", type="message", role="assistant", status="completed",
+        content=[{"type": "output_text", "text": "收到", "annotations": []}],
+    )
+
+    class Client:
+        def __init__(self):
+            self.responses = self
+            self.calls = []
+
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            first = len(self.calls) == 1
+
+            def stream():
+                if first:
+                    ready.set()
+                    if not released.wait(5):
+                        raise TimeoutError("插话未发送")
+                item = tool if first and after_tool else answer
+                yield SimpleNamespace(type="response.output_item.done", item=item)
+                yield SimpleNamespace(type="response.completed")
+
+            return stream()
+
+    async def drive():
+        client = Client()
+        session = tmp_path / "session.jsonl"
+        app = PalBotApp(client=client, session_path=session)
+        async with app.run_test() as pilot:
+            try:
+                inp = app.query_one("#prompt-input", Input)
+                inp.value = "开始"
+                await pilot.press("enter")
+                for _ in range(200):
+                    if ready.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert ready.is_set()
+
+                inp.value = str(photo)
+                await pilot.press("enter")
+                assert app.pending_attachments == [photo]
+                inp.value = prompt
+                await pilot.press("enter")
+                assert app.pending_attachments == []
+                assert "photo.png" in str(app.query_one(InterjectionCard).render())
+
+                released.set()
+                for _ in range(200):
+                    if len(client.calls) == 2 and not app.is_busy:
+                        break
+                    await asyncio.sleep(0.01)
+                assert len(client.calls) == 2 and not app.is_busy
+                wire = client.calls[1]["input"]
+                tool_output_sent = any(item.get("type") == "function_call_output" for item in wire)
+                assert tool_output_sent == after_tool
+                content = [item for item in wire if item.get("role") == "user"][-1]["content"]
+                image = next(block for block in content if block["type"] == "input_image")
+                assert image["image_url"].startswith("data:image/png;base64,")
+                assert any(block.get("text") == prompt for block in content) == bool(prompt)
+                saved = [item for item in load_history(session) if item.get("role") == "user"][-1]
+                assert saved["content"][0]["file_name"] == "photo.png"
+                assert "input.attachment_dropped" not in caplog.text
+            finally:
+                released.set()
+
+    asyncio.run(drive())
 
 
 def test_tui_app_ctrl_c_interrupt_handling(tmp_path):

@@ -430,6 +430,63 @@ def test_split_shell_segments_rejects_unsupported_syntax():
         assert split_shell_segments(command) is None, command
 
 
+@pytest.mark.parametrize("command", [
+    "echo $(diskutil eraseDisk JHFS+ x disk2)",
+    "printf ok\nmkfs /dev/x",
+    "echo $(date); mkfs /dev/x",
+    "echo ok & mkfs /dev/x",
+    "echo $(date) | mkfs /dev/x",
+    "echo ok\n(mkfs /dev/x)",
+    'echo "$(mkfs /dev/x)"',
+    'echo "`mkfs /dev/x`"',
+])
+def test_fallback_boundaries_apply_existing_safety_floor(command):
+    assert split_shell_segments(command) is None
+    memory = SessionApprovals()
+    memory.allow_command(command)
+    for mode in ("manual", "default", "turbo"):
+        evaluator = ToolPolicyEvaluator(mode=mode, memory=memory)
+        assert evaluator.evaluate("run_shell", command) == PermissionEffect.DENY
+
+
+@pytest.mark.parametrize("command", [
+    "echo $(date)",
+    """echo 'text; mkfs /dev/x' "$(date)" """,
+    """echo "text; mkfs /dev/x" "$(date)" """,
+    r"echo $(date) \; mkfs /dev/x",
+    "echo $(date)mkfs-note",
+])
+def test_fallback_without_safety_floor_keeps_mode_and_session_behavior(command):
+    assert split_shell_segments(command) is None
+    memory = SessionApprovals()
+    for mode in ("manual", "default", "turbo"):
+        expected = PermissionEffect.ALLOW if mode == "turbo" else PermissionEffect.ASK
+        assert ToolPolicyEvaluator(mode=mode).evaluate("run_shell", command) == expected
+    memory.allow_command(command)
+    for mode in ("manual", "default"):
+        evaluator = ToolPolicyEvaluator(mode=mode, memory=memory)
+        assert evaluator.evaluate("run_shell", command) == PermissionEffect.ALLOW
+
+
+def test_supported_segments_keep_existing_safety_floor_and_mode_behavior():
+    for mode in ("manual", "default", "turbo"):
+        evaluator = ToolPolicyEvaluator(mode=mode)
+        assert evaluator.evaluate("run_shell", "ls; mkfs /dev/x") == PermissionEffect.DENY
+        expected = PermissionEffect.ASK if mode == "manual" else PermissionEffect.ALLOW
+        assert evaluator.evaluate("run_shell", "ls; git status") == expected
+
+
+@pytest.mark.parametrize("command", [
+    "(mkfs /dev/x)",
+    "ls; (mkfs /dev/x)",
+    "ls && (diskutil eraseDisk x)",
+])
+@pytest.mark.parametrize("mode", ["turbo", "default"])
+def test_supported_segments_check_safety_floor_inside_parentheses(command, mode):
+    evaluator = ToolPolicyEvaluator(mode=mode)
+    assert evaluator.evaluate("run_shell", command) == PermissionEffect.DENY
+
+
 def test_session_shell_approval_matches_only_complete_command():
     memory = SessionApprovals()
     evaluator = ToolPolicyEvaluator(mode="manual", memory=memory)
@@ -494,6 +551,48 @@ def test_file_action_approval_memory(tmp_path):
     assert evaluator.evaluate("read_file", "notes.txt") == PermissionEffect.ASK
 
 
+@pytest.mark.parametrize("path", [
+    "~/.zshrc", "~/.zprofile", "~/.zshenv", "~/.zlogin", "~/.ZSHRC",
+    "~/.bashrc", "~/.bash_profile", "~/.bash_login", "~/.profile",
+    "~/.palbot/main.jsonl", "~/.palbot/config.toml", "~/.palbot/logs/palbot.log",
+    "scripts/.bashrc",
+])
+def test_default_asks_to_change_private_paths(tmp_path, path):
+    default = ToolPolicyEvaluator(mode="default", workspace=tmp_path)
+    turbo = ToolPolicyEvaluator(mode="turbo", workspace=tmp_path)
+
+    assert default.evaluate("read_file", path) == PermissionEffect.ALLOW
+    for tool in ("write_file", "edit_file"):
+        assert default.evaluate(tool, path) == PermissionEffect.ASK
+        assert turbo.evaluate(tool, path) == PermissionEffect.ALLOW
+
+
+def test_default_private_write_approval_applies_only_to_exact_path(tmp_path):
+    memory = SessionApprovals()
+    evaluator = ToolPolicyEvaluator(workspace=tmp_path, memory=memory)
+    path = tmp_path.resolve() / ".zshrc"
+    memory.allow_path("read", str(path))
+    assert evaluator.evaluate("edit_file", ".zshrc") == PermissionEffect.ASK
+
+    memory.allow_path("edit", str(path))
+    for tool in ("write_file", "edit_file"):
+        assert evaluator.evaluate(tool, ".zshrc") == PermissionEffect.ALLOW
+        assert evaluator.evaluate(tool, "other/.zshrc") == PermissionEffect.ASK
+        for ordinary in ("README.md", "~/notes.txt", "~/.palbot-backup/main.jsonl", "~/.gitconfig"):
+            assert evaluator.evaluate(tool, ordinary) == PermissionEffect.ALLOW
+
+
+@pytest.mark.parametrize("mode", ["default", "turbo"])
+def test_sensitive_file_denial_precedes_private_write_approval(tmp_path, mode):
+    memory = SessionApprovals()
+    evaluator = ToolPolicyEvaluator(mode=mode, workspace=tmp_path, memory=memory)
+    for path in (tmp_path / ".env", tmp_path / ".palbot" / "server.pem", tmp_path / "id_ed25519"):
+        resolved = str(path.resolve())
+        memory.allow_path("edit", resolved)
+        for tool in ("write_file", "edit_file"):
+            assert evaluator.evaluate(tool, resolved) == PermissionEffect.DENY
+
+
 def test_tool_policy_evaluator_file_tools(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -502,7 +601,7 @@ def test_tool_policy_evaluator_file_tools(tmp_path):
     outside_file = outside_dir / "notes.txt"
     outside_file.write_text("outside content")
 
-    evaluator = ToolPolicyEvaluator(mode="default", workspace_dir=ws)
+    evaluator = ToolPolicyEvaluator(mode="default", workspace=ws)
 
     # default 模式：纯看操作类型与安全底线，不越界判断工作区（空间由沙箱负责）
     # 无论工作区内还是外部，普通文件读写均 ALLOW
@@ -512,12 +611,12 @@ def test_tool_policy_evaluator_file_tools(tmp_path):
     assert evaluator.evaluate("write_file", str(outside_file)) == PermissionEffect.ALLOW
 
     # manual 模式：变动与读写均需审批 (ASK)
-    manual_evaluator = ToolPolicyEvaluator(mode="manual", workspace_dir=ws)
+    manual_evaluator = ToolPolicyEvaluator(mode="manual", workspace=ws)
     assert manual_evaluator.evaluate("read_file", str(outside_file)) == PermissionEffect.ASK
     assert manual_evaluator.evaluate("write_file", str(outside_file)) == PermissionEffect.ASK
 
     # turbo 模式：写操作全速放行 (ALLOW)
-    turbo_evaluator = ToolPolicyEvaluator(mode="turbo", workspace_dir=ws)
+    turbo_evaluator = ToolPolicyEvaluator(mode="turbo", workspace=ws)
     assert turbo_evaluator.evaluate("write_file", str(outside_file)) == PermissionEffect.ALLOW
 
     # 底线防御 (Safety Floor)：无论 turbo 还是 default，敏感凭证一律 DENY

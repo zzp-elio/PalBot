@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- task-001 ~ task-041、task-043 ~ task-045 已完成。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。
+- task-001 ~ task-041、task-043 ~ task-049 已完成。task-046 ~ task-049 已逐卡自测，待审查。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。
 
 ## 任务索引
 
@@ -54,6 +54,10 @@
 - [task-041](docs/tasks/task-041.md) | done | 文档整批更新（guide/05 重写、testing、STATE 路线图、README、guide 与 research 索引、已完成卡追加备注）
 - [task-044](docs/tasks/task-044.md) | done | 日志系统第一版：~/.palbot/logs/palbot.log 轮转文本日志，记录关键运行事件（含 reasoning_stale），顺带修 agent.py:276 print 和 .gitignore:9
 - [task-045](docs/tasks/task-045.md) | done | 普通配置改由 ~/.palbot/config.toml 提供，.env 只放密钥和身份
+- [task-046](docs/tasks/task-046.md) | done | 插话把附件一起交给模型
+- [task-047](docs/tasks/task-047.md) | done | default 下改启动脚本和会话文件先审批
+- [task-048](docs/tasks/task-048.md) | done | 拆不开的命令也按边界检查安全底线
+- [task-049](docs/tasks/task-049.md) | done | 删除 /permissions 别名和多余的 workspace_dir 参数
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
@@ -64,7 +68,8 @@
 - 调研并实现：后台任务，以及完成后主动通知用户
 - 调研并实现：任务系统，能感知多个任务及其进展
 - 调研并实现：agent team / 子 agent，但是我觉得什么事情应该直接交给当前正在跟我对话的这个“主”Agent，什么事情应该使用agent team，这个是一个应该讨论的事情，要不要设计为Agentic的形式让Agent自己判断？
-- 权限相关的后续事项见 [task-042](docs/tasks/task-042.md)
+- 权限等后续事项见 [task-042](docs/tasks/task-042.md) 待讨论备忘，已裁决事项拆入 [task-046](docs/tasks/task-046.md) 至 [task-049](docs/tasks/task-049.md)
+- 调研并实现：用一个速度很快的审阅模型判断命令是否该执行（防 LLM 手抖，不是防黑客；需先详细调研，现在不定方案）
 - 调研并实现：记忆系统（参考备忘见 [agent-memory-references](docs/research/agent-memory-references.md)）
 - 调研并实现：Skills
 - 调研并实现：上下文压缩（与长期记忆分开；参考备忘同上）

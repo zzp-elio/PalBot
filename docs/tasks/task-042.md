@@ -52,21 +52,29 @@ created: 2026-11-11
 
 - task-038 之后「记住」只在本会话内存里。需要讨论是否做一个斜杠命令，列出本会话已允许的完整命令和文件操作，并能撤销某一条。参考 Codex 的会话审批缓存（`core/src/tools/sandboxing.rs:72-115`）、OpenMausBot 的管理界面（`src/components/CommandAllowlistDialog.tsx`）。
 
+- **2026-11-12 讨论结论**：不做查看和撤销本会话记住的命令（退出重开即清空）。删除 `/permissions` 和 `/permission` 别名，只留 `/mode`。→ [task-049](task-049.md)
+
 ### 4. S14：忙碌时插话会丢掉附件
 
 - `tui.py:1016-1020`：Agent 忙碌时，插话只把 `text` 放进 `input_queue`；如果只发了附件没写字，就只发出文件名拼成的字符串（`" ".join(p.name for p in attachments)`）。附件本身没有进入模型输入（`attachments` 在 `:865-866` 已经从 `pending_attachments` 取出并清空）。
 - 待定：忙碌时附件是排队到下一轮，还是插话也支持多模态。
+
+- **2026-11-12 讨论结论**：要做。插话也把附件带上，模型和空闲时一样能看到文件。→ [task-046](task-046.md)
 
 ### 5. S16：`tools.py` 模块级全局状态
 
 - `tools.py:66-70`：`_WORKSPACE`、`_PERMISSION_MODE`、`_SANDBOX_TERMINAL`、`_APPROVAL_MEMORY`、`_APPROVAL_HANDLER` 五个模块级可变变量，`set_workspace` 等函数用 `global` 改写。和 AGENTS.md 第 41 行「不使用模块级可变全局状态」冲突。
 - 现在只有一个 UI、一个会话，问题不大；以后接 Telegram / 微信 / QQ 多个渠道时，模式、记忆、沙箱、审批回调需要**按会话隔离**。等真正开始做多渠道时再改（三次法则）。
 
+- **2026-11-12 讨论结论**：不做全局变量重构。产品是一个后台、多扇门、同一份对话（同步聊天记录）。共享模式、工作区、「记住」和历史是目标，不是问题。多渠道时要注意：审批界面按当时使用的入口呈现；各前端进同一条队列、一次只跑一个回合。这些等真正做多渠道时再处理。
+
 ### 6. S19：`agent.py` 直接 `print`
 
 → `:276` 并入 [task-044](task-044.md)；`:202`、`:248` 仍待讨论
 
 - `agent.py:202`（`[思考]`）、`:248`（`[缓存]`）、`:276`（`[工具]`）在没有传回调时直接 `print`。多 UI 时应全部改成回调，核心循环不碰终端。和第 5 条一起讨论。
+
+- **2026-11-12 讨论结论**：不做。TUI 已用回调显示思考过程和缓存命中，用户能看到的那个提示没有问题。核心里剩下的后备打印用户看不见，不影响使用。
 
 ### 7. S20：`.gitignore` 行尾注释无效
 
@@ -80,10 +88,14 @@ created: 2026-11-11
 - **文件工具在沙箱关闭时可写工作区外，包括 `~/.palbot`**：default 模式下 `write_file` / `edit_file` 对非敏感路径直接放行（决定 009 边界）。`~/.palbot/main.jsonl`（会话历史）、`~/.zshrc` 这类文件都能被改，且不弹窗。task-034 备注也记录了文件工具没有套用 Seatbelt 的私有目录规则（会话目录放进工作区时 `read_file` 仍可读）。待讨论：文件工具是否对 `~/.palbot`、shell 启动文件等加一组私有路径规则（参考 sandbox-runtime `src/sandbox/sandbox-utils.ts:21-37` 的 `DANGEROUS_FILES`），还是维持「沙箱关 = 信任模式」并在文档里写清楚。
 - **`ToolPolicyEvaluator.__init__` 的 `workspace_dir` 别名参数**（038 后在 `security.py:300、303`）在 src 和 tests 里都没有调用方，是兼容残留。038 完成后仍在，拆一张小清理卡。
 
+- **2026-11-12 讨论结论**：要做，见决定 [017](../decisions/017-default下写私有路径需审批.md)。Turbo 不变；default 只收紧写和改（启动脚本、`~/.palbot`），不收紧读。→ [task-047](task-047.md)。`workspace_dir` 别名一并删除。→ [task-049](task-049.md)
+
 ### 9. Turbo 下拆不开的命令绕过 Safety Floor（task-037/038 复审 L1，原有问题）
 
 - **现象**：`split_shell_segments` 遇到换行、`$(`、反引号等拆不开时返回 `None`，`evaluate` 只对整串做底线检查，而底线规则（`SAFETY_FLOOR_PATTERNS`）按命令开头锚定。Turbo 下直接放行。复审实测（只调判定函数，不执行）：`echo $(diskutil eraseDisk JHFS+ x disk2)`、`'echo a\nmkfs /dev/x'` 在 turbo = ALLOW（default = ASK）；b20cbed 基线同样 ALLOW，不是 038 引入。`ls; mkfs /dev/x` 这种能拆开的命令三种模式都 DENY，没问题。
 - **待定**：二选一或组合——(a) 拆不开时在整串里按命令边界（行首、`;`、`&`、`|`、`\n`、`(`、`` ` ``、`$(` 之后）搜索底线关键词；(b) Turbo 下拆不开的命令降级为 ASK（会让 Turbo 不再「全速」，需用户拍板）。参考 Codex 对 `bash -lc` 的解析（`command_canonicalization.rs`）和 letta-code 的 shell 解析。
+
+- **2026-11-12 讨论结论**：做 (a)，不做 (b)。只补句子里已经写出来的危险词，然后停止；不追其他绕法。防御目标是 LLM 手抖，不是黑客。见决定 [018](../decisions/018-拆不开的命令按边界检查底线.md)。→ [task-048](task-048.md)。未来若用快速审阅模型按意图判断，见 STATE 路线图，不在本条实施。
 
 ## 验收
 
@@ -98,3 +110,5 @@ created: 2026-11-11
 
 - 本卡不改代码、不写决定。需要新决定的条目，在拆出的卡里写。
 - 拆卡顺序建议：1（日志，用户最关心）→ 2（小改动）→ 7（一行修改）→ 其余按需。
+
+- **2026-11-12**：条目均已有去处（拆卡或明确不做）。本卡是否标成 done，由用户决定。建议实施顺序：046（插话附件）→ 047（default 写私有路径）→ 048（底线边界检查）→ 049（清理）；047 与 048 都改 `security.py`，不要并行。

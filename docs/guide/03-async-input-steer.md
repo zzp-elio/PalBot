@@ -190,15 +190,19 @@ for i, call in enumerate(calls):
 # 1. 保证每一个 function_call 都有对应的 function_call_output 紧紧跟随；
 # 2. 避免破坏调用配对；
 # 3. 等这批工具结果全部落盘后插入用户消息，模型在下一次发起请求时能完整感知！
-for text in drain_steer():
-    if text:
-        user_msg = {"role": "user", "content": text}
-        history.append(user_msg)
-        on_item(user_msg)
+steer = merge_queued_inputs(drain_steer())
+if steer.attachments:
+    user_msg = create_multimodal_message(steer.text, attachments=steer.attachments)
+elif steer.text:
+    user_msg = {"role": "user", "content": steer.text}
+else:
+    continue
+history.append(user_msg)
+on_item(user_msg)
 ```
 
 **安全性论证**：
-- 用户在中途打下的字，被安全地缓冲在内存队列中；
+- TUI 在内存队列中分别保留插话的文字和附件路径，CLI 仍然提交纯文字；
 - 只有当前批次所有的工具调用全部顺利执行、且闭合的 `function_call_output` 均已落盘后，`drain_steer()` 才会开闸放水；
 - 此时追加 `role: "user"` 消息，完全符合 OpenAI Responses API 的规范，下一轮请求将把**工具结果与用户纠偏指令一次性喂给大模型**，实现了真正的无感协同。
 
@@ -240,7 +244,7 @@ except KeyboardInterrupt:
 | **后台输入采集体** | [`src/palbot/input.py`](../../src/palbot/input.py) | `input_reader()` | 后台 daemon 线程循环，持续读取 stdin 并推入队列 |
 | **插话安全排空提取** | [`src/palbot/input.py`](../../src/palbot/input.py) | `drain_queue_steer()` | 非阻塞排空排队文字，识别 `/exit`、`/quit` 退出指令 |
 | **多行就绪输入排空** | [`src/palbot/input.py`](../../src/palbot/input.py) | `drain_queued_inputs()` | 主线程启动时提取多行批处理输入 |
-| **插话安全事务边界** | [`src/palbot/agent.py`](../../src/palbot/agent.py) | `for text in drain_steer():` | 工具结果完整闭合后，在调模型前注入 `user` 消息 |
+| **插话安全事务边界** | [`src/palbot/agent.py`](../../src/palbot/agent.py) | `merge_queued_inputs(drain_steer())` | 工具结果完整闭合后，在调模型前注入 `user` 消息 |
 | **主线程短超时监听** | [`src/palbot/cli.py`](../../src/palbot/cli.py) | `input_queue.get(timeout=0.5)` | 兼顾等待输入与 Ctrl+C 秒级响应 |
 | **守护线程初始化** | [`src/palbot/cli.py`](../../src/palbot/cli.py) | `threading.Thread(daemon=True)` | 确保主线程退出时操作系统自动回收子线程 |
 
