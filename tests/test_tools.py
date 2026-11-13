@@ -138,14 +138,14 @@ def test_symlink_escape_rejected(tmp_path):
         read_file("env_link")
 
 
-def test_run_shell_and_truncate(tmp_path, monkeypatch):
+def test_run_shell_and_truncate(tmp_path, monkeypatch, shell_jobs):
     monkeypatch.chdir(tmp_path)
     set_workspace(tmp_path)
-    assert "hi" in run_shell("echo hi")
+    assert "hi" in run_shell("echo hi", jobs=shell_jobs)
     assert "已截断" in truncate("x" * 50, limit=10)
 
 
-def test_interrupted_shell_elapsed_excludes_approval_wait(tmp_path):
+def test_interrupted_shell_elapsed_excludes_approval_wait(tmp_path, shell_jobs):
     previous = (
         get_permission_mode(), get_workspace(), is_sandbox_terminal_enabled(),
         get_approval_handler(),
@@ -162,7 +162,7 @@ def test_interrupted_shell_elapsed_excludes_approval_wait(tmp_path):
 
     def run():
         try:
-            run_shell("echo $$ > pid.txt; exec sleep 5", control=control)
+            run_shell("echo $$ > pid.txt; exec sleep 5", control=control, jobs=shell_jobs)
         except TurnInterrupted as exc:
             errors.append(exc)
 
@@ -190,14 +190,11 @@ def test_interrupted_shell_elapsed_excludes_approval_wait(tmp_path):
         set_approval_handler(previous[3])
 
 
-@pytest.mark.parametrize("trigger", ["cancel", "timeout"])
-def test_interrupted_shell_with_detached_child_holding_output(tmp_path, monkeypatch, trigger):
+def test_interrupted_shell_with_detached_child_holding_output(tmp_path, shell_jobs):
     previous = (get_permission_mode(), get_workspace(), is_sandbox_terminal_enabled())
     set_permission_mode("turbo")
     set_workspace(tmp_path)
     set_sandbox_terminal(False)
-    if trigger == "timeout":
-        monkeypatch.setattr("palbot.tools.SHELL_TIMEOUT", 1.5)
     control = TurnControl()
     outcomes = []
     escaped_pid = tmp_path / "escaped.pid"
@@ -214,7 +211,7 @@ def test_interrupted_shell_with_detached_child_holding_output(tmp_path, monkeypa
 
     def run():
         try:
-            outcomes.append(run_shell(command, control=control))
+            outcomes.append(run_shell(command, control=control, jobs=shell_jobs))
         except BaseException as exc:
             outcomes.append(exc)
 
@@ -226,16 +223,12 @@ def test_interrupted_shell_with_detached_child_holding_output(tmp_path, monkeypa
             time.sleep(0.01)
         assert escaped_pid.exists()
         assert shell_pid.exists()
-        if trigger == "cancel":
-            control.cancel()
+        control.cancel()
         thread.join(4)
         assert not thread.is_alive()
         assert len(outcomes) == 1
-        if trigger == "cancel":
-            assert isinstance(outcomes[0], TurnInterrupted)
-            assert outcomes[0].started
-        else:
-            assert isinstance(outcomes[0], str) and "命令超时" in outcomes[0]
+        assert isinstance(outcomes[0], TurnInterrupted)
+        assert outcomes[0].started
         with pytest.raises(ProcessLookupError):
             os.kill(int(shell_pid.read_text()), 0)
     finally:
@@ -250,7 +243,7 @@ def test_interrupted_shell_with_detached_child_holding_output(tmp_path, monkeypa
         set_sandbox_terminal(previous[2])
 
 
-def test_shell_dangerous_commands_intercepted(tmp_path):
+def test_shell_dangerous_commands_intercepted(tmp_path, shell_jobs):
     set_workspace(tmp_path)
 
     dangerous_commands = [
@@ -273,11 +266,11 @@ def test_shell_dangerous_commands_intercepted(tmp_path):
     ]
 
     for cmd in dangerous_commands:
-        out = run_shell(cmd)
+        out = run_shell(cmd, jobs=shell_jobs)
         assert "权限拒绝" in out, f"命令未被拦截: {cmd}, 输出: {out}"
 
 
-def test_shell_keeps_environment_but_hides_known_credentials(tmp_path, monkeypatch):
+def test_shell_keeps_environment_but_hides_known_credentials(tmp_path, monkeypatch, shell_jobs):
     set_workspace(tmp_path)
     monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
     monkeypatch.setenv("PALBOT_API_KEY", "super_secret_palbot_key")
@@ -289,7 +282,8 @@ def test_shell_keeps_environment_but_hides_known_credentials(tmp_path, monkeypat
     output = run_shell(
         'test "$PALBOT_API_KEY" = "super_secret_palbot_key" && '
         'echo KEY:$PALBOT_API_KEY:OPENAI:$OPENAI_API_KEY:'
-        'CUSTOM:$CUSTOM_API_KEY:NORMAL:$NORMAL_VAR'
+        'CUSTOM:$CUSTOM_API_KEY:NORMAL:$NORMAL_VAR',
+        jobs=shell_jobs,
     )
     assert "exit_code: 0" in output
     assert "super_secret_palbot_key" not in output
@@ -301,7 +295,7 @@ def test_shell_keeps_environment_but_hides_known_credentials(tmp_path, monkeypat
     assert "NORMAL:visible_var" in output
 
 
-def test_shell_redacts_dotenv_values_in_stdout_and_stderr(tmp_path, monkeypatch):
+def test_shell_redacts_dotenv_values_in_stdout_and_stderr(tmp_path, monkeypatch, shell_jobs):
     set_workspace(tmp_path)
     monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
     monkeypatch.setenv("PALBOT_DEMO", "outer-secret-123")
@@ -316,6 +310,7 @@ def test_shell_redacts_dotenv_values_in_stdout_and_stderr(tmp_path, monkeypatch)
         "printf '%s\\n' \"$PALBOT_DEMO\"; "
         "printf '%s\\n' file-secret-456 >&2; printf 'count=1\\n'",
         dotenv_data=metadata,
+        jobs=shell_jobs,
     )
     assert "outer-secret-123" not in output
     assert "file-secret-456" not in output
@@ -324,7 +319,7 @@ def test_shell_redacts_dotenv_values_in_stdout_and_stderr(tmp_path, monkeypatch)
     assert "PALBOT_EMPTY" not in output
 
 
-def test_shell_redacts_overlapping_values_longest_first(tmp_path, monkeypatch):
+def test_shell_redacts_overlapping_values_longest_first(tmp_path, monkeypatch, shell_jobs):
     set_workspace(tmp_path)
     monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
     monkeypatch.setenv("DEMO_SHORT", "prefix-secret")
@@ -332,17 +327,20 @@ def test_shell_redacts_overlapping_values_longest_first(tmp_path, monkeypatch):
     output = run_shell(
         'printf "%s" "$DEMO_LONG"',
         dotenv_data={"DEMO_SHORT": "prefix-secret", "DEMO_LONG": "prefix-secret-remaining"},
+        jobs=shell_jobs,
     )
     assert "[已隐藏:DEMO_LONG]" in output
     assert "prefix-secret" not in output
     assert "remaining" not in output
 
 
-def test_shell_redaction_does_not_change_external_terminal(tmp_path, monkeypatch):
+def test_shell_redaction_does_not_change_external_terminal(tmp_path, monkeypatch, shell_jobs):
     set_workspace(tmp_path)
     monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
     monkeypatch.setenv("PALBOT_DEMO", "fake-token-123456")
-    output = run_shell('echo "$PALBOT_DEMO"', dotenv_data={"PALBOT_DEMO": "fake-token-123456"})
+    output = run_shell(
+        'echo "$PALBOT_DEMO"', dotenv_data={"PALBOT_DEMO": "fake-token-123456"}, jobs=shell_jobs,
+    )
     direct = subprocess.run(
         ["sh", "-c", 'printf "%s" "$PALBOT_DEMO"'],
         text=True, capture_output=True, check=True,

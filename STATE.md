@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- task-001 ~ task-041、task-043 ~ task-049 已完成。task-046 ~ task-049 已逐卡自测，待审查。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。
+- task-001 ~ task-041、task-043 ~ task-051 已完成。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。
 
 ## 任务索引
 
@@ -58,6 +58,8 @@
 - [task-047](docs/tasks/task-047.md) | done | default 下改启动脚本和会话文件先审批
 - [task-048](docs/tasks/task-048.md) | done | 拆不开的命令也按边界检查安全底线
 - [task-049](docs/tasks/task-049.md) | done | 删除 /permissions 别名和多余的 workspace_dir 参数
+- [task-050](docs/tasks/task-050.md) | done | 后台 shell 任务第一版：10 秒转后台、完成通知、内存任务表
+- [task-051](docs/tasks/task-051.md) | done | 长工具输出落盘与 read_file 分段读，并收尾 task-050 审查问题
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
@@ -65,7 +67,7 @@
 > 以下只是需求级计划，没有卡片，也没有定技术方案。轮到时先调研、在 `docs/decisions/` 记录决定，再建卡、移到上面的"任务索引"。
 
 - 调研并实现：输入与事件处理，做到后台工作时也能随时秒回
-- 调研并实现：后台任务，以及完成后主动通知用户
+- 后台任务第一版见 [task-050](docs/tasks/task-050.md)；以下为第一版不做、以后再做：实时终端界面（与 050 的输出文件共用）、后台命令的交互输入、退出后恢复后台任务（落盘）
 - 调研并实现：任务系统，能感知多个任务及其进展
 - 调研并实现：agent team / 子 agent，但是我觉得什么事情应该直接交给当前正在跟我对话的这个“主”Agent，什么事情应该使用agent team，这个是一个应该讨论的事情，要不要设计为Agentic的形式让Agent自己判断？
 - 权限等后续事项见 [task-042](docs/tasks/task-042.md) 待讨论备忘，已裁决事项拆入 [task-046](docs/tasks/task-046.md) 至 [task-049](docs/tasks/task-049.md)

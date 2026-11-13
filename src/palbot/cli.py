@@ -20,8 +20,10 @@ from palbot.input import (
     input_reader,
     suppress_echo,
 )
+from palbot.jobs import ShellJobs, TaskInbox, TaskNotification
 from palbot.logs import app_logging, event, setup_logging
 from palbot.media import create_multimodal_message
+from palbot.output import clean_tool_results
 from palbot.session import append_items, load_history, repair_unpaired_calls
 
 try:
@@ -68,6 +70,7 @@ def cli_approval_handler(request: ApprovalRequest) -> ApprovalDecision:
 def main() -> None:
     dotenv_data = load_environment()  # 保留原有环境加载，并记录需要隐藏的值。
     config = load_config()
+    clean_tool_results(config.workspace_dir)
     setup_logging(dotenv_data, level=config.log_level)
     if set_workspace is not None:
         set_workspace(config.workspace_dir)
@@ -98,10 +101,28 @@ def main() -> None:
     streaming = False
     reasoning_streaming = False
     should_exit = False
+    task_inbox = TaskInbox()
 
     def save(item: dict) -> None:
         """把单条历史项即时追加写入会话文件，实现来一条写一条。"""
         append_items(session_path, [item])
+
+    def drain_notifications() -> list[TaskNotification]:
+        notices = task_inbox.drain()
+        for notice in notices:
+            print(f"\n{notice.text}")
+        return notices
+
+    def save_pending_notifications() -> bool:
+        notices = drain_notifications()
+        for notice in notices:
+            item = notice.history_item()
+            history.append(item)
+            save(item)
+        return bool(notices)
+
+    def consume_notifications() -> bool:
+        return save_pending_notifications() and task_inbox.allow_wake()
 
     def on_reasoning_delta(delta: str) -> None:
         """流式思考增量：首字输出 [思考] 前缀，后续逐字流式刷新。"""
@@ -158,7 +179,10 @@ def main() -> None:
                 print(f"  [已接收插话] {msg.text}")
         return msgs
 
-    with app_logging(logger, "cli", config, session_path, len(history)):
+    with (
+        ShellJobs(task_inbox.put) as jobs,
+        app_logging(logger, "cli", config, session_path, len(history)),
+    ):
         while not should_exit:
             # 空闲时优先检查队列中是否有中断前残留的排队输入
             # 为什么 Ctrl+C 后排队的话保留：避免丢失用户在忙碌期间输入的内容，回到空闲后自动补发。
@@ -170,6 +194,8 @@ def main() -> None:
                 lines = [item.text for item in queued_lines]
                 if want_exit:
                     should_exit = True
+            elif consume_notifications():
+                lines = []
             else:
                 # 队列为空、进入等待输入前冲刷终端硬件缓冲，防止流式期间未成行的残余按键污染提示符
                 flush_pending_tty_input()
@@ -190,7 +216,8 @@ def main() -> None:
                             if isinstance(item, str) and item.strip():
                                 first_item = item.strip()
                         except queue.Empty:
-                            continue
+                            if consume_notifications():
+                                first_item = ""
                 except KeyboardInterrupt:
                     # 空闲时按 Ctrl+C 退出
                     break
@@ -247,7 +274,7 @@ def main() -> None:
                         print(f"终端内核沙箱已{'开启 [ON]' if ns else '关闭 [OFF]'}")
                     continue
 
-                lines = [first_item]
+                lines = [first_item] if first_item else []
                 # 取出伴随第一条同时在队列中的其余已有输入
                 more_lines, want_exit = drain_queued_inputs(input_queue)
                 lines.extend(item.text for item in more_lines)
@@ -256,6 +283,8 @@ def main() -> None:
 
             # 多行排队输入原子合并为单条规范 user 消息记录并写盘
             if lines:
+                save_pending_notifications()
+                task_inbox.user_spoke()
                 full_text = "\n".join(lines)
                 try:
                     user_item = create_multimodal_message(full_text)
@@ -285,6 +314,8 @@ def main() -> None:
                         session_path=session_path,
                         request_history=request_history,
                         on_tool_call=lambda name, args: print(f"  [工具] {name} {args}"),
+                        jobs=jobs,
+                        drain_notifications=drain_notifications,
                     )
             except openai.APIError as e:
                 if reasoning_streaming:

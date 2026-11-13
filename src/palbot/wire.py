@@ -15,7 +15,7 @@ from palbot.media import MediaStore
 # 本地专有字段：仅用于本地会话记录和控制流，绝不发给上游 API。
 # 例如 "interrupted" 记录该消息因用户按 Ctrl+C 或断流而被打断；
 # 若发给 API，OpenAI 网关会报 400 Extra inputs are not permitted。
-LOCAL_KEYS: tuple[str, ...] = ("interrupted",)
+LOCAL_KEYS: tuple[str, ...] = ("interrupted", "input_source")
 
 
 def make_stale_marker(reason: str = "invalid_encrypted_content") -> dict[str, str]:

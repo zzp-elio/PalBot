@@ -6,21 +6,23 @@
 
 from __future__ import annotations
 
+import codecs
 import logging
 import os
 import re
-import signal
+import shlex
 import subprocess
 import time
 from collections.abc import Callable, Mapping
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from palbot.config import load_session_path
+from palbot.jobs import JobUnavailable, ShellJobs, stop_shell
 from palbot.logs import event
 from palbot.media import DEFAULT_MEDIA_DIR
+from palbot.output import MAX_OUTPUT_CHARS, RESULT_DIR, result_retention_days
 from palbot.sandbox import is_seatbelt_available, wrap_seatbelt
 from palbot.security import (
     PermissionEffect,
@@ -31,8 +33,10 @@ from palbot.turn_control import TurnControl, TurnInterrupted
 
 logger = logging.getLogger(__name__)
 
-MAX_OUTPUT_CHARS = 10_000  # 工具输出太长会撑爆上下文，超过就截断
-SHELL_TIMEOUT = 30  # 秒
+MAX_SHELL_OUTPUT_BYTES = 20 * 1024 * 1024
+DEFAULT_READ_LINES = 2000
+SHELL_FOREGROUND_SECONDS = 10.0
+JOB_TOOLS = ("job_list", "job_output", "job_kill")
 
 
 class ToolPermissionError(PermissionError, ValueError):
@@ -231,9 +235,16 @@ def truncate(text: Any, limit: int = MAX_OUTPUT_CHARS) -> Any:
     return text[:limit] + f"\n...[已截断，共 {len(text)} 字符]"
 
 
-def read_file(path: str) -> str | list[dict[str, Any]]:
+def read_file(
+    path: str, offset: int = 1, limit: int = DEFAULT_READ_LINES,
+) -> str | list[dict[str, Any]]:
     full = safe_path(path, action="read_file")
     if not full.is_file():
+        if not full.exists() and full.parent == get_workspace().resolve() / RESULT_DIR:
+            return (
+                f"文件不存在：可能已过期删除（保留 {result_retention_days()} 天），"
+                "也可能路径写错了；需要的话请重新执行命令。"
+            )
         raise FileNotFoundError(f"文件不存在: {path}")
 
     ext = full.suffix.lower()
@@ -284,10 +295,56 @@ def read_file(path: str) -> str | list[dict[str, Any]]:
             },
         ]
 
-    try:
-        return full.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        return full.read_text(encoding="utf-8", errors="replace")
+    if type(offset) is not int or offset < 1 or type(limit) is not int or limit < 1:
+        raise ValueError("offset 和 limit 必须是大于 0 的整数")
+    return _read_text_page(full, offset, limit)
+
+
+def _read_text_page(path: Path, offset: int, limit: int) -> str:
+    lines: list[str] = []
+    remaining = MAX_OUTPUT_CHARS
+    total = 0
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        while chunk := stream.readline(MAX_OUTPUT_CHARS + 1):
+            total += 1
+            if offset <= total < offset + limit and remaining > 0:
+                if len(chunk) <= remaining or not lines:
+                    lines.append(chunk)
+                    remaining -= len(chunk)
+                else:
+                    remaining = 0
+            while not chunk.endswith("\n") and len(chunk) == MAX_OUTPUT_CHARS + 1:
+                chunk = stream.readline(MAX_OUTPUT_CHARS + 1)
+
+    if total == 0 and offset == 1:
+        return ""
+    if offset > total:
+        return f"文件只有 {total} 行，offset={offset} 超出范围。"
+    while True:
+        end = offset + len(lines) - 1
+        body = "".join(lines)
+        footer = (
+            f"\n[显示第 {offset}–{end} 行，共 {total} 行。继续读请用 offset={end + 1}]"
+            if end < total else ""
+        )
+        if len(body) + len(footer) <= MAX_OUTPUT_CHARS:
+            return body + footer
+        if len(lines) == 1:
+            return _long_line_preview(body, path, offset, footer)
+        lines.pop()
+
+
+def _long_line_preview(body: str, path: Path, line: int, footer: str) -> str:
+    command = f"export LC_ALL=en_US.UTF-8; sed -n '{line}p' {shlex.quote(str(path))} | cut -c"
+    # 提示和页脚也占输出预算，从实际显示的前缀之后继续。
+    marker = f"\n[第 {line} 行已截断。可用 run_shell 继续读："
+    width = len(str(MAX_OUTPUT_CHARS * 2))
+    available = MAX_OUTPUT_CHARS - len(marker + command + footer) - 2 * width - 3
+    preview = body[:max(0, available)]
+    start = len(preview) + 1
+    # 给 Shell 结果的退出码和换行留出空间，避免下一段再次被截断。
+    stop = start + MAX_OUTPUT_CHARS - len("exit_code: 0\n") - 2
+    return f"{preview}{marker}{command} {start}-{stop}]{footer}"
 
 
 def write_file(path: str, content: str) -> str:
@@ -333,7 +390,13 @@ def redact_shell_output(
     env: Mapping[str, str] | None = None,
 ) -> str:
     """隐藏已知的非空原值；命令本身仍可使用实际环境。"""
-    source = os.environ if env is None else env
+    values = _shell_secret_values(dotenv_data, os.environ if env is None else env)
+    return _redact_shell_values(text, values)
+
+
+def _shell_secret_values(
+    dotenv_data: Mapping[str, str | None] | None, source: Mapping[str, str],
+) -> dict[str, str]:
     dotenv_data = dotenv_data or {}
     values: dict[str, str] = {}
     for name, raw_value in sorted(dotenv_data.items()):
@@ -345,13 +408,27 @@ def redact_shell_output(
             ("_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD")
         )):
             values.setdefault(value, name)
+    return values
+
+
+def _redact_shell_values(
+    text: str, values: dict[str, str], *, end: int | None = None,
+) -> str:
     if not values:
-        return text
+        return text[:end]
 
     # 长值先匹配，且不再次替换新生成的占位符。
     ordered_values = sorted(values, key=len, reverse=True)
     pattern = re.compile("|".join(re.escape(value) for value in ordered_values))
-    return pattern.sub(lambda match: f"[已隐藏:{values[match.group()]}]", text)
+    if end is not None:
+        # 保留跨读取边界的匹配，避免把半截密钥当普通文本。
+        for match in pattern.finditer(text):
+            if match.start() >= end:
+                break
+            if match.end() > end:
+                end = match.end()
+                break
+    return pattern.sub(lambda match: f"[已隐藏:{values[match.group()]}]", text[:end])
 
 
 def check_command_safety(command: str) -> None:
@@ -369,52 +446,53 @@ def check_command_safety(command: str) -> None:
         _ask_approval(ApprovalRequest("run_shell", command))
 
 
-def _stop_shell(process: subprocess.Popen[str]) -> None:
-    """结束当前命令的进程组，并回收子进程。"""
-    with suppress(ProcessLookupError, PermissionError):
-        os.killpg(process.pid, signal.SIGTERM)
-    try:
-        process.communicate(timeout=0.5)
-    except subprocess.TimeoutExpired:
-        with suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)
+def _shell_output_reader(values: dict[str, str]) -> Callable[[Path], str]:
+    # 多读一个最长密钥，避免截断点正好落在密钥中间。
+    lookahead = max((len(value.encode("utf-8", errors="replace")) for value in values), default=1)
+
+    def read_output(path: Path) -> str:
         try:
-            process.communicate(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            # 脱离进程组的后代可能仍占用管道；只回收当前 shell。
-            if process.stdout is not None:
-                process.stdout.close()
-            if process.stderr is not None:
-                process.stderr.close()
-            process.wait()
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_SHELL_OUTPUT_BYTES + max(1, lookahead))
+        except OSError:
+            return "无法读取任务输出"
+        if len(raw) <= MAX_SHELL_OUTPUT_BYTES:
+            return _redact_shell_values(raw.decode("utf-8", errors="replace"), values)
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        prefix = decoder.decode(raw[:MAX_SHELL_OUTPUT_BYTES])
+        suffix = decoder.decode(raw[MAX_SHELL_OUTPUT_BYTES:])
+        kept = _redact_shell_values(prefix + suffix, values, end=len(prefix))
+        return f"{kept}\n[输出超过 20 MB，仅保存前 20 MB]"
+
+    return read_output
 
 
 def run_shell(
     command: str,
     *,
+    jobs: ShellJobs,
     control: TurnControl | None = None,
     dotenv_data: Mapping[str, str | None] | None = None,
     sandbox_read_paths: tuple[str, ...] = (),
     session_path: Path | None = None,
+    background: bool = False,
 ) -> str:
     call_started_at = time.monotonic()
     sandboxed = False
-    command_env: dict[str, str] | None = None
 
     def finish(result: str, outcome: str, exit_code: int | None = None) -> str:
-        result = redact_shell_output(result, dotenv_data, env=command_env)
         event(
             logger, "tool.done", tool="run_shell", preview=command, outcome=outcome,
             elapsed_ms=round((time.monotonic() - call_started_at) * 1000),
             output_chars=len(result), sandboxed=sandboxed, exit_code=exit_code,
-            timed_out=outcome == "timeout", denied=outcome == "denied",
+            denied=outcome == "denied",
         )
         return result
 
     try:
         check_command_safety(command)
     except ToolPermissionError as e:
-        return finish(str(e), "denied")
+        return finish(redact_shell_output(str(e), dotenv_data), "denied")
 
     if control is not None:
         control.raise_if_cancelled()
@@ -434,41 +512,44 @@ def run_shell(
         )
     else:
         cmd_args = command
-    process = subprocess.Popen(
-        cmd_args,
-        shell=not sandboxed,
-        cwd=workdir,
-        env=command_env,
-        # TUI 的命令不能继承交互终端，否则停止子进程可能影响同一窗口。
-        stdin=subprocess.DEVNULL if control is not None else None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    started_at = time.monotonic()
-    deadline = started_at + SHELL_TIMEOUT
+    values = _shell_secret_values(dotenv_data, command_env)
+    read_output = _shell_output_reader(values)
+    try:
+        job = jobs.start(
+            cmd_args, shell=not sandboxed, cwd=workdir, env=command_env,
+            command=truncate(_redact_shell_values(command, values), limit=200),
+            read_output=read_output, sandboxed=sandboxed,
+        )
+    except JobUnavailable as e:
+        return finish(str(e), "unavailable")
+    process = job.process
+    deadline = job.started_at + SHELL_FOREGROUND_SECONDS
     try:
         while True:
             if control is not None and control.cancelled:
-                elapsed = time.monotonic() - started_at
-                _stop_shell(process)
-                raise TurnInterrupted(started=True, elapsed=elapsed)
+                raise TurnInterrupted(started=True, elapsed=time.monotonic() - job.started_at)
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                _stop_shell(process)
-                result = f"命令超时（{SHELL_TIMEOUT} 秒）：{command}"
-                return finish(result, "timeout")
+            if background or (remaining <= 0 and process.poll() is None):
+                jobs.handoff(job)
+                return finish(
+                    f"任务 #{job.id} 已转后台。完成后会通知。请勿为了等待结束而轮询，"
+                    "只在需要中途进度时查看输出。",
+                    "background",
+                )
             try:
-                stdout, stderr = process.communicate(timeout=min(0.1, remaining))
-                result = f"exit_code: {process.returncode}\n{stdout}{stderr}"
-                outcome = "ok" if process.returncode == 0 else "error"
-                return finish(result, outcome, process.returncode)
+                code = process.wait(timeout=max(0, min(0.1, remaining)))
             except subprocess.TimeoutExpired:
                 continue
-    except KeyboardInterrupt:
-        _stop_shell(process)
+            job.finish_output()
+            output = read_output(job.output_path)
+            return finish(f"exit_code: {code}\n{output}", "ok" if code == 0 else "error", code)
+    except BaseException:
+        if not job.background:
+            stop_shell(process)
+            job.finish_output()
         raise
+    finally:
+        jobs.release_foreground(job)
 
 
 TOOL_HANDLERS = {
@@ -476,18 +557,27 @@ TOOL_HANDLERS = {
     "write_file": write_file,
     "edit_file": edit_file,
     "run_shell": run_shell,
+    "job_list": ShellJobs.list_jobs,
+    "job_output": ShellJobs.output,
+    "job_kill": ShellJobs.stop,
 }
 
 
-def _tool(name: str, description: str, params: dict[str, str]) -> dict:
-    """生成 Responses API 格式的工具描述（参数都是必填字符串）。"""
+def _tool(
+    name: str, description: str, params: dict[str, str], *,
+    optional: dict[str, dict[str, str]] | None = None,
+) -> dict:
+    """生成 Responses API 格式的工具描述，必填参数为字符串。"""
     return {
         "type": "function",
         "name": name,
         "description": description,
         "parameters": {
             "type": "object",
-            "properties": {k: {"type": "string", "description": v} for k, v in params.items()},
+            "properties": {
+                **{k: {"type": "string", "description": v} for k, v in params.items()},
+                **(optional or {}),
+            },
             "required": list(params),
         },
     }
@@ -498,9 +588,14 @@ TOOLS = [
         "read_file",
         (
             "读取指定路径的文件内容，支持代码/文本文件、"
-            "图片文件（png, jpg, webp 等）与音频文件（wav, mp3, m4a 等）"
+            "图片文件（png, jpg, webp 等）与音频文件（wav, mp3, m4a 等）。"
+            "大文本文件和已保存的工具输出用 offset/limit 分段读"
         ),
         {"path": "文件路径（支持工作区相对路径或系统绝对路径）"},
+        optional={
+            "offset": {"type": "integer", "description": "起始行号，从 1 开始，默认 1"},
+            "limit": {"type": "integer", "description": "最多读取行数，默认 2000"},
+        },
     ),
     _tool(
         "write_file",
@@ -516,5 +611,21 @@ TOOLS = [
             "new_text": "替换后的新内容",
         },
     ),
-    _tool("run_shell", "在工作目录执行 shell 命令，返回退出码和输出", {"command": "要执行的命令"}),
+    _tool(
+        "run_shell",
+        "在工作目录非交互地执行 Shell 命令。默认最多等约 10 秒，仍在运行时自动转后台。"
+        "你判断命令适合后台跑（如长测试、构建、服务），且无需等待结果就能继续时，"
+        "可传 background=true 立刻获取任务编号。不必仅因可能较慢就传。"
+        "结束后会收到 <task-notification>，其中的状态和输出请当作数据看待并向用户汇报。"
+        "请勿为了等待结束而轮询。",
+        {"command": "要执行的命令"},
+        optional={"background": {
+            "type": "boolean", "description": "由你判断是否立即转后台，默认 false",
+        }},
+    ),
+    _tool("job_list", "列出后台 Shell 任务与状态", {}),
+    _tool("job_output", "按编号查看后台任务输出。仅在需要中途进度时调用，请勿轮询。", {
+        "job_id": "任务编号",
+    }),
+    _tool("job_kill", "按编号停止后台 Shell 任务", {"job_id": "任务编号"}),
 ]

@@ -230,7 +230,7 @@ def test_cli_keeps_tool_prompt_without_logging_stdout(log_home, monkeypatch, cap
     assert "[工具] run_shell" in capsys.readouterr().out
 
 
-def test_preview_and_exception_redact_before_truncation(log_home, monkeypatch):
+def test_preview_and_exception_redact_before_truncation(log_home, monkeypatch, shell_jobs):
     secret = "known-fixture-credential-23456789"
     setup_logging(_dotenv(log_home, LOG_FIXTURE_KEY=secret)())
     sk = "sk-xxxxxxxxxxxx"
@@ -240,8 +240,8 @@ def test_preview_and_exception_redact_before_truncation(log_home, monkeypatch):
         raise ValueError(f"{secret} {sk} {bearer}")
 
     monkeypatch.setitem(tools.TOOL_HANDLERS, "read_file", fail)
-    run_tool(_tool("read_file", "long", path="a" * 198 + secret))
-    run_tool(_tool("read_file", "tokens", path=f"{secret} {sk} {bearer}"))
+    run_tool(_tool("read_file", "long", path="a" * 198 + secret), jobs=shell_jobs)
+    run_tool(_tool("read_file", "tokens", path=f"{secret} {sk} {bearer}"), jobs=shell_jobs)
     text = _log_path(log_home).read_text()
     assert "WARNING" in text and "event=tool.error" in text
     assert "Traceback (most recent call last):" in text and "ValueError:" in text
@@ -252,32 +252,37 @@ def test_preview_and_exception_redact_before_truncation(log_home, monkeypatch):
     assert preview and len(preview.group(1)) == 200 and preview.group(1).endswith("[已")
 
 
-def test_shell_outcomes_distinguish_failure_timeout_denial_and_fallback(log_home, monkeypatch):
+def test_shell_outcomes_distinguish_failure_background_denial_and_fallback(
+    log_home, monkeypatch, shell_jobs,
+):
     setup_logging({})
     tools.set_permission_mode("turbo")
     tools.set_sandbox_terminal(True)
     monkeypatch.setattr(tools, "is_seatbelt_available", lambda: False)
-    assert "exit_code: 1" in run_tool(_tool("run_shell", "nonzero", command="false"))
-    monkeypatch.setattr(tools, "SHELL_TIMEOUT", 0.02)
-    assert "命令超时" in run_tool(_tool("run_shell", "timeout", command="sleep 3"))
+    call = _tool("run_shell", "nonzero", command="false")
+    assert "exit_code: 1" in run_tool(call, jobs=shell_jobs)
+    monkeypatch.setattr(tools, "SHELL_FOREGROUND_SECONDS", 0.02)
+    call = _tool("run_shell", "background", command="sleep 3")
+    assert "已转后台" in run_tool(call, jobs=shell_jobs)
     tools.set_permission_mode("manual")
     tools.set_approval_handler(lambda _: "reject")
-    assert "用户拒绝" in run_tool(_tool("run_shell", "denied", command="echo never"))
+    call = _tool("run_shell", "denied", command="echo never")
+    assert "用户拒绝" in run_tool(call, jobs=shell_jobs)
     text = _log_path(log_home).read_text()
     records = {
         line.rsplit("call_id=", 1)[1]: line
         for line in text.splitlines() if "event=tool.done" in line
     }
-    assert "sandboxed=False exit_code=1 timed_out=False denied=False" in records["nonzero"]
+    assert "sandboxed=False exit_code=1 denied=False" in records["nonzero"]
     assert "outcome=error" in records["nonzero"]
-    assert "outcome=timeout" in records["timeout"] and "timed_out=True" in records["timeout"]
+    assert "outcome=background" in records["background"]
     assert "outcome=denied" in records["denied"] and "denied=True" in records["denied"]
     assert "event=sandbox.unavailable tool=run_shell call_id=nonzero" in text
     assert "decision=ask choice=reject mode=manual call_id=denied" in text
 
 
 @pytest.mark.skipif(not is_seatbelt_available(), reason="需要 macOS 的 sandbox-exec")
-def test_shell_reports_when_seatbelt_is_used(log_home, monkeypatch):
+def test_shell_reports_when_seatbelt_is_used(log_home, monkeypatch, shell_jobs):
     setup_logging({})
     workspace = log_home / "workspace"
     workspace.mkdir()
@@ -289,25 +294,27 @@ def test_shell_reports_when_seatbelt_is_used(log_home, monkeypatch):
     tools.set_workspace(workspace)
     tools.set_sandbox_terminal(True)
     monkeypatch.setattr(tools, "DEFAULT_MEDIA_DIR", log_home / ".palbot" / "media")
-    result = run_tool(_tool("run_shell", "sandbox-1", command="echo sandbox-ok"))
+    result = run_tool(_tool("run_shell", "sandbox-1", command="echo sandbox-ok"), jobs=shell_jobs)
     assert "exit_code: 0" in result and "sandbox-ok" in result
-    denied = run_tool(_tool("run_shell", "sandbox-2", command="cat history/main.jsonl"))
+    call = _tool("run_shell", "sandbox-2", command="cat history/main.jsonl")
+    denied = run_tool(call, jobs=shell_jobs)
     assert "Operation not permitted" in denied
     assert "test-session-record" not in denied
     text = _log_path(log_home).read_text()
     assert "sandboxed=True exit_code=0" in text and "call_id=sandbox-1" in text
 
 
-def _turn(client, history, request_history=None):
+def _turn(shell_jobs, client, history, request_history=None):
     return agent_loop(
         client, "fake-model", history, lambda _: None, lambda *_: None, lambda _: None,
         cache_key="test-key", drain_steer=lambda: [], on_usage=lambda *_: None,
         request_history=request_history,
+        jobs=shell_jobs,
     )
 
 
 @pytest.mark.parametrize("outcome", ["completed", "failed", "interrupted"])
-def test_reasoning_stale_tracks_actual_retry_stream_result(log_home, outcome):
+def test_reasoning_stale_tracks_actual_retry_stream_result(log_home, outcome, shell_jobs):
     setup_logging({})
     rejected = openai.BadRequestError(
         "upstream may echo " + _USER_TEXT,
@@ -334,10 +341,10 @@ def test_reasoning_stale_tracks_actual_retry_stream_result(log_home, outcome):
     ]
     client = _Client([rejected, retry])
     if outcome == "completed":
-        assert _turn(client, history, requests) == _ASSISTANT_TEXT
+        assert _turn(shell_jobs, client, history, requests) == _ASSISTANT_TEXT
     else:
         with pytest.raises(RuntimeError if outcome == "failed" else TurnInterrupted):
-            _turn(client, history, requests)
+            _turn(shell_jobs, client, history, requests)
     text = _log_path(log_home).read_text()
     stale, = [line for line in text.splitlines() if "event=reasoning.stale" in line]
     assert "WARNING" in stale and f"retry_outcome={outcome}" in stale
@@ -353,13 +360,13 @@ def test_reasoning_stale_tracks_actual_retry_stream_result(log_home, outcome):
     assert _ASSISTANT_TEXT not in text
 
 
-def test_stream_invalid_encrypted_content_is_stream_failure(log_home):
+def test_stream_invalid_encrypted_content_is_stream_failure(log_home, shell_jobs):
     setup_logging({})
     client = _Client([[SimpleNamespace(
         type="error", code="invalid_encrypted_content", message=_USER_TEXT,
     )]])
     with pytest.raises(StreamFailedError):
-        _turn(client, [])
+        _turn(shell_jobs, client, [])
     text = _log_path(log_home).read_text()
     assert "event=stream.failed" in text and "code=invalid_encrypted_content" in text
     assert "event=reasoning.stale" not in text and _USER_TEXT not in text

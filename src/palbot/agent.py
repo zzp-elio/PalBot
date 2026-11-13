@@ -13,10 +13,12 @@ import openai
 
 from palbot.config import available_dotenv_names
 from palbot.input import QueuedInput, merge_queued_inputs
+from palbot.jobs import ShellJobs, TaskNotification
 from palbot.logs import base_url_host, event, tool_context, turn_context
 from palbot.media import create_multimodal_message
+from palbot.output import deliver_tool_output
 from palbot.stream import TurnAssembler
-from palbot.tools import TOOL_HANDLERS, TOOLS, redact_shell_output, truncate
+from palbot.tools import JOB_TOOLS, TOOL_HANDLERS, TOOLS, get_workspace, redact_shell_output
 from palbot.turn_control import TurnControl, TurnInterrupted
 from palbot.wire import build_input, make_stale_marker
 
@@ -131,18 +133,20 @@ def interrupted_output(started: bool, elapsed: float | None) -> str:
 def build_system_prompt(dotenv_data: Mapping[str, str | None] | None = None) -> str:
     """让模型知道可用的变量名，不把变量值加入提示词。"""
     names = available_dotenv_names(dotenv_data or {})
-    if not names:
-        return SYSTEM_PROMPT
-    return (
-        f"{SYSTEM_PROMPT}\n可用于 shell 的环境变量名：{', '.join(names)}。"
-        "需要时用 $变量名引用，不要打印变量值。"
-    )
+    prompt = SYSTEM_PROMPT
+    if names:
+        prompt += (
+            f"\n可用于 shell 的环境变量名：{', '.join(names)}。"
+            "需要时用 $变量名引用，不要打印变量值。"
+        )
+    return prompt
 
 
 def run_tool(
     item,
     control: TurnControl | None = None,
     *,
+    jobs: ShellJobs,
     dotenv_data: Mapping[str, str | None] | None = None,
     sandbox_read_paths: tuple[str, ...] = (),
     session_path: Path | None = None,
@@ -163,16 +167,22 @@ def run_tool(
             if item.name == "run_shell":
                 res = handler(
                     **args, control=control, dotenv_data=dotenv_data,
-                    sandbox_read_paths=sandbox_read_paths, session_path=session_path,
+                    sandbox_read_paths=sandbox_read_paths, session_path=session_path, jobs=jobs,
                 )
             else:
-                res = handler(**args)
+                res = handler(jobs, **args) if item.name in JOB_TOOLS else handler(**args)
                 event(
                     logger, "tool.done", outcome="ok", **fields,
                     elapsed_ms=round((time.monotonic() - started) * 1000),
                     output_chars=len(res) if isinstance(res, str) else None,
                 )
-            return truncate(res) if isinstance(res, str) else res
+            if not isinstance(res, str) or item.name == "read_file":
+                return res
+            # Shell 与任务结果已按启动时的环境脱敏。
+            if item.name not in ("run_shell", *JOB_TOOLS):
+                res = redact_shell_output(res, dotenv_data)
+            return deliver_tool_output(res, getattr(item, "call_id", "") or item.name,
+                                       get_workspace().resolve())
         except TurnInterrupted:
             raise
         except Exception as e:
@@ -182,8 +192,8 @@ def run_tool(
                 elapsed_ms=round((time.monotonic() - started) * 1000),
             )
             message = f"错误：{type(e).__name__}: {e}"
-            if item.name == "run_shell":
-                return redact_shell_output(message, dotenv_data)
+            if item.name in ("run_shell", *JOB_TOOLS):
+                message = redact_shell_output(message, dotenv_data)
             return message
 
 
@@ -269,6 +279,7 @@ def agent_loop(
     on_text: Callable[[str, str | None], None],
     on_delta: Callable[[str], None],
     *,
+    jobs: ShellJobs,
     cache_key: str,
     drain_steer: Callable[[], list[QueuedInput] | list[str]],
     on_reasoning_delta: Callable[[str], None] | None = None,
@@ -280,6 +291,7 @@ def agent_loop(
     session_path: Path | None = None,
     request_history: RequestHistory | None = None,
     on_tool_call: Callable[[str, str], None] | None = None,
+    drain_notifications: Callable[[], list[TaskNotification]] | None = None,
 ) -> str:
     """跑完一个回合，直接往 history 里追加；返回模型最后的文字回复。
 
@@ -301,6 +313,7 @@ def agent_loop(
     agent.py 不必知道插话输入来自终端还是外部通道；不设默认值防止调用方漏传导致插话被忽略。
     """
     requests = request_history if request_history is not None else RequestHistory()
+    instructions = build_system_prompt(dotenv_data)
     with _record_turn(model, requests) as turn:
         last_text = ""
         for _ in range(MAX_ROUNDS):
@@ -310,7 +323,7 @@ def agent_loop(
             turn.rounds += 1
             create_kwargs = {
                 "model": model,
-                "instructions": build_system_prompt(dotenv_data),
+                "instructions": instructions,
                 "input": build_input(history),
                 "tools": TOOLS,
                 "store": False,
@@ -421,15 +434,11 @@ def agent_loop(
                     if on_tool_call is not None:
                         on_tool_call(call.name, call.arguments)
                     call_start_time = time.monotonic()
-                    if dotenv_data or sandbox_read_paths or session_path is not None:
-                        tool_output = run_tool(
-                            call, control, dotenv_data=dotenv_data,
-                            sandbox_read_paths=sandbox_read_paths, session_path=session_path,
-                        )
-                    elif control is not None:
-                        tool_output = run_tool(call, control)
-                    else:
-                        tool_output = run_tool(call)
+                    tool_output = run_tool(
+                        call, control, dotenv_data=dotenv_data,
+                        sandbox_read_paths=sandbox_read_paths, session_path=session_path,
+                        jobs=jobs,
+                    )
                     output_item = {
                         "type": "function_call_output",
                         "call_id": call.call_id,
@@ -456,6 +465,11 @@ def agent_loop(
             # 2. 借鉴 Pi 与 Nanobot：若排队中有多条插话（如用户连续敲回车发了多条短消息），
             #    用换行 '\n' 原子合并为单条规范 user 消息，保证对话轮次严格交替，
             #    并让模型在统一的注意力上下文中理解完整诉求，避免连续多个 role: user 导致碎片化。
+            if drain_notifications is not None:
+                for notice in drain_notifications():
+                    notice_item = notice.history_item()
+                    history.append(notice_item)
+                    on_item(notice_item)
             steer = merge_queued_inputs(drain_steer())
             if steer.attachments:
                 try:
@@ -489,6 +503,7 @@ def step(
     on_text: Callable[[str, str | None], None],
     on_delta: Callable[[str], None],
     *,
+    jobs: ShellJobs,
     cache_key: str,
     attachments: list[Path | str] | None = None,
     drain_steer: Callable[[], list[QueuedInput] | list[str]] | None = None,
@@ -510,6 +525,7 @@ def step(
         on_item,
         on_text,
         on_delta,
+        jobs=jobs,
         cache_key=cache_key,
         drain_steer=drain_steer or (lambda: []),
         on_reasoning_delta=on_reasoning_delta,

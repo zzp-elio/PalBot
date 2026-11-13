@@ -65,7 +65,7 @@ def test_system_prompt_stays_unchanged_without_dotenv_variables():
     assert palbot.agent.build_system_prompt({}) == palbot.agent.SYSTEM_PROMPT
 
 
-def test_shell_secret_is_hidden_before_history_and_next_request(tmp_path, monkeypatch):
+def test_shell_secret_is_hidden_before_history_and_next_request(tmp_path, monkeypatch, shell_jobs):
     monkeypatch.setenv("PALBOT_DEMO_VALUE", "fake-token-123456")
     monkeypatch.setattr("palbot.tools._WORKSPACE", tmp_path)
     monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
@@ -88,6 +88,7 @@ def test_shell_secret_is_hidden_before_history_and_next_request(tmp_path, monkey
         client, "fake-model", history, saved.append, lambda *_: None, lambda *_: None,
         cache_key="test-key", drain_steer=lambda: [],
         dotenv_data={"PALBOT_DEMO_VALUE": "fake-token-123456"},
+        jobs=shell_jobs,
     )
 
     assert "PALBOT_DEMO_VALUE" in client.calls[0]["instructions"]
@@ -98,7 +99,7 @@ def test_shell_secret_is_hidden_before_history_and_next_request(tmp_path, monkey
     assert "fake-token-123456" not in json.dumps(client.calls[1]["input"], ensure_ascii=False)
 
 
-def test_shell_exception_text_is_redacted(monkeypatch):
+def test_shell_exception_text_is_redacted(monkeypatch, shell_jobs):
     monkeypatch.setenv("PALBOT_DEMO_VALUE", "fake-token-123456")
 
     def fail(*args, **kwargs):
@@ -106,13 +107,15 @@ def test_shell_exception_text_is_redacted(monkeypatch):
 
     monkeypatch.setattr("palbot.tools.subprocess.Popen", fail)
     call = SimpleNamespace(name="run_shell", arguments='{"command":"echo hi"}')
-    result = palbot.agent.run_tool(call, dotenv_data={"PALBOT_DEMO_VALUE": "fake-token-123456"})
+    result = palbot.agent.run_tool(
+        call, dotenv_data={"PALBOT_DEMO_VALUE": "fake-token-123456"}, jobs=shell_jobs,
+    )
     assert "[已隐藏:PALBOT_DEMO_VALUE]" in result
     assert "fake-token-123456" not in result
 
 
 @pytest.mark.skipif(not is_seatbelt_available(), reason="需要 macOS 的 sandbox-exec")
-def test_agent_passes_sandbox_paths_and_actual_session_to_shell(tmp_path, monkeypatch):
+def test_agent_passes_sandbox_paths_and_actual_session_to_shell(tmp_path, monkeypatch, shell_jobs):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     readonly = tmp_path / "toolchain"
@@ -143,6 +146,7 @@ def test_agent_passes_sandbox_paths_and_actual_session_to_shell(tmp_path, monkey
         client, "fake", [], saved.append, lambda *_: None, lambda *_: None,
         cache_key="k", drain_steer=lambda: [], sandbox_read_paths=(str(readonly),),
         session_path=session,
+        jobs=shell_jobs,
     )
     result = next(item["output"] for item in saved if item.get("type") == "function_call_output")
     assert "FAKE_TOOL_DATA" in result
@@ -150,7 +154,7 @@ def test_agent_passes_sandbox_paths_and_actual_session_to_shell(tmp_path, monkey
     assert "Operation not permitted" in result
 
 
-def test_one_tool_round_then_text(tmp_path, monkeypatch):
+def test_one_tool_round_then_text(tmp_path, monkeypatch, shell_jobs):
     monkeypatch.chdir(tmp_path)
     reasoning = ResponseReasoningItem(
         id="rs_1", type="reasoning", summary=[], encrypted_content="加密的推理"
@@ -194,6 +198,7 @@ def test_one_tool_round_then_text(tmp_path, monkeypatch):
         deltas.append,
         cache_key="test-key",
         drain_steer=lambda: [],
+        jobs=shell_jobs,
     )
 
     assert reply == "写好了"
@@ -214,7 +219,7 @@ def test_one_tool_round_then_text(tmp_path, monkeypatch):
     assert reasoning_in_wire[0]["encrypted_content"] == "加密的推理"
 
 
-def test_commentary_then_tool_then_final_answer(tmp_path, monkeypatch):
+def test_commentary_then_tool_then_final_answer(tmp_path, monkeypatch, shell_jobs):
     monkeypatch.chdir(tmp_path)
     commentary = ResponseOutputMessage(
         id="msg_1",
@@ -264,6 +269,7 @@ def test_commentary_then_tool_then_final_answer(tmp_path, monkeypatch):
         deltas.append,
         cache_key="test-key",
         drain_steer=lambda: [],
+        jobs=shell_jobs,
     )
 
     assert reply == "写好了"
@@ -275,7 +281,7 @@ def test_commentary_then_tool_then_final_answer(tmp_path, monkeypatch):
     assert messages[1].get("phase") == "final_answer"
 
 
-def test_max_rounds_reached_shows_limit_notice(tmp_path, monkeypatch):
+def test_max_rounds_reached_shows_limit_notice(tmp_path, monkeypatch, shell_jobs):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(palbot.agent, "MAX_ROUNDS", 1)
     call = ResponseFunctionToolCall(
@@ -300,6 +306,7 @@ def test_max_rounds_reached_shows_limit_notice(tmp_path, monkeypatch):
         deltas.append,
         cache_key="test-key",
         drain_steer=lambda: [],
+        jobs=shell_jobs,
     )
 
     limit_text = "（已达到工具调用轮数上限，本回合停止）"
@@ -307,7 +314,7 @@ def test_max_rounds_reached_shows_limit_notice(tmp_path, monkeypatch):
     assert shown == [(limit_text, None)]
 
 
-def test_prompt_cache_key_passed_to_create():
+def test_prompt_cache_key_passed_to_create(shell_jobs):
     answer = ResponseOutputMessage(
         id="msg_1",
         type="message",
@@ -330,6 +337,7 @@ def test_prompt_cache_key_passed_to_create():
         deltas.append,
         cache_key="palbot-abcdef123456",
         drain_steer=lambda: [],
+        jobs=shell_jobs,
     )
     assert len(client.calls) == 1
     assert client.calls[0]["prompt_cache_key"] == "palbot-abcdef123456"
@@ -376,7 +384,7 @@ def test_build_input_strips_local_keys_and_preserves_history():
     assert history[2]["id"] == "msg_123"
 
 
-def test_invalid_encrypted_content_retries_and_marks_stale():
+def test_invalid_encrypted_content_retries_and_marks_stale(shell_jobs):
     err = openai.BadRequestError(
         "bad",
         response=httpx2.Response(400, request=httpx2.Request("POST", "https://x")),
@@ -407,6 +415,7 @@ def test_invalid_encrypted_content_retries_and_marks_stale():
         deltas.append,
         cache_key="test-key",
         drain_steer=lambda: [],
+        jobs=shell_jobs,
     )
     assert reply == "ok"
     assert len(client.calls) == 2
@@ -421,7 +430,7 @@ def test_invalid_encrypted_content_retries_and_marks_stale():
     assert types == ["user"]
 
 
-def test_invalid_encrypted_content_twice_retries_only_once():
+def test_invalid_encrypted_content_twice_retries_only_once(shell_jobs):
     def bad_request():
         return openai.BadRequestError(
             "bad", response=httpx2.Response(400, request=httpx2.Request("POST", "https://x")),
@@ -434,6 +443,7 @@ def test_invalid_encrypted_content_twice_retries_only_once():
         agent_loop(
             client, "fake", history, saved.append, lambda text, phase: None,
             lambda delta: None, cache_key="k", drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
 
     assert len(client.calls) == 2
@@ -442,7 +452,7 @@ def test_invalid_encrypted_content_twice_retries_only_once():
     assert history == saved
 
 
-def test_new_reasoning_after_stale_marker_included_in_next_input(tmp_path, monkeypatch):
+def test_new_reasoning_after_stale_marker_included_in_next_input(tmp_path, monkeypatch, shell_jobs):
     monkeypatch.chdir(tmp_path)
     history = [
         {"role": "user", "content": "hi"},
@@ -487,6 +497,7 @@ def test_new_reasoning_after_stale_marker_included_in_next_input(tmp_path, monke
         deltas.append,
         cache_key="test-key",
         drain_steer=lambda: [],
+        jobs=shell_jobs,
     )
     assert reply == "done"
     second_input = client.calls[1]["input"]
@@ -497,7 +508,7 @@ def test_new_reasoning_after_stale_marker_included_in_next_input(tmp_path, monke
     assert not any(item.get("type") == "reasoning_stale" for item in second_input)
 
 
-def test_other_bad_request_error_does_not_retry():
+def test_other_bad_request_error_does_not_retry(shell_jobs):
     err = openai.BadRequestError(
         "invalid_model",
         response=httpx2.Response(400, request=httpx2.Request("POST", "https://x")),
@@ -518,13 +529,14 @@ def test_other_bad_request_error_does_not_retry():
             deltas.append,
             cache_key="test-key",
         drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
     assert exc_info.value.code == "model_not_found"
     assert len(client.calls) == 1
     assert len(saved) == 0
 
 
-def test_reasoning_summary_printed_when_non_empty(capsys):
+def test_reasoning_summary_printed_when_non_empty(capsys, shell_jobs):
     reasoning_with_summary = ResponseReasoningItem(
         id="rs_1",
         type="reasoning",
@@ -557,12 +569,13 @@ def test_reasoning_summary_printed_when_non_empty(capsys):
         deltas.append,
         cache_key="test-key",
         drain_steer=lambda: [],
+        jobs=shell_jobs,
     )
     out = capsys.readouterr().out
     assert "  [思考] 正在分析问题..." in out
 
 
-def test_reasoning_summary_not_printed_when_empty(capsys):
+def test_reasoning_summary_not_printed_when_empty(capsys, shell_jobs):
     reasoning_empty = ResponseReasoningItem(
         id="rs_1",
         type="reasoning",
@@ -595,12 +608,13 @@ def test_reasoning_summary_not_printed_when_empty(capsys):
         deltas.append,
         cache_key="test-key",
         drain_steer=lambda: [],
+        jobs=shell_jobs,
     )
     out = capsys.readouterr().out
     assert "[思考]" not in out
 
 
-def test_stream_interrupt_ctrl_c_with_partial_text():
+def test_stream_interrupt_ctrl_c_with_partial_text(shell_jobs):
     reasoning = ResponseReasoningItem(
         id="rs_1", type="reasoning", summary=[], encrypted_content="enc"
     )
@@ -625,6 +639,7 @@ def test_stream_interrupt_ctrl_c_with_partial_text():
             deltas.append,
             cache_key="test-key",
         drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
     assert "".join(deltas) == "我正在写代"
     # 断言落盘了一条带 interrupted: True 的 assistant 文字，没有任何推理和 function_call
@@ -639,7 +654,7 @@ def test_stream_interrupt_ctrl_c_with_partial_text():
     assert not any(item.get("type") == "function_call" for item in history)
 
 
-def test_stream_interrupt_api_error_with_partial_text():
+def test_stream_interrupt_api_error_with_partial_text(shell_jobs):
     reasoning = ResponseReasoningItem(
         id="rs_1", type="reasoning", summary=[], encrypted_content="enc"
     )
@@ -668,6 +683,7 @@ def test_stream_interrupt_api_error_with_partial_text():
             deltas.append,
             cache_key="test-key",
         drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
     assert len(saved) == 1
     assert saved[0] == {
@@ -678,7 +694,7 @@ def test_stream_interrupt_api_error_with_partial_text():
     assert not any(item.get("type") == "reasoning" for item in history)
 
 
-def test_stream_incomplete_error_when_no_completed():
+def test_stream_incomplete_error_when_no_completed(shell_jobs):
     call = ResponseFunctionToolCall(
         type="function_call",
         call_id="call_1",
@@ -705,6 +721,7 @@ def test_stream_incomplete_error_when_no_completed():
             deltas.append,
             cache_key="test-key",
         drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
     # 半截文字落盘，function_call 丢掉，工具未执行
     assert len(saved) == 1
@@ -713,7 +730,7 @@ def test_stream_incomplete_error_when_no_completed():
     assert not any(item.get("type") == "function_call" for item in history)
 
 
-def test_commentary_saved_when_interrupted_before_call_completed():
+def test_commentary_saved_when_interrupted_before_call_completed(shell_jobs):
     reasoning = ResponseReasoningItem(
         id="rs_1", type="reasoning", summary=[], encrypted_content="enc"
     )
@@ -753,6 +770,7 @@ def test_commentary_saved_when_interrupted_before_call_completed():
             deltas.append,
             cache_key="test-key",
         drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
         # task-013：中断时彻底丢弃未闭合的推理项，保留已完成的 message，未执行的 function_call 丢弃
         kinds = [item.get("type") for item in saved]
@@ -762,7 +780,7 @@ def test_commentary_saved_when_interrupted_before_call_completed():
         assert not any(item.get("type") == "function_call" for item in saved)
 
 
-def test_tool_execution_ctrl_c_interrupts_running_and_pending_calls(monkeypatch):
+def test_tool_execution_ctrl_c_interrupts_running_and_pending_calls(monkeypatch, shell_jobs):
     call_1 = ResponseFunctionToolCall(
         type="function_call", call_id="c1", name="tool_1", arguments="{}"
     )
@@ -781,7 +799,7 @@ def test_tool_execution_ctrl_c_interrupts_running_and_pending_calls(monkeypatch)
     client = FakeClient(outputs=[events])
     history = [{"role": "user", "content": "跑三个工具"}]
 
-    def fake_run_tool(call):
+    def fake_run_tool(call, *_args, **_kwargs):
         if call.call_id == "c1":
             raise KeyboardInterrupt()
         return "ok"
@@ -801,6 +819,7 @@ def test_tool_execution_ctrl_c_interrupts_running_and_pending_calls(monkeypatch)
             deltas.append,
             cache_key="test-key",
         drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
 
     # 验证3个调用全部落盘（因为 completed 了），且随后有3个 function_call_output
@@ -826,7 +845,7 @@ def test_build_input_strips_interrupted_from_partial_text():
     assert wire[1]["role"] == "assistant"
 
 
-def test_steer_inserted_after_tool_outputs(tmp_path, monkeypatch):
+def test_steer_inserted_after_tool_outputs(tmp_path, monkeypatch, shell_jobs):
     monkeypatch.chdir(tmp_path)
     call_1 = ResponseFunctionToolCall(
         type="function_call",
@@ -876,6 +895,7 @@ def test_steer_inserted_after_tool_outputs(tmp_path, monkeypatch):
         deltas.append,
         cache_key="test-key",
         drain_steer=mock_drain_steer,
+        jobs=shell_jobs,
     )
 
     assert reply == "搞定了"
@@ -901,7 +921,7 @@ def test_steer_inserted_after_tool_outputs(tmp_path, monkeypatch):
     )
 
 
-def test_steer_preserves_prompt_cache_prefix_and_key(tmp_path, monkeypatch, capsys):
+def test_steer_preserves_prompt_cache_prefix_and_key(tmp_path, monkeypatch, capsys, shell_jobs):
     """功能测试：验证中途插话时 prompt_cache_key 不变、前缀单调递增保留，且正常统计命中。"""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "a.txt").write_text("file content")
@@ -951,6 +971,7 @@ def test_steer_preserves_prompt_cache_prefix_and_key(tmp_path, monkeypatch, caps
         deltas.append,
         cache_key="palbot-fixed-cache-key",
         drain_steer=lambda: steer_queue.pop(0) if steer_queue else [],
+        jobs=shell_jobs,
     )
 
     assert reply == "查好了"
@@ -977,7 +998,7 @@ def test_steer_preserves_prompt_cache_prefix_and_key(tmp_path, monkeypatch, caps
     assert "命中 1200/1500 tokens" in out
 
 
-def test_steer_multiple_messages_merged_into_single_user_turn(tmp_path, monkeypatch):
+def test_steer_multiple_messages_merged_into_single_user_turn(tmp_path, monkeypatch, shell_jobs):
     monkeypatch.chdir(tmp_path)
     call = ResponseFunctionToolCall(
         type="function_call",
@@ -1010,6 +1031,7 @@ def test_steer_multiple_messages_merged_into_single_user_turn(tmp_path, monkeypa
         deltas.append,
         cache_key="test-key",
         drain_steer=lambda: steer_queue.pop(0) if steer_queue else [],
+        jobs=shell_jobs,
     )
 
     user_msgs = [item for item in history if item.get("role") == "user"]
@@ -1018,7 +1040,7 @@ def test_steer_multiple_messages_merged_into_single_user_turn(tmp_path, monkeypa
     assert saved[-2]["content"] == "第一句插话\n第二句插话"
 
 
-def test_drain_steer_not_called_when_final_answer():
+def test_drain_steer_not_called_when_final_answer(shell_jobs):
     answer = ResponseOutputMessage(
         id="msg_1",
         type="message",
@@ -1042,11 +1064,12 @@ def test_drain_steer_not_called_when_final_answer():
         deltas.append,
         cache_key="test-key",
         drain_steer=lambda: (called.append(1), [])[1],
+        jobs=shell_jobs,
     )
     assert len(called) == 0
 
 
-def test_agent_loop_calls_on_usage_when_provided():
+def test_agent_loop_calls_on_usage_when_provided(shell_jobs):
     answer = ResponseOutputMessage(
         id="msg_1",
         type="message",
@@ -1068,12 +1091,13 @@ def test_agent_loop_calls_on_usage_when_provided():
         cache_key="test-key",
         drain_steer=lambda: [],
         on_usage=lambda cached, total: usages.append((cached, total)),
+        jobs=shell_jobs,
     )
     assert len(usages) == 1
     assert usages[0] == (0, 100)
 
 
-def test_drain_steer_empty_string_ignored(tmp_path, monkeypatch):
+def test_drain_steer_empty_string_ignored(tmp_path, monkeypatch, shell_jobs):
     monkeypatch.chdir(tmp_path)
     call = ResponseFunctionToolCall(
         type="function_call",
@@ -1106,6 +1130,7 @@ def test_drain_steer_empty_string_ignored(tmp_path, monkeypatch):
         deltas.append,
         cache_key="test-key",
         drain_steer=lambda: steer_queue.pop(0) if steer_queue else [],
+        jobs=shell_jobs,
     )
 
     user_msgs = [item for item in history if item.get("role") == "user"]
@@ -1113,7 +1138,7 @@ def test_drain_steer_empty_string_ignored(tmp_path, monkeypatch):
     assert user_msgs[1]["content"] == "真实插话"
 
 
-def test_turn_atomicity_saved_only_after_completed():
+def test_turn_atomicity_saved_only_after_completed(shell_jobs):
     """task-013: 验证流式传输期间绝不调用 on_item 落盘，必须等到 completed 之后才批量写入。"""
     reasoning = ResponseReasoningItem(
         id="rs_1", type="reasoning", summary=[], encrypted_content="enc"
@@ -1169,6 +1194,7 @@ def test_turn_atomicity_saved_only_after_completed():
         lambda d: None,
         cache_key="key",
         drain_steer=lambda: [],
+        jobs=shell_jobs,
     )
 
     # completed 后，原子写入全部完成的 items
@@ -1177,7 +1203,7 @@ def test_turn_atomicity_saved_only_after_completed():
     assert saved_timeline[1]["type"] == "message"
 
 
-def test_multi_message_interrupted_keeps_completed_messages_and_drops_reasoning():
+def test_multi_message_interrupted_keeps_completed_messages_and_drops_reasoning(shell_jobs):
     """task-013: 模拟 RMMM 中途打断（前 2 个 M 完成，第 3 个 M 打字时打断），丢弃 R，保留全部 M。"""
     reasoning = ResponseReasoningItem(
         id="rs_1", type="reasoning", summary=[], encrypted_content="enc_blob"
@@ -1220,6 +1246,7 @@ def test_multi_message_interrupted_keeps_completed_messages_and_drops_reasoning(
             lambda d: None,
             cache_key="key",
             drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
 
     # 验证：彻底丢弃 reasoning
@@ -1233,7 +1260,7 @@ def test_multi_message_interrupted_keeps_completed_messages_and_drops_reasoning(
     assert saved[2]["interrupted"] is True
 
 
-def test_agent_loop_streams_reasoning_delta():
+def test_agent_loop_streams_reasoning_delta(shell_jobs):
     """task-016: 验证 agent_loop 透传并触发 on_reasoning_delta 与 on_reasoning_done。"""
     reasoning_deltas = []
     reasoning_done_called = False
@@ -1283,6 +1310,7 @@ def test_agent_loop_streams_reasoning_delta():
         drain_steer=lambda: [],
         on_reasoning_delta=reasoning_deltas.append,
         on_reasoning_done=mark_done,
+        jobs=shell_jobs,
     )
 
     assert reply == "最终答复"
@@ -1294,7 +1322,7 @@ def test_agent_loop_streams_reasoning_delta():
     assert saved[1]["type"] == "message"
 
 
-def test_cancel_blocked_stream_preserves_partial_text():
+def test_cancel_blocked_stream_preserves_partial_text(shell_jobs):
     ready = threading.Event()
     released = threading.Event()
     result = []
@@ -1319,6 +1347,7 @@ def test_cancel_blocked_stream_preserves_partial_text():
             agent_loop(
                 client, "fake", history, saved.append, lambda *_: None, lambda *_: None,
                 cache_key="key", drain_steer=lambda: [], control=control,
+                jobs=shell_jobs,
             )
         except BaseException as exc:
             result.append(exc)
@@ -1338,7 +1367,7 @@ def test_cancel_blocked_stream_preserves_partial_text():
         thread.join(2)
 
 
-def test_cancel_before_request_does_not_call_model():
+def test_cancel_before_request_does_not_call_model(shell_jobs):
     client = FakeClient(outputs=[])
     control = TurnControl()
     control.cancel()
@@ -1346,11 +1375,12 @@ def test_cancel_before_request_does_not_call_model():
         agent_loop(
             client, "fake", [], lambda _: None, lambda *_: None, lambda *_: None,
             cache_key="key", drain_steer=lambda: [], control=control,
+            jobs=shell_jobs,
         )
     assert client.calls == []
 
 
-def test_cancel_during_request_creation_stops_when_stream_arrives():
+def test_cancel_during_request_creation_stops_when_stream_arrives(shell_jobs):
     creating = threading.Event()
     release = threading.Event()
     closed = threading.Event()
@@ -1369,6 +1399,7 @@ def test_cancel_during_request_creation_stops_when_stream_arrives():
             agent_loop(
                 client, "fake", [], lambda _: None, lambda *_: None, lambda *_: None,
                 cache_key="key", drain_steer=lambda: [], control=control,
+                jobs=shell_jobs,
             )
         except BaseException as exc:
             result.append(exc)
@@ -1389,7 +1420,7 @@ def test_cancel_during_request_creation_stops_when_stream_arrives():
         thread.join(2)
 
 
-def test_cancel_after_completed_tool_keeps_result_and_skips_next_request(monkeypatch):
+def test_cancel_after_completed_tool_keeps_result_and_skips_next_request(monkeypatch, shell_jobs):
     call = ResponseFunctionToolCall(
         type="function_call", call_id="c1", name="fake_tool", arguments="{}"
     )
@@ -1397,7 +1428,7 @@ def test_cancel_after_completed_tool_keeps_result_and_skips_next_request(monkeyp
     control = TurnControl()
     saved = []
 
-    def finish_then_cancel(call, turn_control):
+    def finish_then_cancel(call, turn_control, **_kwargs):
         turn_control.cancel()
         return "已完成"
 
@@ -1406,13 +1437,14 @@ def test_cancel_after_completed_tool_keeps_result_and_skips_next_request(monkeyp
         agent_loop(
             client, "fake", [], saved.append, lambda *_: None, lambda *_: None,
             cache_key="key", drain_steer=lambda: [], control=control,
+            jobs=shell_jobs,
         )
     outputs = [item for item in saved if item.get("type") == "function_call_output"]
     assert outputs == [{"type": "function_call_output", "call_id": "c1", "output": "已完成"}]
     assert len(client.calls) == 1
 
 
-def test_cancel_running_shell_and_pair_all_tool_results(tmp_path):
+def test_cancel_running_shell_and_pair_all_tool_results(tmp_path, shell_jobs):
     from palbot.tools import (
         get_permission_mode,
         get_workspace,
@@ -1446,6 +1478,7 @@ def test_cancel_running_shell_and_pair_all_tool_results(tmp_path):
             agent_loop(
                 client, "fake", [], saved.append, lambda *_: None, lambda *_: None,
                 cache_key="key", drain_steer=lambda: [], control=control,
+                jobs=shell_jobs,
             )
         except BaseException as exc:
             result.append(exc)

@@ -309,7 +309,7 @@ def test_static_rules_are_not_recompiled_per_evaluation(monkeypatch):
         assert evaluator.evaluate("run_shell", "git status && git diff") == PermissionEffect.ALLOW
 
 
-def test_run_shell_checks_compound_commands_before_execution(tmp_path, monkeypatch):
+def test_run_shell_checks_compound_commands_before_execution(tmp_path, monkeypatch, shell_jobs):
     monkeypatch.setattr("palbot.tools._WORKSPACE", tmp_path)
     monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "default")
     monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
@@ -319,34 +319,34 @@ def test_run_shell_checks_compound_commands_before_execution(tmp_path, monkeypat
         "palbot.tools._APPROVAL_HANDLER", lambda request: prompted.append(request.display),
     )
 
-    safe = run_shell("echo one && echo two")
+    safe = run_shell("echo one && echo two", jobs=shell_jobs)
     assert "one" in safe and "two" in safe and not prompted
     sample = tmp_path / "keep.txt"
     sample.write_text("假数据")
-    blocked = run_shell("find . -delete")
+    blocked = run_shell("find . -delete", jobs=shell_jobs)
     assert "用户拒绝" in blocked and sample.exists()
-    quoted = run_shell("find . '-delete'")
+    quoted = run_shell("find . '-delete'", jobs=shell_jobs)
     assert "用户拒绝" in quoted and sample.exists()
     assert prompted == ["find . -delete", "find . '-delete'"]
 
 
-def test_approval_handler_in_run_shell(tmp_path, monkeypatch):
+def test_approval_handler_in_run_shell(tmp_path, monkeypatch, shell_jobs):
     monkeypatch.chdir(tmp_path)
     set_workspace(tmp_path)
     set_permission_mode("default")
 
     # 未知命令（如 python -c ...）在无审批回调时被拦截
-    output_blocked = run_shell("python -c \"print('blocked')\"")
+    output_blocked = run_shell("python -c \"print('blocked')\"", jobs=shell_jobs)
     assert "权限拦截" in output_blocked
 
     # 注入用户同意回调
     set_approval_handler(lambda request: "once")
-    output_allowed = run_shell("python -c \"print('approved_ok')\"")
+    output_allowed = run_shell("python -c \"print('approved_ok')\"", jobs=shell_jobs)
     assert "approved_ok" in output_allowed
 
     # 注入用户拒绝回调
     set_approval_handler(lambda request: "reject")
-    output_denied = run_shell("python -c \"print('denied')\"")
+    output_denied = run_shell("python -c \"print('denied')\"", jobs=shell_jobs)
     assert "用户拒绝" in output_denied
 
     # 恢复默认
@@ -379,7 +379,7 @@ def test_seatbelt_profile_and_wrapping(tmp_path):
     not is_seatbelt_available(),
     reason="只在具备 sandbox-exec 的 macOS 环境运行物理沙箱验证",
 )
-def test_seatbelt_physical_confinement_on_macos(tmp_path):
+def test_seatbelt_physical_confinement_on_macos(tmp_path, shell_jobs):
     ws = tmp_path / "ws"
     ws.mkdir()
     set_workspace(ws)
@@ -387,12 +387,12 @@ def test_seatbelt_physical_confinement_on_macos(tmp_path):
     set_sandbox_terminal(True)    # 开启物理沙箱
 
     # 1. 在工作区内写文件正常工作
-    out_inside = run_shell("echo 'hello inside' > inside.txt && cat inside.txt")
+    out_inside = run_shell("echo 'hello inside' > inside.txt && cat inside.txt", jobs=shell_jobs)
     assert "hello inside" in out_inside
 
     # 2. 试图在工作区外写文件，操作系统内核直接抛出 Operation not permitted
     outside_file = tmp_path / "outside_victim.txt"
-    out_outside = run_shell(f"touch {outside_file}")
+    out_outside = run_shell(f"touch {outside_file}", jobs=shell_jobs)
     assert "Operation not permitted" in out_outside or "exit_code: 1" in out_outside
 
     set_sandbox_terminal(False)

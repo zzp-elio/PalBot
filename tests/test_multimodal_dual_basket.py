@@ -158,7 +158,7 @@ def test_wire_audio_codex_envelope(sample_wav: Path, tmp_path: Path):
     assert content[3] == {"type": "input_text", "text": "分析声音"}
 
 
-def test_step_direct_multimodal_zero_tool_call(sample_png: Path):
+def test_step_direct_multimodal_zero_tool_call(sample_png: Path, shell_jobs):
     """验证携带附件调用 step 时，模型第 0 轮直读图片张量，不调用 read_file 工具。"""
 
     # 构造假 Stream 与假 Event
@@ -236,6 +236,7 @@ def test_step_direct_multimodal_zero_tool_call(sample_png: Path):
         on_delta=lambda d: None,
         cache_key="test-key",
         attachments=[sample_png],
+        jobs=shell_jobs,
     )
 
     assert "红色背景测试图" in ans

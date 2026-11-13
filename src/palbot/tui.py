@@ -28,6 +28,7 @@ from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
 from textual.worker import Worker, WorkerState
@@ -35,6 +36,7 @@ from textual.worker import Worker, WorkerState
 from palbot.agent import RequestHistory, StreamIncompleteError, agent_loop
 from palbot.config import available_dotenv_names, load_config, load_environment
 from palbot.input import QueuedInput, drain_queue_steer, drain_queued_inputs, merge_queued_inputs
+from palbot.jobs import ShellJobs, TaskInbox, TaskNotification
 from palbot.logs import app_logging, setup_logging
 from palbot.logs import event as log_event
 from palbot.media import (
@@ -42,6 +44,7 @@ from palbot.media import (
     SUPPORTED_MEDIA_EXTS,
     create_multimodal_message,
 )
+from palbot.output import clean_tool_results
 from palbot.session import append_items, load_history
 from palbot.stream import REFUSAL_PREFIX
 from palbot.turn_control import TurnControl, TurnInterrupted
@@ -575,6 +578,12 @@ class ApprovalModal(ModalScreen[str]):
         self.app.action_interrupt_or_quit()
 
 
+class TaskFinished(Message):
+    def __init__(self, notice: TaskNotification) -> None:
+        super().__init__()
+        self.notice = notice
+
+
 class PalBotApp(App):
     """PalBot 现代双视口 TUI 应用主程序。"""
 
@@ -607,6 +616,8 @@ class PalBotApp(App):
         self.request_history = RequestHistory()
 
         self.input_queue: queue.Queue[QueuedInput | str | None] = queue.Queue()
+        self._task_inbox = TaskInbox()
+        self._jobs = ShellJobs(self._post_task_notification)
         self._turn_state = "idle"
         self._turn_control: TurnControl | None = None
         self._turn_worker: Worker | None = None
@@ -623,6 +634,7 @@ class PalBotApp(App):
             set_approval_handler(self._request_tool_approval)
 
     def on_unmount(self) -> None:
+        self._jobs.close()
         if set_approval_handler is not None:
             set_approval_handler(None)
 
@@ -739,7 +751,9 @@ class PalBotApp(App):
             content = item.get("content")
             item_type = item.get("type")
 
-            if role == "user":
+            if item.get("input_source") == "task_notification":
+                await scroll.mount(SystemNoticeCard(TaskNotification.from_history(item).text))
+            elif role == "user":
                 user_text = extract_text_content(content)
                 if user_text:
                     await scroll.mount(UserMessageCard(user_text))
@@ -1040,6 +1054,7 @@ class PalBotApp(App):
 
         # 1. 若当前 Agent 处于忙碌状态：将输入送入插话队列，界面立即渲染插话反馈
         if self.is_busy:
+            self._task_inbox.user_spoke()
             self.input_queue.put(QueuedInput(text, attachments))
             preview = " ".join([text, *(p.name for p in attachments)]).strip()
             await scroll.mount(InterjectionCard(preview))
@@ -1070,6 +1085,8 @@ class PalBotApp(App):
                       count=len(attachments))
             user_item = {"role": "user", "content": text}
 
+        self._save_pending_notifications()
+        self._task_inbox.user_spoke()
         self._turn_state = "running"
         self._turn_control = TurnControl()
         self._current_assistant_card = None
@@ -1144,6 +1161,8 @@ class PalBotApp(App):
                 sandbox_read_paths=self.sandbox_read_paths,
                 session_path=self.session_path,
                 request_history=self.request_history,
+                jobs=self._jobs,
+                drain_notifications=self._task_inbox.drain,
             )
         except TurnInterrupted:
             self.call_from_thread(self._mount_notice, "已中断本回合。")
@@ -1223,6 +1242,35 @@ class PalBotApp(App):
         scroll.mount(SystemNoticeCard(notice))
         self._stick_to_bottom()
 
+    def _post_task_notification(self, notice: TaskNotification) -> None:
+        self._task_inbox.put(notice)
+        self.post_message(TaskFinished(notice))
+
+    @on(TaskFinished)
+    def _handle_task_finished(self, event: TaskFinished) -> None:
+        self._mount_notice(event.notice.text)
+        if not self.is_busy and not self._exit_after_turn:
+            self._consume_pending_notifications()
+
+    def _save_pending_notifications(self) -> bool:
+        notices = self._task_inbox.drain()
+        for notice in notices:
+            item = notice.history_item()
+            self.history.append(item)
+            append_items(self.session_path, [item])
+        return bool(notices)
+
+    def _consume_pending_notifications(self) -> None:
+        if (
+            self._save_pending_notifications()
+            and self.client is not None
+            and self._task_inbox.allow_wake()
+        ):
+            self._turn_state = "running"
+            self._turn_control = TurnControl()
+            self._refresh_default_status()
+            self._turn_worker = self.run_agent_turn_worker(self._turn_control)
+
     def _handle_usage(self, cached: int, total: int) -> None:
         self._last_cached_tokens = cached
         self._last_total_tokens = total
@@ -1264,14 +1312,17 @@ class PalBotApp(App):
             except ValueError as e:
                 scroll.mount(SystemNoticeCard(str(e)))
                 self._update_status_bar("[dim]● 排队指令有误 | 就绪[/dim]")
+                self._consume_pending_notifications()
                 return
             except Exception:
                 log_event(logger, "input.attachment_dropped", level=logging.WARNING,
                           exc_info=True, stack_only=True, reason="queued_assembly_error")
                 if not combined.text:
                     self._refresh_default_status()
+                    self._consume_pending_notifications()
                     return
                 user_item = {"role": "user", "content": combined.text}
+            self._save_pending_notifications()
             self.history.append(user_item)
             append_items(self.session_path, [user_item])
             display_text = extract_text_content(user_item["content"])
@@ -1281,6 +1332,9 @@ class PalBotApp(App):
             self._update_status_bar("[bold #38bdf8]● 正在执行排队的后续指令...[/bold #38bdf8]")
             self._turn_worker = self.run_agent_turn_worker(self._turn_control)
         else:
+            self._consume_pending_notifications()
+            if self.is_busy:
+                return
             if self._last_total_tokens is not None and self._last_cached_tokens is not None:
                 pct = (
                     f"{(self._last_cached_tokens / self._last_total_tokens * 100):.1f}%"
@@ -1320,6 +1374,7 @@ class PalBotApp(App):
 
     def _force_quit(self) -> None:
         """先让界面恢复终端；阻塞线程未退出时再结束进程。"""
+        self._jobs.close()
         self.exit()
         if self.is_busy:
             watchdog = threading.Timer(0.25, os._exit, args=(0,))
@@ -1331,6 +1386,7 @@ def main() -> None:
     """TUI 主入口。"""
     dotenv_data = load_environment()
     config = load_config()
+    clean_tool_results(config.workspace_dir)
     setup_logging(dotenv_data, level=config.log_level)
     if set_workspace is not None:
         set_workspace(config.workspace_dir)
@@ -1353,7 +1409,7 @@ def main() -> None:
         dotenv_data=dotenv_data,
         sandbox_read_paths=config.sandbox_read_paths,
     )
-    with app_logging(logger, "tui", config, session_path, len(history)):
+    with app._jobs, app_logging(logger, "tui", config, session_path, len(history)):
         app.run()
 
 

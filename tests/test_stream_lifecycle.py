@@ -76,7 +76,7 @@ def completed_ev(cached: int = 0, input_tokens: int = 100):
 # ==============================================================================
 # 场景 1: 纯 R 思考中途打断（零残留）
 # ==============================================================================
-def test_case_pure_reasoning_interrupted_leaves_nothing():
+def test_case_pure_reasoning_interrupted_leaves_nothing(shell_jobs):
     reasoning = ResponseReasoningItem(
         id="rs_1",
         type="reasoning",
@@ -101,6 +101,7 @@ def test_case_pure_reasoning_interrupted_leaves_nothing():
             lambda d: None,
             cache_key="k",
             drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
 
     # 断言：R 彻底丢弃，没有产生任何未配对文本或乱码
@@ -112,7 +113,7 @@ def test_case_pure_reasoning_interrupted_leaves_nothing():
 # ==============================================================================
 # 场景 2: RMMM 多消息模式，第 3 个 M 途中打断（M1/M2 完整，M3 半截，R 丢弃）
 # ==============================================================================
-def test_case_rmmm_third_message_interrupted():
+def test_case_rmmm_third_message_interrupted(shell_jobs):
     reasoning = ResponseReasoningItem(
         id="rs_1", type="reasoning", summary=[], encrypted_content="enc"
     )
@@ -155,6 +156,7 @@ def test_case_rmmm_third_message_interrupted():
             lambda d: None,
             cache_key="k",
             drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
 
     # 断言：R 丢弃；M1、M2 完整保留；M3 半截文字带 interrupted=True 保留
@@ -169,7 +171,7 @@ def test_case_rmmm_third_message_interrupted():
 # ==============================================================================
 # 场景 3: 流未收到 completed 异常截断（抛出 StreamIncompleteError 并正确闭合）
 # ==============================================================================
-def test_case_stream_cut_without_completed_raises_incomplete_error():
+def test_case_stream_cut_without_completed_raises_incomplete_error(shell_jobs):
     reasoning = ResponseReasoningItem(
         id="rs_1", type="reasoning", summary=[], encrypted_content="enc"
     )
@@ -192,6 +194,7 @@ def test_case_stream_cut_without_completed_raises_incomplete_error():
             lambda d: None,
             cache_key="k",
             drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
 
     # 断言：丢弃 R，保留半截文字并标记 interrupted
@@ -203,7 +206,7 @@ def test_case_stream_cut_without_completed_raises_incomplete_error():
 # ==============================================================================
 # 场景 4: 流中途上游抛出 APIError（捕获并保存已有文字）
 # ==============================================================================
-def test_case_api_error_during_stream_saves_partial_and_raises():
+def test_case_api_error_during_stream_saves_partial_and_raises(shell_jobs):
     api_err = openai.APIError(
         "Service Unavailable",
         request=httpx2.Request("POST", "https://x"),
@@ -227,6 +230,7 @@ def test_case_api_error_during_stream_saves_partial_and_raises():
             lambda d: None,
             cache_key="k",
             drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
 
     assert len(saved) == 1
@@ -323,7 +327,7 @@ def test_case_wire_id_stripping_and_stale_marker_tombstone():
 # ==============================================================================
 # 场景 7: 回合原子性时序检验（流中途 0 次落盘，completed 后一次性批量写入）
 # ==============================================================================
-def test_case_turn_atomicity_commit_timing():
+def test_case_turn_atomicity_commit_timing(shell_jobs):
     reasoning = ResponseReasoningItem(
         id="rs_1", type="reasoning", summary=[], encrypted_content="enc"
     )
@@ -376,6 +380,7 @@ def test_case_turn_atomicity_commit_timing():
         lambda d: None,
         cache_key="k",
         drain_steer=lambda: [],
+        jobs=shell_jobs,
     )
 
     # 最终收到 completed 后，原子写入全部 2 项
@@ -387,7 +392,7 @@ def test_case_turn_atomicity_commit_timing():
 # ==============================================================================
 # 场景 8: 跨槽交错推送增量（task-017: 终端按块原子打印，绝无字符交织）
 # ==============================================================================
-def test_case_interleaved_deltas_render_sequentially():
+def test_case_interleaved_deltas_render_sequentially(shell_jobs):
     msg1 = ResponseOutputMessage(
         id="msg_1",
         type="message",
@@ -430,6 +435,7 @@ def test_case_interleaved_deltas_render_sequentially():
         deltas.append,
         cache_key="k",
         drain_steer=lambda: [],
+        jobs=shell_jobs,
     )
 
     assert reply == "第二段完整"
@@ -443,7 +449,7 @@ def test_case_interleaved_deltas_render_sequentially():
 
 
 @pytest.mark.parametrize("include_added", [True, False])
-def test_reasoning_interrupted_before_done_is_not_saved(include_added):
+def test_reasoning_interrupted_before_done_is_not_saved(include_added, shell_jobs):
     events = []
     if include_added:
         events.append(SimpleNamespace(
@@ -464,6 +470,7 @@ def test_reasoning_interrupted_before_done_is_not_saved(include_added):
             FakeStreamClient([events]), "fake", history, saved.append,
             lambda text, phase: None, lambda delta: None,
             cache_key="k", drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
 
     assert saved == []
@@ -513,9 +520,9 @@ def test_interrupt_sorts_completed_and_partial_messages_by_output_index():
 )
 def test_terminal_failure_preserves_details_and_never_runs_tools(
     monkeypatch, event, kind, code, message
-):
+, shell_jobs):
     executed = []
-    monkeypatch.setattr(agent_module, "run_tool", lambda call: executed.append(call))
+    monkeypatch.setattr(agent_module, "run_tool", lambda call, *_a, **_kw: executed.append(call))
     call = ResponseFunctionToolCall(
         type="function_call", call_id="c1", name="read_file", arguments="{}",
     )
@@ -528,6 +535,7 @@ def test_terminal_failure_preserves_details_and_never_runs_tools(
             FakeStreamClient([events]), "fake", history, saved.append,
             lambda text, phase: None, lambda delta: None,
             cache_key="k", drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
 
     error = exc_info.value
@@ -541,7 +549,7 @@ def test_terminal_failure_preserves_details_and_never_runs_tools(
     assert history == saved
 
 
-def test_stream_invalid_encrypted_content_does_not_retry_or_mark_stale():
+def test_stream_invalid_encrypted_content_does_not_retry_or_mark_stale(shell_jobs):
     client = FakeStreamClient([[
         SimpleNamespace(type="error", code="invalid_encrypted_content", message="无效密文"),
     ]])
@@ -551,6 +559,7 @@ def test_stream_invalid_encrypted_content_does_not_retry_or_mark_stale():
         agent_loop(
             client, "fake", history, saved.append, lambda text, phase: None,
             lambda delta: None, cache_key="k", drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
 
     assert exc_info.value.code == "invalid_encrypted_content"
@@ -559,7 +568,7 @@ def test_stream_invalid_encrypted_content_does_not_retry_or_mark_stale():
     assert saved == []
 
 
-def test_completed_breaks_before_later_api_error_and_executes_tools(monkeypatch):
+def test_completed_breaks_before_later_api_error_and_executes_tools(monkeypatch, shell_jobs):
     call = ResponseFunctionToolCall(
         type="function_call", call_id="c1", name="read_file", arguments="{}",
     )
@@ -575,7 +584,9 @@ def test_completed_breaks_before_later_api_error_and_executes_tools(monkeypatch)
         [done_ev(answer, 0), completed_ev()],
     ])
     executed = []
-    monkeypatch.setattr(agent_module, "run_tool", lambda item: executed.append(item) or "ok")
+    monkeypatch.setattr(
+        agent_module, "run_tool", lambda item, *_a, **_kw: executed.append(item) or "ok",
+    )
     monkeypatch.setattr(
         TurnAssembler, "settle_interrupt", lambda self: pytest.fail("成功后不能按中断结算")
     )
@@ -584,6 +595,7 @@ def test_completed_breaks_before_later_api_error_and_executes_tools(monkeypatch)
     reply = agent_loop(
         client, "fake", [], saved.append, lambda text, phase: None, lambda delta: None,
         cache_key="k", drain_steer=lambda: [],
+        jobs=shell_jobs,
     )
 
     assert reply == "完成"
@@ -593,7 +605,7 @@ def test_completed_breaks_before_later_api_error_and_executes_tools(monkeypatch)
     ]
 
 
-def test_refusal_is_streamed_and_saved_in_original_format():
+def test_refusal_is_streamed_and_saved_in_original_format(shell_jobs):
     message = ResponseOutputMessage(
         id="m1", type="message", role="assistant", status="completed",
         content=[{"type": "refusal", "refusal": "抱歉"}],
@@ -607,6 +619,7 @@ def test_refusal_is_streamed_and_saved_in_original_format():
         FakeStreamClient([events]), "fake", [], saved.append,
         lambda text, phase: shown.append(text), deltas.append,
         cache_key="k", drain_steer=lambda: [],
+        jobs=shell_jobs,
     )
 
     assert deltas == ["抱歉"]
@@ -615,7 +628,7 @@ def test_refusal_is_streamed_and_saved_in_original_format():
 
 
 @pytest.mark.parametrize("failed", [False, True])
-def test_terminal_event_closes_stream(failed):
+def test_terminal_event_closes_stream(failed, shell_jobs):
     class TrackedStream:
         def __init__(self):
             self.closed = False
@@ -636,17 +649,19 @@ def test_terminal_event_closes_stream(failed):
             agent_loop(
                 client, "fake", [], lambda item: None, lambda text, phase: None,
                 lambda delta: None, cache_key="k", drain_steer=lambda: [],
+                jobs=shell_jobs,
             )
     else:
         agent_loop(
             client, "fake", [], lambda item: None, lambda text, phase: None,
             lambda delta: None, cache_key="k", drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
     assert stream.closed
 
 
 @pytest.mark.parametrize("outcome", ["interrupt", "api_error", "failed", "completed"])
-def test_close_failure_does_not_replace_stream_outcome(outcome):
+def test_close_failure_does_not_replace_stream_outcome(outcome, shell_jobs):
     api_error = openai.APIError(
         "原始网络错误", request=httpx2.Request("POST", "https://example.test"), body=None,
     )
@@ -667,7 +682,10 @@ def test_close_failure_does_not_replace_stream_outcome(outcome):
 
     client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kwargs: BrokenCloseStream()))
     args = (client, "fake", [], lambda item: None, lambda text, phase: None, lambda delta: None)
-    kwargs = {"cache_key": "k", "drain_steer": lambda: [], "on_usage": lambda a, b: None}
+    kwargs = {
+        "cache_key": "k", "drain_steer": lambda: [], "on_usage": lambda a, b: None,
+        "jobs": shell_jobs,
+    }
     if outcome == "completed":
         assert agent_loop(*args, **kwargs) == ""
     elif outcome == "interrupt":
@@ -683,7 +701,7 @@ def test_close_failure_does_not_replace_stream_outcome(outcome):
         assert exc_info.value.code == "upstream_error"
 
 
-def test_interrupted_refusal_preserves_types_and_replays_plain_text():
+def test_interrupted_refusal_preserves_types_and_replays_plain_text(shell_jobs):
     events = [
         delta_ev("前文。", output_index=0),
         SimpleNamespace(type="response.refusal.delta", output_index=0, delta="抱歉，"),
@@ -696,6 +714,7 @@ def test_interrupted_refusal_preserves_types_and_replays_plain_text():
             FakeStreamClient([events]), "fake", [], saved.append,
             lambda text, phase: None, lambda delta: None,
             cache_key="k", drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
 
     assert saved == [{
@@ -710,7 +729,7 @@ def test_interrupted_refusal_preserves_types_and_replays_plain_text():
 
 
 @pytest.mark.parametrize("reason", ["max_output_tokens", None])
-def test_failed_event_preserves_incomplete_reason_when_error_missing(reason):
+def test_failed_event_preserves_incomplete_reason_when_error_missing(reason, shell_jobs):
     failure = SimpleNamespace(
         type="response.failed",
         response=SimpleNamespace(error=None, incomplete_details=SimpleNamespace(reason=reason)),
@@ -720,6 +739,7 @@ def test_failed_event_preserves_incomplete_reason_when_error_missing(reason):
             FakeStreamClient([[failure]]), "fake", [], lambda item: None,
             lambda text, phase: None, lambda delta: None,
             cache_key="k", drain_steer=lambda: [],
+            jobs=shell_jobs,
         )
     assert exc_info.value.kind == "failed"
     assert exc_info.value.code == reason
