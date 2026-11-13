@@ -6,9 +6,11 @@ import sys
 import threading
 import time
 from contextlib import suppress
+from pathlib import Path
 
 import pytest
 
+from palbot.skills import default_skills_dir
 from palbot.tools import (
     ApprovalRequest,
     ToolPermissionError,
@@ -36,6 +38,37 @@ def test_write_then_read(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     write_file("sub/hello.txt", "hi")
     assert read_file("sub/hello.txt") == "hi"
+
+
+def test_skills_are_readonly_in_sandbox_and_keep_manual_approval(tmp_path, monkeypatch):
+    skill = default_skills_dir() / "x" / "SKILL.md"
+    reference = skill.parent / "references" / "a.md"
+    reference.parent.mkdir(parents=True)
+    skill.write_text("技能正文")
+    reference.write_text("参考资料")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr("palbot.tools._WORKSPACE", workspace)
+    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", True)
+    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "default")
+    monkeypatch.setattr("palbot.tools._APPROVAL_HANDLER", lambda _: "once")
+    assert read_file(str(skill)) == "技能正文"
+    assert read_file(str(reference)) == "参考资料"
+    for path in (workspace, Path.home()):
+        monkeypatch.setattr("palbot.tools._WORKSPACE", path)
+        with pytest.raises(ToolPermissionError, match="技能目录只读"):
+            write_file(str(skill), "改写")
+        with pytest.raises(ToolPermissionError, match="技能目录只读"):
+            edit_file(str(skill), "技能", "改写")
+    monkeypatch.setattr("palbot.tools._WORKSPACE", workspace)
+    with pytest.raises(ToolPermissionError, match="工作区外部"):
+        read_file(str(default_skills_dir().parent / "main.jsonl"))
+
+    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "manual")
+    seen = []
+    monkeypatch.setattr("palbot.tools._APPROVAL_HANDLER", lambda req: seen.append(req) or "once")
+    assert read_file(str(skill)) == "技能正文"
+    assert len(seen) == 1 and seen[0].resource == str(skill.resolve())
 
 
 def test_path_escape_rejected_under_sandbox(tmp_path, monkeypatch):

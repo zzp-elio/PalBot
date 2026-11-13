@@ -1,18 +1,22 @@
-"""把超限的工具输出保存为可分段读取的工作区文件。"""
+"""管理工作区临时文件和可分段读取的长工具输出。"""
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+import stat
 import tempfile
 import time
 from contextlib import suppress
 from pathlib import Path
 
+logger = logging.getLogger(__name__)
 MAX_OUTPUT_CHARS = 10_000
 _SECONDS_PER_DAY = 24 * 60 * 60
 RESULT_RETENTION_SECONDS = 30 * _SECONDS_PER_DAY
 RESULT_DIR = Path(".palbot/tool-results")
+TMP_DIR = Path(".palbot/tmp")
 
 
 def result_retention_days() -> str:
@@ -33,16 +37,57 @@ def clean_tool_results(workspace: Path) -> None:
                     path.unlink()
 
 
+def ensure_palbot_dir(workspace: Path) -> Path:
+    """创建工作区 .palbot，保留已有的 Git 忽略文件。"""
+    directory = workspace / ".palbot"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    try:
+        with (directory / ".gitignore").open("x", encoding="utf-8") as ignore:
+            ignore.write("*\n")
+    except FileExistsError:
+        pass
+    return directory
+
+
+def ensure_tmp_dir(workspace: Path) -> Path:
+    """创建工作区临时目录，避免通过链接写入其它位置。"""
+    workspace = workspace.resolve()
+    directory = workspace / TMP_DIR
+    if directory.is_symlink() or directory.parent.is_symlink():
+        raise OSError("临时目录不能经过符号链接")
+    if not directory.resolve().is_relative_to(workspace):
+        raise OSError("临时目录必须位于工作区内")
+    ensure_palbot_dir(workspace)
+    directory.mkdir(mode=0o700, exist_ok=True)
+    return directory
+
+
+def prepare_tmp_dir(workspace: Path) -> None:
+    """启动时准备临时目录并递归清理过期普通文件。"""
+    try:
+        directory = ensure_tmp_dir(workspace)
+    except (OSError, RuntimeError):
+        from palbot.logs import event
+
+        event(logger, "tmp.prepare_failed", level=logging.WARNING, workspace=str(workspace),
+              exc_info=True)
+        return
+    cutoff = time.time() - RESULT_RETENTION_SECONDS
+    with suppress(OSError):
+        for root, _, files in os.walk(directory, followlinks=False):
+            for name in files:
+                path = Path(root) / name
+                with suppress(OSError):
+                    info = path.lstat()
+                    if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                        path.unlink()
+
+
 def _save(workspace: Path, text: str, call_id: str) -> Path:
     directory = workspace / RESULT_DIR
     if directory.resolve() != directory:
         raise OSError("输出目录不能是符号链接")
-    directory.parent.mkdir(mode=0o700, exist_ok=True)
-    try:
-        with (directory.parent / ".gitignore").open("x", encoding="utf-8") as ignore:
-            ignore.write("*\n")
-    except FileExistsError:
-        pass
+    ensure_palbot_dir(workspace)
     directory.mkdir(mode=0o700, exist_ok=True)
     clean_tool_results(workspace)
     name = re.sub(r"[^A-Za-z0-9_-]", "_", call_id)[:64] or "tool"

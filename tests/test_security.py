@@ -370,7 +370,7 @@ def test_seatbelt_profile_and_wrapping(tmp_path):
         assert cmd_args[0] == "/usr/bin/sandbox-exec"
         assert "-p" in cmd_args
         assert f"HOME={ws.resolve()}" in cmd_args
-        assert f"TMPDIR={ws.resolve()}" in cmd_args
+        assert f"TMPDIR={ws.resolve() / '.palbot/tmp'}" in cmd_args
     else:
         assert cmd_args == ["sh", "-c", "echo test"]
 

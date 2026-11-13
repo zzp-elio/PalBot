@@ -13,3 +13,4 @@ base_url = "https://your-provider.example.com/v1"
 # ]
 # session_path = "~/.palbot/main.jsonl"
 # log_level = "INFO"
+# builtin_skills = false  # 关闭启动时自动安装内置 skill-creator

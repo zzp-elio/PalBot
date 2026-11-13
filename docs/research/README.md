@@ -21,4 +21,6 @@
 - [task-039：依赖目录证书包的实测（决定 013）](task-034-seatbelt.md#m1依赖目录证书包被误挡2026-11-11)
 - [task-040：Git 分支只读白名单的实测（决定 014）](task-035-shell-permissions.md#m2git-长参数缩写2026-11-11)
 - [task-044：日志系统调研与方案（决定 015）](task-044-logging.md)
+- [Skills 加载机制对照（决定 021）](skills-loading.md)
+- [各开源 Agent 内置哪些 skill（决定 021）](skills-builtin.md)
 - [记忆系统与上下文压缩：参考备忘（尚未建卡）](agent-memory-references.md)

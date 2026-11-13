@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- task-001 ~ task-041、task-043 ~ task-051 已完成。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。
+- task-001 ~ task-041、task-043 ~ task-053 已完成。[task-053](docs/tasks/task-053.md) 工作区临时目录已自测，待审查。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。
 
 ## 任务索引
 
@@ -60,6 +60,8 @@
 - [task-049](docs/tasks/task-049.md) | done | 删除 /permissions 别名和多余的 workspace_dir 参数
 - [task-050](docs/tasks/task-050.md) | done | 后台 shell 任务第一版：10 秒转后台、完成通知、内存任务表
 - [task-051](docs/tasks/task-051.md) | done | 长工具输出落盘与 read_file 分段读，并收尾 task-050 审查问题
+- [task-052](docs/tasks/task-052.md) | done | Skills 第一版：扫描 ~/.palbot/skills、系统提示列清单、read_file 按需加载、内置 skill-creator
+- [task-053](docs/tasks/task-053.md) | done | 临时文件放进工作区 .palbot/tmp：系统提示告知路径、沙箱 TMPDIR 指向它、启动清理过期文件
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
@@ -73,7 +75,7 @@
 - 权限等后续事项见 [task-042](docs/tasks/task-042.md) 待讨论备忘，已裁决事项拆入 [task-046](docs/tasks/task-046.md) 至 [task-049](docs/tasks/task-049.md)
 - 调研并实现：用一个速度很快的审阅模型判断命令是否该执行（防 LLM 手抖，不是防黑客；需先详细调研，现在不定方案）
 - 调研并实现：记忆系统（参考备忘见 [agent-memory-references](docs/research/agent-memory-references.md)）
-- 调研并实现：Skills
+- Skills 第一版见 [task-052](docs/tasks/task-052.md)（[决定 021](docs/decisions/021-Skills第一版.md)）；以下为第一版不做、以后再做：产品说明书 skill（palbot-guide，等 PalBot 稳定后）、skill 安装器与自动学习、项目级 skill、手动调用 `/skill:名字`
 - 调研并实现：上下文压缩（与长期记忆分开；参考备忘同上）
 - 调研并实现：定时任务
 - 调研并实现：聊天渠道和TUI接入（如 Telegram、weixin、qq），并且实现多槽渲染不同的item流

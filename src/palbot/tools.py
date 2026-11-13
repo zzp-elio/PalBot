@@ -22,13 +22,14 @@ from palbot.config import load_session_path
 from palbot.jobs import JobUnavailable, ShellJobs, stop_shell
 from palbot.logs import event
 from palbot.media import DEFAULT_MEDIA_DIR
-from palbot.output import MAX_OUTPUT_CHARS, RESULT_DIR, result_retention_days
+from palbot.output import MAX_OUTPUT_CHARS, RESULT_DIR, ensure_tmp_dir, result_retention_days
 from palbot.sandbox import is_seatbelt_available, wrap_seatbelt
 from palbot.security import (
     PermissionEffect,
     SessionApprovals,
     ToolPolicyEvaluator,
 )
+from palbot.skills import default_skills_dir
 from palbot.turn_control import TurnControl, TurnInterrupted
 
 logger = logging.getLogger(__name__)
@@ -197,10 +198,14 @@ def safe_path(
         _ask_approval(ApprovalRequest(action, str(resolved)))
 
     # 第二层：物理/内核沙箱屏障（第一层通过后，若沙箱开启则严格限制在工作区内）
-    if is_sandbox_terminal_enabled() and not resolved.is_relative_to(workdir):
-        event(logger, "perm.decision", tool=action, decision="deny", mode=_PERMISSION_MODE,
-              choice="-", reason="outside_workspace")
-        raise ToolPermissionError(f"沙箱拦截：物理沙箱已开启，禁止访问工作区外部路径：{resolved}")
+    if is_sandbox_terminal_enabled():
+        skills_path = resolved.is_relative_to(default_skills_dir().resolve())
+        allowed = action == "read_file" if skills_path else resolved.is_relative_to(workdir)
+        if not allowed:
+            event(logger, "perm.decision", tool=action, decision="deny", mode=_PERMISSION_MODE,
+                  choice="-", reason="skills_readonly" if skills_path else "outside_workspace")
+            reason = "技能目录只读" if skills_path else "禁止访问工作区外部路径"
+            raise ToolPermissionError(f"沙箱拦截：物理沙箱已开启，{reason}：{resolved}")
 
     return resolved
 
@@ -506,9 +511,15 @@ def run_shell(
         event(logger, "sandbox.unavailable", level=logging.WARNING, tool="run_shell")
     if sandboxed:
         actual_session = session_path or load_session_path()
+        try:
+            tmp_dir = ensure_tmp_dir(workdir)
+        except (OSError, RuntimeError):
+            tmp_dir = workdir.resolve()
         cmd_args = wrap_seatbelt(
             command, workdir, cwd=workdir, palbot_home=Path.home() / ".palbot",
             media_dir=DEFAULT_MEDIA_DIR, extra_read=sandbox_read_paths, session_path=actual_session,
+            skills_dir=default_skills_dir(),
+            tmp_dir=tmp_dir,
         )
     else:
         cmd_args = command

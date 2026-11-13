@@ -99,7 +99,9 @@ TUI 通过 [ApprovalModal](../../src/palbot/tui.py) 展示命令或文件操作�
 
 开启沙箱后，macOS 上具备 `sandbox-exec` 时，Shell 子进程使用 [Seatbelt](../../src/palbot/sandbox.py)。文件工具仍在 Python 的 `safe_path()` 中检查工作区范围。Seatbelt 不可用时，Shell 走普通执行路径。
 
-Seatbelt 将 Shell 的 `HOME` 和 `TMPDIR` 指向工作区。系统工具链或工作区外的只读依赖可用 `~/.palbot/config.toml` 中的 `sandbox_read_paths` 配置。未填该项时可用环境变量 `PALBOT_SANDBOX_READ_PATHS`。规则屏蔽 `~/.palbot`，单独对媒体目录开放读取，并保护实际会话目录。会话目录包含工作区，或自定义会话目录覆盖媒体库时，规则生成会报错，Shell 不会在该配置下启动。规则顺序见 [task-034 的规则表](../tasks/task-034.md#讲解) 和 [决定 007](../decisions/007-Seatbelt沙箱路径策略.md)。
+Seatbelt 将 Shell 的 `HOME` 指向工作区，`TMPDIR` 指向工作区的 `.palbot/tmp/`，临时目录准备失败时回退到工作区根目录。系统工具链或工作区外的只读依赖可用 `~/.palbot/config.toml` 中的 `sandbox_read_paths` 配置。未填该项时可用环境变量 `PALBOT_SANDBOX_READ_PATHS`。规则屏蔽 `~/.palbot`，单独对媒体和技能目录开放读取，并保护实际会话目录。会话目录包含工作区，或自定义会话目录覆盖媒体库时，规则生成会报错，Shell 不会在该配置下启动。规则顺序见 [task-034 的规则表](../tasks/task-034.md#讲解) 和 [决定 007](../decisions/007-Seatbelt沙箱路径策略.md)。
+
+沙箱开启时，`read_file` 和 Seatbelt 下的 Shell 可以读取 `~/.palbot/skills/`，该目录只读。manual 模式仍按原有规则审批。
 
 工作区和真实家目录内的 PEM 和 KEY 文件受扩展名规则限制。系统 CA 证书在原有路径许可内仍可读。依赖目录的例外仅匹配 `.venv`、`site-packages` 或 `.cache` 下至少再嵌套一级目录的 `cacert.pem`，并沿用该路径原有的读写许可。规则按文件名判断，无法鉴别内容。 [决定 008](../decisions/008-系统证书与敏感路径.md) · [决定 013](../decisions/013-依赖目录中的证书包.md)
 

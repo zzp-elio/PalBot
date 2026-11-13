@@ -16,7 +16,7 @@ _LOG_LEVELS = frozenset(logging.getLevelNamesMapping())
 _SETTING_TYPES = (
     ("model", str), ("base_url", str), ("workspace", str),
     ("permission_mode", str), ("sandbox_terminal", bool), ("sandbox_read_paths", list),
-    ("session_path", str), ("log_level", str),
+    ("session_path", str), ("log_level", str), ("builtin_skills", bool),
 )
 
 
@@ -43,6 +43,7 @@ class Config:
     sandbox_terminal: bool = False     # 是否对终端命令开启 macOS Seatbelt 物理沙箱
     sandbox_read_paths: tuple[str, ...] = ()
     log_level: str = "INFO"
+    builtin_skills: bool = True
 
 
 def _read_settings() -> dict[str, Any]:
@@ -144,4 +145,5 @@ def load_config() -> Config:
         sandbox_terminal=settings.get("sandbox_terminal", sandbox_terminal),
         sandbox_read_paths=tuple(settings.get("sandbox_read_paths", sandbox_read_paths)),
         log_level=settings.get("log_level", log_level),
+        builtin_skills=settings.get("builtin_skills", True),
     )

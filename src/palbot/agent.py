@@ -16,7 +16,8 @@ from palbot.input import QueuedInput, merge_queued_inputs
 from palbot.jobs import ShellJobs, TaskNotification
 from palbot.logs import base_url_host, event, tool_context, turn_context
 from palbot.media import create_multimodal_message
-from palbot.output import deliver_tool_output
+from palbot.output import TMP_DIR, deliver_tool_output, result_retention_days
+from palbot.skills import default_skills_dir, format_skills_catalog, load_skills
 from palbot.stream import TurnAssembler
 from palbot.tools import JOB_TOOLS, TOOL_HANDLERS, TOOLS, get_workspace, redact_shell_output
 from palbot.turn_control import TurnControl, TurnInterrupted
@@ -130,16 +131,24 @@ def interrupted_output(started: bool, elapsed: float | None) -> str:
     return "用户中断，该工具未执行"
 
 
-def build_system_prompt(dotenv_data: Mapping[str, str | None] | None = None) -> str:
-    """让模型知道可用的变量名，不把变量值加入提示词。"""
+def build_system_prompt(
+    dotenv_data: Mapping[str, str | None] | None = None, skills_dir: Path | None = None,
+) -> str:
+    """列出可用变量名和技能元数据。"""
     names = available_dotenv_names(dotenv_data or {})
-    prompt = SYSTEM_PROMPT
+    prompt = (
+        f"{SYSTEM_PROMPT}\n临时文件（如 PDF 渲染出的图片、中间结果）放在 "
+        f"`{get_workspace().resolve() / TMP_DIR}/`，不要放 `/tmp`。"
+        f"这个目录不会进 git，{result_retention_days()} 天后自动清理。"
+    )
     if names:
         prompt += (
             f"\n可用于 shell 的环境变量名：{', '.join(names)}。"
             "需要时用 $变量名引用，不要打印变量值。"
         )
-    return prompt
+    skills, _ = load_skills(skills_dir if skills_dir is not None else default_skills_dir())
+    catalog = format_skills_catalog(skills)
+    return f"{prompt}\n\n{catalog}" if catalog else prompt
 
 
 def run_tool(

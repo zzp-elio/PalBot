@@ -8,6 +8,8 @@ import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
+from palbot.output import TMP_DIR
+
 _SYSTEM_READ_SUBPATHS = (
     "/usr",
     "/bin",
@@ -93,6 +95,7 @@ def generate_seatbelt_profile(
     *,
     palbot_home: Path | None = None,
     media_dir: Path | None = None,
+    skills_dir: Path | None = None,
     extra_read: Sequence[str] = (),
     session_path: Path | None = None,
 ) -> str:
@@ -100,6 +103,7 @@ def generate_seatbelt_profile(
     ws = workspace.resolve()
     home = (palbot_home or Path.home() / ".palbot").resolve()
     media = (media_dir or home / "media").resolve()
+    skills = (skills_dir or home / "skills").resolve()
     session = (session_path or home / "main.jsonl").resolve()
     session_dir = session.parent
     if ws.is_relative_to(session_dir):
@@ -109,7 +113,7 @@ def generate_seatbelt_profile(
 
     ro_paths = _normalize_paths(extra_read, workspace=ws)
     all_paths = (
-        ws, media, *(Path(p) for p in ro_paths),
+        ws, media, skills, *(Path(p) for p in ro_paths),
         *(Path(p) for p in _SYSTEM_READ_SUBPATHS),
         *(Path(p) for p in _SYSTEM_READ_LITERALS),
     )
@@ -137,11 +141,12 @@ def generate_seatbelt_profile(
         rules.append(f"(allow file-read* (subpath {_sbpl_quote(path)}))")
         rules.append(f"(deny file-write* (subpath {_sbpl_quote(path)}))")
 
-    # 先保护 PalBot 数据目录，再给媒体只读例外，最后保护自定义会话目录。
+    # 先保护私有目录，再开放媒体和技能读取，最后保护自定义会话目录。
     rules.append(f"(deny file-read* file-write* (subpath {_sbpl_quote(str(home))}))")
-    rules.append(f"(allow file-read-metadata {_literals(_ancestors(media))})")
-    rules.append(f"(allow file-read* (subpath {_sbpl_quote(str(media))}))")
-    rules.append(f"(deny file-write* (subpath {_sbpl_quote(str(media))}))")
+    for readonly in (media, skills):
+        rules.append(f"(allow file-read-metadata {_literals(_ancestors(readonly))})")
+        rules.append(f"(allow file-read* (subpath {_sbpl_quote(str(readonly))}))")
+        rules.append(f"(deny file-write* (subpath {_sbpl_quote(str(readonly))}))")
     if session_dir != home:
         rules.append(f"(deny file-read* file-write* (subpath {_sbpl_quote(str(session_dir))}))")
     rules.append(f"(deny file-read* file-write* (literal {_sbpl_quote(str(session))}))")
@@ -166,7 +171,7 @@ def generate_seatbelt_profile(
         '(require-not (regex #"/[.]env[.]example$"))))'
     )
     rules.append('(deny file-write* (regex #"/[.]env[.]example$"))')
-    readonly_ancestors = _ancestors(media, *(Path(path) for path in ro_paths))
+    readonly_ancestors = _ancestors(media, skills, *(Path(path) for path in ro_paths))
     if readonly_ancestors:
         rules.append(f"(deny file-write-unlink {_literals(readonly_ancestors)})")
     return "\n".join(rules)
@@ -179,8 +184,10 @@ def wrap_seatbelt(
     *,
     palbot_home: Path | None = None,
     media_dir: Path | None = None,
+    skills_dir: Path | None = None,
     extra_read: Sequence[str] = (),
     session_path: Path | None = None,
+    tmp_dir: Path | None = None,
 ) -> list[str]:
     """将命令放进 Seatbelt；不可用时保留原有普通 shell 回退。"""
     ws = workspace.resolve()
@@ -191,11 +198,12 @@ def wrap_seatbelt(
         return ["sh", "-c", command]
 
     profile = generate_seatbelt_profile(
-        ws, palbot_home=palbot_home, media_dir=media_dir,
+        ws, palbot_home=palbot_home, media_dir=media_dir, skills_dir=skills_dir,
         extra_read=extra_read, session_path=session_path,
     )
     script = f"cd {shlex.quote(str(run_cwd))} || exit\n{command}"
+    tmp = tmp_dir if tmp_dir is not None else ws / TMP_DIR
     return [
         "/usr/bin/sandbox-exec", "-p", profile, "/usr/bin/env",
-        f"HOME={ws}", f"TMPDIR={ws}", "sh", "-c", script,
+        f"HOME={ws}", f"TMPDIR={tmp}", "sh", "-c", script,
     ]

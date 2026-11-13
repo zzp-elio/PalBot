@@ -23,8 +23,9 @@ from palbot.input import (
 from palbot.jobs import ShellJobs, TaskInbox, TaskNotification
 from palbot.logs import app_logging, event, setup_logging
 from palbot.media import create_multimodal_message
-from palbot.output import clean_tool_results
+from palbot.output import clean_tool_results, prepare_tmp_dir
 from palbot.session import append_items, load_history, repair_unpaired_calls
+from palbot.skills import prepare_skills
 
 try:
     from palbot.tools import (
@@ -72,6 +73,9 @@ def main() -> None:
     config = load_config()
     clean_tool_results(config.workspace_dir)
     setup_logging(dotenv_data, level=config.log_level)
+    prepare_tmp_dir(config.workspace_dir)
+    for warning in prepare_skills(config.builtin_skills):
+        print(f"技能告警：{warning}")
     if set_workspace is not None:
         set_workspace(config.workspace_dir)
     if set_permission_mode is not None:

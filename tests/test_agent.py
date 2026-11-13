@@ -3,6 +3,7 @@ import os
 import shlex
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx2
@@ -61,8 +62,18 @@ def completed_event(cached: int = 0, input_tokens: int = 100):
     return SimpleNamespace(type="response.completed", response=SimpleNamespace(usage=u))
 
 
-def test_system_prompt_stays_unchanged_without_dotenv_variables():
-    assert palbot.agent.build_system_prompt({}) == palbot.agent.SYSTEM_PROMPT
+def test_system_prompt_gives_a_stable_workspace_tmp_path(tmp_path, monkeypatch):
+    monkeypatch.setattr("palbot.tools._WORKSPACE", tmp_path)
+    prompt = palbot.agent.build_system_prompt({})
+    assert prompt.startswith(palbot.agent.SYSTEM_PROMPT)
+    assert f"`{tmp_path.resolve() / '.palbot/tmp'}/`" in prompt
+    assert "不要放 `/tmp`" in prompt
+    assert prompt == palbot.agent.build_system_prompt({})
+    skill = Path.home() / ".palbot" / "skills" / "demo" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: demo\ndescription: 示例\n---\n")
+    assert palbot.agent.build_system_prompt({}).startswith(prompt + "\n\n")
+    assert palbot.agent.build_system_prompt({}).endswith("</available_skills>")
 
 
 def test_shell_secret_is_hidden_before_history_and_next_request(tmp_path, monkeypatch, shell_jobs):

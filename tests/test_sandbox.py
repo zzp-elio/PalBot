@@ -20,6 +20,7 @@ def test_profile_orders_workspace_private_media_and_sensitive_rules(tmp_path):
     parent = _sbpl_quote(str(workspace.resolve().parent))
     home_path = _sbpl_quote(str(home.resolve()))
     media_path = _sbpl_quote(str(media.resolve()))
+    skills_path = _sbpl_quote(str((home / "skills").resolve()))
     session_file = _sbpl_quote(str(session.resolve()))
     readonly_path = _sbpl_quote(str(readonly.resolve()))
     assert profile.index(f"(deny file-read* file-write* (subpath {parent}))") < profile.index(
@@ -36,6 +37,13 @@ def test_profile_orders_workspace_private_media_and_sensitive_rules(tmp_path):
     )
     assert profile.index(f"(allow file-read* (subpath {media_path}))") < profile.index(
         f"(deny file-read* file-write* (literal {session_file}))"
+    )
+    assert profile.index(f"(deny file-read* file-write* (subpath {home_path}))") < profile.index(
+        f"(allow file-read* (subpath {skills_path}))"
+    ) < profile.index(f"(deny file-write* (subpath {skills_path}))")
+    assert any(
+        home_path in line for line in profile.splitlines()
+        if line.startswith("(deny file-write-unlink")
     )
     assert profile.index(f"(allow file-read* (subpath {media_path}))") < profile.index(
         '(regex #"/[.]env$"'

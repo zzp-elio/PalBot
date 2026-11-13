@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from palbot import tools
+from palbot.output import ensure_tmp_dir
 from palbot.sandbox import is_seatbelt_available, wrap_seatbelt
 
 pytestmark = pytest.mark.skipif(
@@ -227,6 +229,57 @@ def test_palbot_session_and_media_remain_protected_inside_workspace(sandbox_case
     assert _run(sandbox_case, f"touch {shlex.quote(str(media / 'new'))}").returncode != 0
     assert _run(sandbox_case, "echo ok > regular.txt").returncode == 0
     assert (workspace / "regular.txt").exists()
+
+
+def test_seatbelt_mktemp_stays_inside_workspace_tmp(sandbox_case):
+    workspace, _, _, _, readonly, extra = sandbox_case
+    home = Path.home() / ".palbot"
+    home.mkdir()
+    session = home / "main.jsonl"
+    session.write_text("FAKE_SESSION")
+    case = workspace, home, home / "media", session, readonly, extra
+    temp = ensure_tmp_dir(workspace)
+    # macOS 无参数的 mktemp 优先使用 Darwin 用户临时目录。
+    result = _run(case, 'mktemp "$TMPDIR/palbot.XXXXXX"')
+    assert result.returncode == 0, result.stderr
+    created = Path(result.stdout.strip())
+    assert created.parent == temp and created.is_file()
+    outside = f"/tmp/{created.name}-palbot-check"
+    assert _run(case, f"touch {outside}").returncode != 0
+    assert _run(case, f"cat {shlex.quote(str(session))}").returncode != 0
+
+
+def test_run_shell_restores_workspace_tmp_and_falls_back_on_error(
+    tmp_path, monkeypatch, shell_jobs,
+):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(tools, "_WORKSPACE", workspace)
+    monkeypatch.setattr(tools, "_SANDBOX_TERMINAL", True)
+    monkeypatch.setattr(tools, "_PERMISSION_MODE", "turbo")
+    temp = ensure_tmp_dir(workspace)
+    temp.rmdir()
+    command = 'printf "%s" "$TMPDIR"'
+    assert tools.run_shell(command, jobs=shell_jobs) == f"exit_code: 0\n{temp}"
+    assert temp.is_dir()
+    temp.rmdir()
+    temp.symlink_to(tmp_path, target_is_directory=True)
+    assert tools.run_shell(command, jobs=shell_jobs) == f"exit_code: 0\n{workspace.resolve()}"
+
+    monkeypatch.setattr(tools, "_SANDBOX_TERMINAL", False)
+    monkeypatch.setenv("TMPDIR", "/example/unchanged")
+    assert tools.run_shell(command, jobs=shell_jobs) == "exit_code: 0\n/example/unchanged"
+
+
+def test_seatbelt_can_read_skills_but_cannot_write_them(sandbox_case):
+    _, home, _, session, *_ = sandbox_case
+    skill = home / "skills" / "x" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("FAKE_SKILL")
+    result = _run(sandbox_case, f"cat {shlex.quote(str(skill))}")
+    assert result.returncode == 0 and result.stdout == "FAKE_SKILL"
+    assert _run(sandbox_case, f"touch {shlex.quote(str(skill.parent / 'new'))}").returncode != 0
+    assert _run(sandbox_case, f"cat {shlex.quote(str(session))}").returncode != 0
 
 
 def test_custom_session_directory_inside_workspace_stays_private(sandbox_case):

@@ -53,6 +53,7 @@ def test_load_config_default_workspace(monkeypatch, tmp_path):
     assert cfg.sandbox_terminal is False
     assert cfg.sandbox_read_paths == ()
     assert cfg.log_level == "INFO"
+    assert cfg.builtin_skills is True
     assert not (tmp_path / ".palbot").exists()
 
 
@@ -185,6 +186,7 @@ def test_only_missing_required_setting_is_reported(monkeypatch, tmp_path, missin
 
 
 @pytest.mark.parametrize(("content", "reason"), [
+    ('builtin_skills = "no"', "builtin_skills 应为布尔值"),
     ("model =", "无法读取 TOML"),
     ('sandbox_terminal = "true"', "sandbox_terminal 应为布尔值"),
     ('sandbox_read_paths = ["/tool/a", 42]', "sandbox_read_paths 应为字符串数组"),

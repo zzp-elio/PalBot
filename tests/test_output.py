@@ -1,7 +1,10 @@
+import asyncio
 import json
+import logging
 import os
 import re
 import shlex
+import stat
 import sys
 import time
 from pathlib import Path
@@ -9,8 +12,87 @@ from types import SimpleNamespace
 
 import pytest
 
-from palbot import output, tools
+from palbot import cli, output, tools, tui
 from palbot.agent import run_tool
+from palbot.config import Config
+
+
+def test_ensure_tmp_dir_creates_private_directory_and_preserves_ignore(tmp_path):
+    directory = output.ensure_tmp_dir(tmp_path)
+    assert directory == tmp_path.resolve() / ".palbot/tmp"
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert stat.S_IMODE(directory.parent.stat().st_mode) == 0o700
+    ignore = directory.parent / ".gitignore"
+    assert ignore.read_text() == "*\n"
+    ignore.write_text("# user's rules\n*\n")
+    assert output.ensure_tmp_dir(tmp_path) == directory
+    assert ignore.read_text() == "# user's rules\n*\n"
+    directory.rmdir()
+    directory.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(OSError, match="符号链接"):
+        output.ensure_tmp_dir(tmp_path)
+
+
+def test_prepare_tmp_dir_cleans_only_old_regular_files(tmp_path):
+    directory = output.ensure_tmp_dir(tmp_path)
+    old = directory / "sub" / "old.png"
+    old.parent.mkdir()
+    fresh = directory / "fresh.png"
+    outside = tmp_path / "outside.png"
+    for path in (old, fresh, outside):
+        path.write_text("fixture")
+    link = directory / "old-link.png"
+    link.symlink_to(outside)
+    directory_link = directory / "linked-dir"
+    external = tmp_path / "external"
+    external.mkdir()
+    external_file = external / "external.txt"
+    external_file.touch()
+    directory_link.symlink_to(external, target_is_directory=True)
+    earlier = time.time() - 31 * 86400
+    for path in (old, link, outside, external_file):
+        os.utime(path, (earlier, earlier), follow_symlinks=False)
+    recent = time.time() - 86400
+    os.utime(fresh, (recent, recent))
+
+    output.prepare_tmp_dir(tmp_path)
+    assert not old.exists() and old.parent.is_dir()
+    assert fresh.is_file() and link.is_symlink() and outside.is_file()
+    assert directory_link.is_symlink() and external_file.is_file()
+
+
+@pytest.mark.parametrize("entry", [cli, tui], ids=["cli", "tui"])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_startup_prepares_tmp_directory_or_warns(entry, blocked, tmp_path, monkeypatch, caplog):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    session = tmp_path / "session.jsonl"
+    if blocked:
+        (workspace / ".palbot").write_text("not a directory")
+    config = Config("fake-key", "https://example.invalid", "fake-model", workspace, session,
+                    builtin_skills=False)
+    monkeypatch.setattr(entry, "load_environment", dict)
+    monkeypatch.setattr(entry, "load_config", lambda: config)
+    monkeypatch.setattr(entry, "setup_logging", lambda *_, **__: None)
+    monkeypatch.setattr(entry, "OpenAI", lambda **_: None)
+    for name in ("_WORKSPACE", "_PERMISSION_MODE", "_SANDBOX_TERMINAL", "_APPROVAL_HANDLER",
+                 "_APPROVAL_MEMORY"):
+        monkeypatch.setattr(tools, name, getattr(tools, name))
+    if entry is cli:
+        monkeypatch.setattr(cli, "input_reader", lambda queue: queue.put(None))
+    else:
+        def run(app):
+            async def check():
+                async with app.run_test():
+                    assert app.session_path == session
+            asyncio.run(check())
+
+        monkeypatch.setattr(tui.PalBotApp, "run", run)
+
+    with caplog.at_level(logging.WARNING):
+        entry.main()
+    assert (workspace / output.TMP_DIR).is_dir() == (not blocked)
+    assert sum(record.msg == "tmp.prepare_failed" for record in caplog.records) == int(blocked)
 
 
 def test_expired_output_and_cleanup_when_saving(tmp_path, monkeypatch):
