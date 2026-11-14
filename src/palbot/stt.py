@@ -10,12 +10,13 @@ import shutil
 import tarfile
 import tempfile
 import urllib.request
+import wave
 from array import array
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 from palbot.logs import event
 
@@ -97,7 +98,7 @@ def ensure_model(models_dir: Path, on_progress: Callable[[int, int], None]) -> s
     return None
 
 
-def _decode_audio(path: Path) -> array:
+def _decode_audio(source: Path | BinaryIO) -> array:
     import av
 
     samples = array("f")
@@ -108,8 +109,8 @@ def _decode_audio(path: Path) -> array:
             # PyAV 的缓冲区可能有对齐填充，只取有效样本。
             samples.frombytes(bytes(frame.planes[0])[: frame.samples * 4])
 
-    with av.open(str(path)) as source:
-        for frame in source.decode(audio=0):
+    with av.open(str(source) if isinstance(source, Path) else source) as audio:
+        for frame in audio.decode(audio=0):
             append(resampler.resample(frame))
         append(resampler.resample(None))
     return samples
@@ -198,6 +199,31 @@ class Transcriber:
         self._recognizer: OfflineRecognizer | None = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="palbot-stt")
 
+    def unavailable_reason(self) -> str | None:
+        """说明当前不能启动本地识别的原因。"""
+        if self.provider == "none":
+            return "provider_none"
+        if not model_ready(self.models_dir):
+            return "model_missing"
+        return None
+
+    def submit_dictation(self, pcm: bytes, sample_rate: int) -> Future[tuple[str | None, str]]:
+        """把单声道 16 位 PCM 交给现有识别线程，无需媒体缓存。"""
+        return self._executor.submit(self._dictate, pcm, sample_rate)
+
+    def _dictate(self, pcm: bytes, sample_rate: int) -> tuple[str | None, str]:
+        if reason := self.unavailable_reason():
+            return None, reason
+        # Future 持有文件。界面超时或退出时，正在读的 WAV 仍由本线程清理。
+        with tempfile.TemporaryFile(suffix=".wav") as temp:
+            with wave.open(temp, "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(sample_rate)
+                audio.writeframes(pcm)
+            temp.seek(0)
+            return self._transcribe(None, temp)
+
     def transcribe(self, media_id: str, audio_path: Path) -> tuple[str | None, str]:
         """返回文字和失败原因。超时后，后台任务仍会写入缓存。"""
         digest = media_id.removeprefix("sha256:")
@@ -208,10 +234,8 @@ class Transcriber:
         )
         if cache is not None and (text := _read_cache(cache)) is not None:
             return text, ""
-        if self.provider == "none":
-            return None, "provider_none"
-        if not model_ready(self.models_dir):
-            return None, "model_missing"
+        if reason := self.unavailable_reason():
+            return None, reason
         future = self._executor.submit(self._transcribe, cache, audio_path)
         try:
             return future.result(timeout=self.timeout_s)
@@ -220,7 +244,9 @@ class Transcriber:
         except Exception:
             return None, "error"
 
-    def _transcribe(self, cache: Path | None, audio_path: Path) -> tuple[str | None, str]:
+    def _transcribe(
+        self, cache: Path | None, audio_path: Path | BinaryIO,
+    ) -> tuple[str | None, str]:
         # 排队时前一个任务可能已完成同一文件的转写。
         if cache is not None and (text := _read_cache(cache)) is not None:
             return text, ""

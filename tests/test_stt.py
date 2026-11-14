@@ -2,6 +2,8 @@ import hashlib
 import io
 import sys
 import tarfile
+import tempfile
+import wave
 from array import array
 from pathlib import Path
 from threading import Event
@@ -191,6 +193,54 @@ def test_timeout_still_populates_cache(fake_model, media, make_transcriber, monk
     wire = build_input([audio], store, transcriber)
     assert wire[0]["content"][0]["text"] == "[语音转写 a.wav]：后台完成"
     assert recognition.segments == [1]
+
+
+def test_dictation_future_owns_wav_after_timeout(
+    fake_model, media, make_transcriber, monkeypatch, tmp_path,
+):
+    store, ref, _ = media
+    entered = Event()
+    release = Event()
+    files = []
+    decode = stt._decode_audio
+    recognition = FakeRecognizer("附件", "听写")
+
+    def inspect_wav(source):
+        if isinstance(source, Path):
+            return array("f", [0.1])
+        files.append(source)
+        entered.set()
+        assert release.wait(3)
+        with wave.open(source, "rb") as audio:
+            assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (
+                1, 2, 48_000,
+            )
+        source.seek(0)
+        return decode(source)
+
+    real_tempfile = tempfile.TemporaryFile
+    monkeypatch.setattr(
+        stt.tempfile, "TemporaryFile", lambda **kw: real_tempfile(dir=tmp_path, **kw),
+    )
+    monkeypatch.setattr(stt, "_decode_audio", inspect_wav)
+    monkeypatch.setattr(stt, "_make_recognizer", lambda *_: recognition)
+    transcriber = make_transcriber()
+    assert transcriber.transcribe(ref["media_id"], Path(ref["file_path"])) == ("附件", "")
+    future = transcriber.submit_dictation(b"\x01\x00" * 4800, 48_000)
+    try:
+        assert entered.wait(2)
+        with pytest.raises(TimeoutError):
+            future.result(timeout=0.01)
+        assert not future.cancel()
+        assert not files[0].closed
+    finally:
+        release.set()
+
+    assert future.result(timeout=2) == ("听写", "")
+    assert files[0].closed
+    assert recognition.segments == [1, 1600]
+    assert len(list((store.base_dir / "transcripts").glob("*.txt"))) == 1
+    assert not list(tmp_path.glob("*.wav"))
 
 
 def test_long_samples_are_decoded_in_order(fake_model, media, make_transcriber, monkeypatch):

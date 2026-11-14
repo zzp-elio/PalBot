@@ -15,10 +15,15 @@ import hashlib
 import logging
 import os
 import queue
+import shlex
+import sys
 import threading
 import time
+from concurrent.futures import Future
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from openai import OpenAI
 from rich.console import Group
@@ -30,6 +35,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
+from textual.timer import Timer
 from textual.widgets import Button, Input, Label, Static
 from textual.worker import Worker, WorkerState
 
@@ -193,6 +199,12 @@ Screen {
     background: #27272a;
 }
 
+#dictation-button {
+    width: 10;
+    min-width: 10;
+    margin-left: 1;
+}
+
 #status-bar {
     height: 1;
     color: #71717a;
@@ -316,6 +328,47 @@ def extract_text_content(content: Any) -> str:
     return ""
 
 
+def _existing_media_path(token: str) -> Path | None:
+    # 先试原字面路径，避免误改文件名本身含有的反斜线。
+    candidates = (token, token.replace(r"\ ", " ")) if r"\ " in token else (token,)
+    for candidate in candidates:
+        try:
+            if candidate.startswith("file://"):
+                url = urlsplit(candidate)
+                if url.netloc not in ("", "localhost") or url.query or url.fragment:
+                    continue
+                candidate = unquote(url.path)
+                if not candidate.startswith("/"):
+                    continue
+            path = Path(candidate).expanduser()
+            if path.suffix.lower() in SUPPORTED_MEDIA_EXTS and path.is_file():
+                return path
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return None
+
+
+def _media_paths(text: str) -> list[Path]:
+    text = text.strip()
+    # 含多行正文的粘贴应交给 Input 处理，不能只消费首行的路径。
+    if not text or "\n" in text or "\r" in text:
+        return []
+    if path := _existing_media_path(text.strip("'\" ")):
+        return [path]
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        return []
+
+    paths = []
+    for token in tokens:
+        path = _existing_media_path(token)
+        if path is None:
+            return []
+        paths.append(path)
+    return paths
+
+
 class HistoryInput(Input):
     """支持上下方向键（↑ / ↓）回溯历史输入的增强终端输入框。"""
 
@@ -332,6 +385,14 @@ class HistoryInput(Input):
             self.history.append(stripped)
         self._cursor = -1
         self._draft = ""
+
+    def _on_paste(self, event: events.Paste) -> None:
+        app = self.app
+        if isinstance(app, PalBotApp) and (paths := _media_paths(event.text)):
+            app._stage_attachments(paths)
+            # Textual 还会遍历父类处理器，须阻止 Input 默认插入。
+            event.prevent_default()
+            event.stop()
 
     def on_key(self, event: events.Key) -> None:
         """处理 Up/Down 历史回放导航。"""
@@ -587,6 +648,81 @@ class TaskFinished(Message):
         self.notice = notice
 
 
+_RECORDING_LIMIT_SECONDS = 180
+_RECORDING_CLOSE_TIMEOUT = 3
+
+
+class _MicrophoneError(Exception):
+    """可以直接显示给用户的麦克风错误。"""
+
+
+@dataclass
+class _Dictation:
+    draft: str
+    cursor: int
+    session_path: Path
+    phase: str = "starting"
+    cancelled: bool = False
+    stop: threading.Event = field(default_factory=threading.Event)
+    ready: threading.Event = field(default_factory=threading.Event)
+    audio: Future[tuple[bytes, int]] = field(default_factory=Future)
+    poll_timer: Timer | None = None
+    limit_timer: Timer | None = None
+    deadline: float = 0
+    transcription: Future[tuple[str | None, str]] | None = None
+
+
+def _record_microphone(recording: _Dictation) -> tuple[bytes, int]:
+    try:
+        import sounddevice
+    except (ImportError, OSError) as exc:
+        hint = "；Linux 可安装 libportaudio2" if sys.platform.startswith("linux") else ""
+        raise _MicrophoneError(f"无法加载 PortAudio{hint}") from exc
+
+    try:
+        device = sounddevice.query_devices(kind="input")
+    except (ValueError, sounddevice.PortAudioError) as exc:
+        raise _MicrophoneError("找不到麦克风，请连接或启用默认输入设备") from exc
+
+    rate = round(device["default_samplerate"])
+    pcm = bytearray()
+    limit = rate * _RECORDING_LIMIT_SECONDS * 2
+
+    def capture(data: Any, _frames: int, _time: Any, _status: Any) -> None:
+        if not recording.stop.is_set():
+            pcm.extend(bytes(data)[:limit - len(pcm)])
+
+    if recording.stop.is_set():
+        return b"", rate
+    try:
+        stream = sounddevice.RawInputStream(
+            samplerate=rate, channels=1, dtype="int16", callback=capture,
+        )
+        try:
+            if not recording.stop.is_set():
+                stream.start()
+                recording.ready.set()
+                if not recording.stop.wait(_RECORDING_LIMIT_SECONDS):
+                    recording.stop.set()
+        finally:
+            # 即使 CoreAudio 卡在 close，守护线程也不会拦住 UI 或进程退出。
+            stream.close(ignore_errors=False)
+    except (OSError, sounddevice.PortAudioError) as exc:
+        hint = (
+            "；请在系统设置 → 隐私与安全性 → 麦克风中允许当前终端"
+            if sys.platform == "darwin" else "；请检查默认输入设备和麦克风权限"
+        )
+        raise _MicrophoneError(f"麦克风打开或关闭失败{hint}") from exc
+    return bytes(pcm), rate
+
+
+def _capture_dictation(recording: _Dictation) -> None:
+    try:
+        recording.audio.set_result(_record_microphone(recording))
+    except Exception as exc:
+        recording.audio.set_exception(exc)
+
+
 class PalBotApp(App):
     """PalBot 现代双视口 TUI 应用主程序。"""
 
@@ -596,6 +732,7 @@ class PalBotApp(App):
     BINDINGS = [
         Binding("ctrl+c", "interrupt_or_quit", "中断/退出", show=False),
         Binding("ctrl+q", "quit_app", "退出", show=False),
+        Binding("escape", "cancel_dictation", "取消听写", show=False),
     ]
 
     def __init__(
@@ -620,6 +757,8 @@ class PalBotApp(App):
         self.sandbox_read_paths = sandbox_read_paths
         self.skill_warnings = skill_warnings or []
         self.transcriber = transcriber
+        self._dictation: _Dictation | None = None
+        self._microphone_error: str | None = None
         self.request_history = RequestHistory()
 
         self.input_queue: queue.Queue[QueuedInput | str | None] = queue.Queue()
@@ -641,6 +780,7 @@ class PalBotApp(App):
             set_approval_handler(self._request_tool_approval)
 
     def on_unmount(self) -> None:
+        self._discard_dictation()
         self._jobs.close()
         if set_approval_handler is not None:
             set_approval_handler(None)
@@ -738,6 +878,12 @@ class PalBotApp(App):
                     placeholder="输入指令，按 Enter 提交（随时支持插话，↑/↓ 历史回溯）...",
                     id="prompt-input",
                 )
+                reason = self._dictation_unavailable()
+                button = Button("录音", id="dictation-button", disabled=reason is not None)
+                button.can_focus = False
+                button.active_effect_duration = 0
+                button.tooltip = reason or "开始语音听写"
+                yield button
             yield Label(
                 "[dim]● 就绪 | Enter 发送 · ↑/↓ 历史 · 随时插话 · Ctrl+C 中断[/dim]",
                 id="status-bar",
@@ -793,6 +939,165 @@ class PalBotApp(App):
         inp.focus()
         self._refresh_default_status()
 
+    def _dictation_unavailable(self) -> str | None:
+        if self._microphone_error:
+            return self._microphone_error
+        reason = self.transcriber.unavailable_reason() if self.transcriber else "provider_none"
+        return {
+            "provider_none": "本地语音转写已关闭",
+            "model_missing": "本地语音模型未安装，请重启 PalBot 下载",
+        }.get(reason)
+
+    @on(Button.Pressed, "#dictation-button")
+    def handle_dictation_button(self) -> None:
+        """切换麦克风录音，草稿留在输入框里。"""
+        if self._dictation:
+            if self._dictation.phase == "recording":
+                self._stop_dictation()
+            return
+        if reason := self._dictation_unavailable():
+            self._update_status_bar(Text(reason))
+            return
+        inp = self.query_one("#prompt-input", HistoryInput)
+        recording = _Dictation(inp.value, inp.cursor_position, self.session_path)
+        self._dictation = recording
+        inp.disabled = True
+        self._show_dictation_phase("starting", "录音", disabled=True)
+        recording.poll_timer = self.set_interval(0.05, self._poll_dictation)
+        threading.Thread(target=_capture_dictation, args=(recording,), daemon=True).start()
+
+    def _show_dictation_phase(self, phase: str, label: str, *, disabled: bool) -> None:
+        assert self._dictation is not None
+        self._dictation.phase = phase
+        button = self.query_one("#dictation-button", Button)
+        button.label = label
+        button.disabled = disabled
+        button.tooltip = "点此停止录音，或按 Esc 取消" if phase == "recording" else None
+        self._refresh_default_status()
+
+    def _stop_dictation(self) -> None:
+        if (recording := self._dictation) is None or recording.phase not in (
+            "starting", "recording",
+        ):
+            return
+        recording.stop.set()
+        recording.deadline = time.monotonic() + _RECORDING_CLOSE_TIMEOUT
+        self._show_dictation_phase("stopping", "停止", disabled=True)
+
+    def action_cancel_dictation(self) -> None:
+        """Esc 丢弃当前录音，或放弃尚未返回的听写结果。"""
+        if (recording := self._dictation) is None:
+            return
+        recording.cancelled = True
+        if recording.phase == "transcribing":
+            self._finish_dictation("已取消听写")
+        else:
+            self._stop_dictation()
+            self._refresh_default_status()
+
+    def _poll_dictation(self) -> None:
+        if (recording := self._dictation) is None:
+            return
+        if recording.phase == "transcribing":
+            self._poll_transcription(recording)
+            return
+        if recording.audio.done():
+            self._finish_capture(recording)
+        elif recording.phase == "starting" and recording.ready.is_set():
+            self._show_dictation_phase("recording", "停止", disabled=False)
+            recording.limit_timer = self.set_timer(_RECORDING_LIMIT_SECONDS, self._stop_dictation)
+        elif recording.phase == "stopping" and time.monotonic() >= recording.deadline:
+            self._microphone_error = "关闭麦克风超时，请重启 PalBot 后再试"
+            self._finish_dictation(self._microphone_error)
+
+    def _finish_capture(self, recording: _Dictation) -> None:
+        if recording.cancelled:
+            self._finish_dictation("已取消听写")
+            return
+        try:
+            pcm, rate = recording.audio.result()
+        except Exception as exc:
+            log_event(logger, "dictation.capture_failed", level=logging.WARNING,
+                      exc_info=True, stack_only=True)
+            self._microphone_error = (
+                str(exc) if isinstance(exc, _MicrophoneError) else "录音失败，请检查麦克风"
+            )
+            self._finish_dictation(self._microphone_error)
+            return
+        if not pcm:
+            self._finish_dictation("没有录到声音")
+            return
+        assert self.transcriber is not None
+        try:
+            recording.transcription = self.transcriber.submit_dictation(pcm, rate)
+        except RuntimeError:
+            self._finish_dictation("无法启动听写转写")
+            return
+        recording.deadline = time.monotonic() + self.transcriber.timeout_s
+        self._show_dictation_phase("transcribing", "转写中", disabled=True)
+
+    def _poll_transcription(self, recording: _Dictation) -> None:
+        future = recording.transcription
+        assert future is not None
+        if time.monotonic() >= recording.deadline:
+            self._finish_dictation("听写转写超时，已恢复草稿")
+        elif future.done():
+            try:
+                text, reason = future.result()
+            except Exception:
+                log_event(logger, "dictation.transcribe_failed", level=logging.WARNING,
+                          exc_info=True, stack_only=True)
+                text, reason = None, "error"
+            if text:
+                self._finish_dictation("听写完成，按 Enter 发送", text)
+            elif text is not None:
+                self._finish_dictation("未识别到语音")
+            else:
+                message = {
+                    "provider_none": "本地语音转写已关闭",
+                    "model_missing": "本地语音模型未安装",
+                    "decode_failed": "录音解码失败",
+                }.get(reason, "听写转写失败")
+                self._finish_dictation(message)
+
+    def _discard_dictation(self) -> None:
+        if (recording := self._dictation) is None:
+            return
+        self._dictation = None
+        recording.stop.set()
+        for timer in (recording.poll_timer, recording.limit_timer):
+            if timer is not None:
+                timer.stop()
+        if recording.transcription is not None:
+            # 排队的任务可以丢弃，已启动的任务自行释放 WAV。
+            recording.transcription.cancel()
+
+    def _finish_dictation(self, message: str, text: str = "") -> None:
+        recording = self._dictation
+        assert recording is not None
+        self._discard_dictation()
+        button = self.query_one("#dictation-button", Button)
+        reason = self._dictation_unavailable()
+        button.label = "录音"
+        button.disabled = reason is not None
+        button.tooltip = reason or "开始语音听写"
+        inp = self.query_one("#prompt-input", HistoryInput)
+        inp.disabled = False
+        inp.focus()
+        if self.session_path == recording.session_path and inp.value == recording.draft:
+            # Focus 默认选中全文，等它处理完再恢复光标并插入。
+            inp.call_after_refresh(self._insert_dictation, inp, recording, text)
+        self._update_status_bar(Text(f"● {message}"))
+
+    def _insert_dictation(self, inp: HistoryInput, recording: _Dictation, text: str) -> None:
+        if (
+            self._dictation is None and not self._exit
+            and self.session_path == recording.session_path and inp.value == recording.draft
+        ):
+            inp.cursor_position = recording.cursor
+            if text:
+                inp.insert_text_at_cursor(text)
+
     def _refresh_attachment_tray(self) -> None:
         """刷新多模态待发附件托盘显示。"""
         try:
@@ -817,6 +1122,27 @@ class PalBotApp(App):
             btn.attachment_path = p
             tray.mount(btn)
 
+    def _stage_attachments(self, paths: list[Path]) -> None:
+        for path in paths:
+            if path not in self.pending_attachments:
+                self.pending_attachments.append(path)
+        self._refresh_attachment_tray()
+        self._refresh_attachment_status()
+
+    def _refresh_attachment_status(self) -> None:
+        if not self.pending_attachments:
+            self._refresh_default_status()
+            return
+        path = self.pending_attachments[-1]
+        icon = "🎵" if path.suffix.lower() in SUPPORTED_AUDIO_EXTS else "🖼️"
+        count = len(self.pending_attachments)
+        detail = f"{icon} {path.name}"
+        if count > 1:
+            detail = f"{count} 个附件 · {detail}"
+        self._update_status_bar(
+            Text(f"● 已暂存附件: {detail}（输入指令后按 Enter 发送）", style="#38bdf8")
+        )
+
     @on(Button.Pressed, ".attachment-pill")
     def handle_remove_attachment(self, event: Button.Pressed) -> None:
         """点击待发附件胶囊卡片上的 ✕ 移除附件。"""
@@ -824,92 +1150,26 @@ class PalBotApp(App):
         if target_path and target_path in self.pending_attachments:
             self.pending_attachments.remove(target_path)
             self._refresh_attachment_tray()
+            self._refresh_attachment_status()
             self.query_one("#prompt-input").focus()
 
     @on(Input.Submitted, "#prompt-input")
     async def handle_input_submitted(self, event: Input.Submitted) -> None:
+        if self._dictation is not None:
+            return
         raw_text = event.value.strip()
         event.input.value = ""
         scroll = self.query_one("#chat-scroll", VerticalScroll)
 
-        # 1. 纯路径直接回车：将文件放入待发附件托盘（双篮子之附件篮子）
-        cand_path = raw_text.strip("'\" ")
-        try:
-            p = Path(cand_path).expanduser()
-            if not p.is_file() and r"\ " in cand_path:
-                p_cand = Path(cand_path.replace(r"\ ", " ")).expanduser()
-                if p_cand.is_file():
-                    p = p_cand
-            if p.is_file() and p.suffix.lower() in SUPPORTED_MEDIA_EXTS:
-                if p not in self.pending_attachments:
-                    self.pending_attachments.append(p)
-                self._refresh_attachment_tray()
-                icon = "🎵" if p.suffix.lower() in SUPPORTED_AUDIO_EXTS else "🖼️"
-                self._update_status_bar(
-                    Text(
-                        f"● 已暂存附件: {icon} {p.name}（请输入指令后按 Enter 发送）",
-                        style="#38bdf8",
-                    )
-                )
-                return
-        except Exception:
-            log_event(logger, "attachment.path_probe_failed", level=logging.DEBUG,
-                      exc_info=True, stack_only=True)
-            pass
-
-        # 1.1 多文件同时拖拽（Finder 一次性拖入多个媒体文件）
-        try:
-            import shlex
-            tokens = shlex.split(raw_text)
-            if len(tokens) > 1:
-                cand_paths: list[Path] = []
-                for t in tokens:
-                    tp = Path(t).expanduser()
-                    if not tp.is_file() and r"\ " in t:
-                        tp_cand = Path(t.replace(r"\ ", " ")).expanduser()
-                        if tp_cand.is_file():
-                            tp = tp_cand
-                    if tp.is_file() and tp.suffix.lower() in SUPPORTED_MEDIA_EXTS:
-                        cand_paths.append(tp)
-                    else:
-                        break
-                if len(cand_paths) == len(tokens):
-                    for cp in cand_paths:
-                        if cp not in self.pending_attachments:
-                            self.pending_attachments.append(cp)
-                    self._refresh_attachment_tray()
-                    n = len(cand_paths)
-                    self._update_status_bar(
-                        f"[#38bdf8]● 已暂存 {n} 个附件（输入指令后按 Enter 发送）[/#38bdf8]"
-                    )
-                    return
-        except Exception:
-            log_event(logger, "attachment.multi_path_probe_failed", level=logging.DEBUG,
-                      exc_info=True, stack_only=True)
-            pass
-
-        # 2. /image 或 /attach 命令（无附加提问时仅作为附件暂存）
+        # 终端逐字注入路径或用户手动输入时，仍可按 Enter 暂存。
+        if paths := _media_paths(raw_text):
+            self._stage_attachments(paths)
+            return
         if raw_text.startswith(("/image ", "/attach ", "/audio ")):
-            parts = raw_text.split(maxsplit=2)
-            if len(parts) == 2:
-                raw_arg = parts[1].strip("'\" ")
-                p = Path(raw_arg).expanduser()
-                if not p.is_file() and r"\ " in raw_arg:
-                    p_cand = Path(raw_arg.replace(r"\ ", " ")).expanduser()
-                    if p_cand.is_file():
-                        p = p_cand
-                if p.is_file() and p.suffix.lower() in SUPPORTED_MEDIA_EXTS:
-                    if p not in self.pending_attachments:
-                        self.pending_attachments.append(p)
-                    self._refresh_attachment_tray()
-                    icon = "🎵" if p.suffix.lower() in SUPPORTED_AUDIO_EXTS else "🖼️"
-                    self._update_status_bar(
-                        Text(
-                            f"● 已暂存: {icon} {p.name}（输入指令后按 Enter 发送）",
-                            style="#38bdf8",
-                        )
-                    )
-                    return
+            _, argument = raw_text.split(maxsplit=1)
+            if path := _existing_media_path(argument.strip("'\" ")):
+                self._stage_attachments([path])
+                return
 
         attachments = list(self.pending_attachments)
         self.pending_attachments.clear()
@@ -1299,6 +1559,17 @@ class PalBotApp(App):
         self._update_status_bar(status_line)
 
     def _update_status_bar(self, text: str | Text) -> None:
+        if recording := self._dictation:
+            voice_status = {
+                "starting": "正在打开麦克风 · Esc 取消",
+                "recording": "正在录音 · 最长 3 分钟 · Esc 取消",
+                "stopping": "已取消听写，正在释放麦克风" if recording.cancelled else "正在停止录音",
+                "transcribing": "正在转写 · Esc 取消",
+            }[recording.phase]
+            if isinstance(text, str):
+                text = f"● {voice_status} | {text}"
+            else:
+                text = Text.assemble(f"● {voice_status} | ", text)
         self.query_one("#status-bar", Label).update(text)
 
     def _on_turn_completed(self) -> None:
@@ -1374,6 +1645,8 @@ class PalBotApp(App):
 
     def action_quit_app(self) -> None:
         """Ctrl+Q 请求停止后退出，约三秒后强制退出。"""
+        if self._dictation is not None:
+            self._finish_dictation("已取消听写")
         if not self.is_busy:
             self.exit()
             return

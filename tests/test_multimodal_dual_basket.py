@@ -7,11 +7,14 @@
 4. TUI 附件托盘交互与输入分流（拖入路径/快捷命令暂存、点击 ✕ 移除、提交后清空）。
 """
 
+import asyncio
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 from PIL import Image
+from textual import events
+from textual.widgets import Button, Label
 
 from palbot.agent import step
 from palbot.media import (
@@ -19,7 +22,7 @@ from palbot.media import (
     create_multimodal_message,
 )
 from palbot.tui import PalBotApp
-from palbot.wire import to_wire
+from palbot.wire import build_input, to_wire
 
 
 @pytest.fixture
@@ -245,11 +248,10 @@ def test_step_direct_multimodal_zero_tool_call(sample_png: Path, shell_jobs):
 
 
 def test_tui_attachment_tray_and_input_interception(
-    sample_png: Path, sample_png2: Path, tmp_path: Path
+    sample_png: Path, sample_png2: Path, tmp_path: Path, monkeypatch,
 ):
-    """测试 TUI 交互层：拖拽/快捷指令添加附件至 AttachmentTray，支持点击 ✕ 移除与提交重置。"""
-    import asyncio
-
+    """测试路径回车、快捷指令、点击移除和提交重置。"""
+    monkeypatch.setattr("palbot.media.DEFAULT_MEDIA_DIR", tmp_path / "media")
     async def _run():
         session_file = tmp_path / "session.jsonl"
         app = PalBotApp(
@@ -279,7 +281,7 @@ def test_tui_attachment_tray_and_input_interception(
             assert "孟屯.png" in str(pills[0].label)
 
             # 2. 点击 ✕ 按钮移除该附件
-            pills[0].press()
+            assert await pilot.click(pills[0])
             await pilot.pause()
 
             assert app.pending_attachments == []
@@ -331,8 +333,6 @@ def test_tui_escaped_spaces_and_multi_file_drag(
     sample_png: Path, sample_png2: Path, tmp_path: Path
 ):
     """验证 macOS Terminal 拖拽转义空格路径与多文件同时拖入的处理能力。"""
-    import asyncio
-
     async def _run():
         session_file = tmp_path / "session_drag.jsonl"
         app = PalBotApp(
@@ -366,3 +366,150 @@ def test_tui_escaped_spaces_and_multi_file_drag(
             assert app.pending_attachments[1] == sample_png2
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("form", ["plain", "quoted", "escaped", "multiple", "uri"])
+def test_tui_paste_stages_media_and_preserves_draft(
+    tmp_path, sample_png, sample_png2, sample_wav, form,
+):
+    escaped = str(sample_png2).replace(" ", r"\ ")
+    pasted, expected = {
+        "plain": (str(sample_wav), [sample_wav]),
+        "quoted": (f"'{sample_png2}'", [sample_png2]),
+        "escaped": (escaped, [sample_png2]),
+        "multiple": (f"'{sample_png}' {escaped} '{sample_wav}'", [
+            sample_png, sample_png2, sample_wav,
+        ]),
+        "uri": (sample_png2.as_uri(), [sample_png2]),
+    }[form]
+
+    async def run():
+        app = PalBotApp(session_path=tmp_path / "session.jsonl")
+        async with app.run_test(size=(120, 36)) as pilot:
+            inp = app.query_one("#prompt-input")
+            assert app.focused is inp
+            draft = "" if form == "plain" else "请分析一下"
+            inp.value = draft
+            inp.cursor_position = min(2, len(draft))
+            before = inp.selection
+
+            # 模拟终端发给 App 的 Paste，经过真实焦点转发再进入 Input。
+            for _ in range(2):
+                pilot.app.post_message(events.Paste(pasted))
+                await pilot.pause()
+                assert app.pending_attachments == expected
+                assert inp.value == draft
+                assert inp.selection == before
+            assert len(app.query(".attachment-pill")) == len(expected)
+            assert app.history == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("form", ["text", "mixed", "multiline", "missing"])
+def test_tui_paste_inserts_text_without_staging(tmp_path, sample_png, form):
+    pasted = {
+        "text": "刚才那段话怎么看？",
+        "mixed": f"'{sample_png}'，这个图片看看",
+        "multiline": f"{sample_png}\n这个图片看看",
+        "missing": f"'{sample_png}' '{tmp_path / 'missing.png'}'",
+    }[form]
+
+    async def run():
+        app = PalBotApp(session_path=tmp_path / "session.jsonl")
+        async with app.run_test() as pilot:
+            inp = app.query_one("#prompt-input")
+            inp.value = "前后"
+            inp.cursor_position = 1
+            pilot.app.post_message(events.Paste(pasted))
+            await pilot.pause()
+            assert inp.value == f"前{pasted.splitlines()[0]}后"
+            assert app.pending_attachments == []
+            assert app.history == []
+
+    asyncio.run(run())
+
+
+def test_tui_paste_outside_prompt_does_not_stage_attachment(tmp_path, sample_png):
+    async def run():
+        app = PalBotApp(session_path=tmp_path / "session.jsonl")
+        async with app.run_test() as pilot:
+            inp = app.query_one("#prompt-input")
+            scroll = app.query_one("#chat-scroll")
+            scroll.focus()
+            await pilot.pause()
+            assert app.focused is scroll
+            pilot.app.post_message(events.Paste(str(sample_png)))
+            await pilot.pause()
+            assert app.pending_attachments == []
+            assert inp.value == ""
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("command", ["/image", "/attach", "/audio"])
+def test_tui_attachment_commands_stage_without_paste(tmp_path, sample_png2, sample_wav, command):
+    path = sample_wav if command == "/audio" else sample_png2
+
+    async def run():
+        app = PalBotApp(session_path=tmp_path / "session.jsonl")
+        async with app.run_test() as pilot:
+            inp = app.query_one("#prompt-input")
+            inp.value = f'{command} "{path}"'
+            await pilot.press("enter")
+            assert app.pending_attachments == [path]
+            assert inp.value == ""
+            assert app.history == []
+
+    asyncio.run(run())
+
+
+def test_tui_attachment_click_updates_status_and_excludes_removed_media(
+    tmp_path, sample_png, sample_wav, monkeypatch,
+):
+    media_dir = tmp_path / "media"
+    monkeypatch.setattr("palbot.media.DEFAULT_MEDIA_DIR", media_dir)
+    store = MediaStore(media_dir)
+    calls = []
+
+    def fake_agent(_client, _model, history, *_args, **_kwargs):
+        calls.append(build_input(history, media_store=store))
+
+    monkeypatch.setattr("palbot.tui.agent_loop", fake_agent)
+
+    async def run():
+        app = PalBotApp(client=MagicMock(), session_path=tmp_path / "session.jsonl")
+        async with app.run_test(size=(120, 36)) as pilot:
+            inp = app.query_one("#prompt-input")
+            status = app.query_one("#status-bar", Label)
+            pilot.app.post_message(events.Paste(f"'{sample_png}' '{sample_wav}'"))
+            await pilot.pause()
+            pills = list(app.query(".attachment-pill").results(Button))
+            assert len(pills) == 2
+            assert "2 个附件" in str(status.render())
+
+            assert await pilot.click(pills[1])
+            await pilot.pause()
+            assert app.pending_attachments == [sample_png]
+            remaining = list(app.query(".attachment-pill").results(Button))
+            assert len(remaining) == 1
+            assert sample_png.name in str(remaining[0].label)
+            assert sample_png.name in str(status.render())
+            assert sample_wav.name not in str(status.render())
+
+            assert await pilot.click(remaining[0])
+            await pilot.pause()
+            assert app.pending_attachments == []
+            assert not list(app.query(".attachment-pill").results(Button))
+            assert "已暂存附件" not in str(status.render())
+            assert "就绪" in str(status.render())
+            assert app.focused is inp
+
+            inp.value = "只发文字"
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            assert app.history == [{"role": "user", "content": "只发文字"}]
+            assert calls == [[{"role": "user", "content": "只发文字"}]]
+            assert not list(store.blobs_dir.iterdir())
+
+    asyncio.run(run())

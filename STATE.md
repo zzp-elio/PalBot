@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- task-001 ~ task-041、task-043 ~ task-054 已完成。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。
+- task-001 ~ task-041、task-043 ~ task-056 已完成。[task-055](docs/tasks/task-055.md) 附件交互修复已自测，待提交；已知限制：iTerm 拖入可自动暂存，VS Code 集成终端拖入仍需 Enter，用户已接受、不强制适配。[task-056](docs/tasks/task-056.md) TUI 按钮语音听写已自测，待 Mika 审查。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。
 
 ## 任务索引
 
@@ -63,6 +63,8 @@
 - [task-052](docs/tasks/task-052.md) | done | Skills 第一版：扫描 ~/.palbot/skills、系统提示列清单、read_file 按需加载、内置 skill-creator
 - [task-053](docs/tasks/task-053.md) | done | 临时文件放进工作区 .palbot/tmp：系统提示告知路径、沙箱 TMPDIR 指向它、启动清理过期文件
 - [task-054](docs/tasks/task-054.md) | done | 音频一律本地转写成文字再发给模型（sherpa-onnx Qwen3-ASR），修复音频让会话每轮 400
+- [task-055](docs/tasks/task-055.md) | done | TUI 粘贴媒体路径自动暂存附件，点 × 后状态栏与待发列表同步
+- [task-056](docs/tasks/task-056.md) | done | TUI 按钮语音听写：录音转写插入输入框，不自动发送
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
