@@ -5,10 +5,12 @@ description = "本地单窗口 personal agent"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "av==18.1.0",
     "openai>=3.45.0",
     "pillow>=13.0.0",
     "python-dotenv>=1.2.4",
     "pyyaml>=6.0.3",
+    "sherpa-onnx==2.0.1",
     "textual>=8.2.8",
 ]
 

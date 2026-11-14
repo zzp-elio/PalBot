@@ -20,3 +20,9 @@ uv run python scripts/check_tasks.py # 检查任务卡与状态一致性
 将技能放在 `~/.palbot/skills/<name>/SKILL.md`，在文件开头的 YAML frontmatter 写入 `name` 和 `description`。PalBot 每轮刷新清单，按需读取对应的技能文件。
 
 首次启动会安装 `skill-creator`，已有目录会保留。要停用自动安装，在 `~/.palbot/config.toml` 中设置 `builtin_skills = false`。已安装的副本可手动删除。
+
+## 语音转写
+
+附加音频或用 `read_file` 读取音频后，PalBot 会先在本机转写，再把文字发给对话模型。首次启动会下载约 838 MB 的 Qwen3-ASR 模型，可按 Ctrl+C 跳过本次下载。
+
+在 `~/.palbot/config.toml` 中设置 `stt_provider = "none"` 可停用新的转写和模型下载。已有转写仍可从缓存读取。用 `stt_hotwords` 可替换默认热词表。

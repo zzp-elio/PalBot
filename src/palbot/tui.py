@@ -40,6 +40,7 @@ from palbot.jobs import ShellJobs, TaskInbox, TaskNotification
 from palbot.logs import app_logging, setup_logging
 from palbot.logs import event as log_event
 from palbot.media import (
+    DEFAULT_MEDIA_DIR,
     SUPPORTED_AUDIO_EXTS,
     SUPPORTED_MEDIA_EXTS,
     create_multimodal_message,
@@ -48,6 +49,7 @@ from palbot.output import clean_tool_results, prepare_tmp_dir
 from palbot.session import append_items, load_history
 from palbot.skills import prepare_skills
 from palbot.stream import REFUSAL_PREFIX
+from palbot.stt import Transcriber, prepare_transcriber
 from palbot.turn_control import TurnControl, TurnInterrupted
 
 try:
@@ -606,6 +608,7 @@ class PalBotApp(App):
         dotenv_data: dict[str, str | None] | None = None,
         sandbox_read_paths: tuple[str, ...] = (),
         skill_warnings: list[str] | None = None,
+        transcriber: Transcriber | None = None,
     ) -> None:
         super().__init__()
         self.client = client
@@ -616,6 +619,7 @@ class PalBotApp(App):
         self.dotenv_data = dict(dotenv_data or {})
         self.sandbox_read_paths = sandbox_read_paths
         self.skill_warnings = skill_warnings or []
+        self.transcriber = transcriber
         self.request_history = RequestHistory()
 
         self.input_queue: queue.Queue[QueuedInput | str | None] = queue.Queue()
@@ -1168,6 +1172,7 @@ class PalBotApp(App):
                 session_path=self.session_path,
                 request_history=self.request_history,
                 jobs=self._jobs,
+                transcriber=self.transcriber,
                 drain_notifications=self._task_inbox.drain,
             )
         except TurnInterrupted:
@@ -1396,6 +1401,7 @@ def main() -> None:
     setup_logging(dotenv_data, level=config.log_level)
     prepare_tmp_dir(config.workspace_dir)
     skill_warnings = prepare_skills(config.builtin_skills)
+    transcriber = prepare_transcriber(config, DEFAULT_MEDIA_DIR)
     if set_workspace is not None:
         set_workspace(config.workspace_dir)
     if set_permission_mode is not None:
@@ -1417,6 +1423,7 @@ def main() -> None:
         dotenv_data=dotenv_data,
         sandbox_read_paths=config.sandbox_read_paths,
         skill_warnings=skill_warnings,
+        transcriber=transcriber,
     )
     with app._jobs, app_logging(logger, "tui", config, session_path, len(history)):
         app.run()

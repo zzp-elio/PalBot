@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- task-001 ~ task-041、task-043 ~ task-053 已完成。[task-053](docs/tasks/task-053.md) 工作区临时目录已自测，待审查。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。
+- task-001 ~ task-041、task-043 ~ task-054 已完成。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。
 
 ## 任务索引
 
@@ -62,6 +62,7 @@
 - [task-051](docs/tasks/task-051.md) | done | 长工具输出落盘与 read_file 分段读，并收尾 task-050 审查问题
 - [task-052](docs/tasks/task-052.md) | done | Skills 第一版：扫描 ~/.palbot/skills、系统提示列清单、read_file 按需加载、内置 skill-creator
 - [task-053](docs/tasks/task-053.md) | done | 临时文件放进工作区 .palbot/tmp：系统提示告知路径、沙箱 TMPDIR 指向它、启动清理过期文件
+- [task-054](docs/tasks/task-054.md) | done | 音频一律本地转写成文字再发给模型（sherpa-onnx Qwen3-ASR），修复音频让会话每轮 400
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
@@ -85,4 +86,5 @@
 - 以后再做：实时显示工具参数
 - 以后再做：插话持久化（排队中的插话在重启后恢复）
 - 以后再做：多模型与多存储的适配器解耦（六边形架构/中间层抽象，待出现第二个真实 SDK 或存储需求时再实施，遵循三次法则）
+- 以后可能做：按模型能力分流多模态（[task-054](docs/tasks/task-054.md) 只针对当前不支持原生音频的 GPT，把音频转写成文字，不是去掉音频能力；存储层保留原始音频块。将来接入 Gemini 这类全模态模型时，在发请求前的组装阶段按模型能力决定直传原始音频还是转写，video 等新模态同理；届时再定模型能力表和云端转写）
 - 可能会做的：自进化机制，比如context管理和记忆系统（比如压缩机制、记忆提取、管理或者检索机制等）的自进化（我意思是直接改变程序代码）。

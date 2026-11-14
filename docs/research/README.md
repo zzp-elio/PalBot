@@ -23,4 +23,5 @@
 - [task-044：日志系统调研与方案（决定 015）](task-044-logging.md)
 - [Skills 加载机制对照（决定 021）](skills-loading.md)
 - [各开源 Agent 内置哪些 skill（决定 021）](skills-builtin.md)
+- [本地语音转写候选实测与 sherpa-onnx Qwen3-ASR（task-054）](stt-local.md)
 - [记忆系统与上下文压缩：参考备忘（尚未建卡）](agent-memory-references.md)

@@ -158,7 +158,7 @@ def test_read_file_audio_and_cas_blob_copy(tmp_path: Path):
     digest = media_id.removeprefix("sha256:")
     assert (media_dir / "blobs" / f"{digest}.wav").exists()
 
-    # 测试通过 build_input 组装为规范输入（拆解为 function_call_output + 顶级 input_audio）
+    # 请求保留工具结果列表，音频在原位置转为文字。
     from palbot.wire import build_input
 
     history = [
@@ -168,12 +168,19 @@ def test_read_file_audio_and_cas_blob_copy(tmp_path: Path):
             "output": res,
         }
     ]
+    blob_path = media_dir / 'blobs' / f'{digest}.wav'
     wire_input = build_input(history, media_store=store)
-    assert len(wire_input) == 2
-    assert wire_input[0]["type"] == "function_call_output"
-    assert wire_input[1]["type"] == "input_audio"
-    assert wire_input[1]["input_audio"]["format"] == "wav"
-    assert isinstance(wire_input[1]["input_audio"]["data"], str)
+    assert wire_input == [{
+        "type": "function_call_output",
+        "call_id": "call_audio_1",
+        "output": [
+            res[0],
+            {
+                "type": "input_text",
+                "text": f"[音频 sound.wav 未能自动转写，文件在 {blob_path}]",
+            },
+        ],
+    }]
 
 
 def test_read_file_security_remains_enforced(tmp_path: Path):

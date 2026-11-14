@@ -7,10 +7,17 @@
 from __future__ import annotations
 
 import base64
+import logging
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from palbot.logs import event
 from palbot.media import MediaStore
+
+if TYPE_CHECKING:
+    from palbot.stt import Transcriber
+
+logger = logging.getLogger(__name__)
 
 # 本地专有字段：仅用于本地会话记录和控制流，绝不发给上游 API。
 # 例如 "interrupted" 记录该消息因用户按 Ctrl+C 或断流而被打断；
@@ -26,8 +33,44 @@ def make_stale_marker(reason: str = "invalid_encrypted_content") -> dict[str, st
     }
 
 
+def _audio_text(
+    block: dict[str, Any], store: MediaStore, transcriber: Transcriber | None,
+) -> dict[str, str]:
+    name = block.get("file_name") or "音频"
+    media_id = block.get("media_id")
+    path = None
+    display_path = None
+    reason = "provider_none"
+    try:
+        if block.get("file_path"):
+            display_path = Path(block["file_path"]).expanduser().absolute()
+        # 优先转写入库副本，避免原文件变化后以旧哈希保存新内容。
+        if isinstance(media_id, str) and media_id:
+            path = store.get_file(media_id)
+        path = path or display_path
+        if transcriber is not None:
+            if path is not None:
+                text, reason = transcriber.transcribe(
+                    media_id if isinstance(media_id, str) else "", path,
+                )
+                if text is not None:
+                    speech = text or "（未识别到语音）"
+                    return {"type": "input_text", "text": f"[语音转写 {name}]：{speech}"}
+            else:
+                reason = "decode_failed"
+    except Exception:
+        reason = "error"
+    event(logger, "stt.failed", level=logging.WARNING, reason=reason, media_id=media_id)
+    location = display_path or path
+    suffix = f"，文件在 {location.absolute()}" if location is not None else ""
+    return {"type": "input_text", "text": f"[音频 {name} 未能自动转写{suffix}]"}
+
+
 def _hydrate_content_blocks(
-    blocks: list[dict[str, Any]], media_store: MediaStore
+    blocks: list[dict[str, Any]], media_store: MediaStore,
+    transcriber: Transcriber | None = None,
+    *,
+    user_message: bool = False,
 ) -> list[dict[str, Any]]:
     """对内容块列表进行惰性注水，将本地 media_id 展开为符合 OpenAI 规范的 Data URL。
 
@@ -37,14 +80,15 @@ def _hydrate_content_blocks(
     </image>
     并遵从注意力末尾偏置：所有媒体包络置于最前，用户提问文本（input_text）置于最后。
     """
-    has_envelope = any(
+    has_envelope = user_message and any(
         isinstance(b, dict) and b.get("envelope")
         for b in blocks
     )
 
     if not has_envelope:
-        # 兼容传统无包络的内容块（如工具输出回传等），保持原始顺序与格式
+        # 工具结果原位替换。旧版用户附件没有包络，语音仍放在提问前。
         hydrated: list[dict[str, Any]] = []
+        user_audio: list[dict[str, str]] = []
         for block in blocks:
             b_type = block.get("type")
 
@@ -93,9 +137,14 @@ def _hydrate_content_blocks(
                     })
                 continue
 
+            if b_type in ("input_audio", "audio"):
+                target = user_audio if user_message else hydrated
+                target.append(_audio_text(block, media_store, transcriber))
+                continue
+
             # 其他未识别块，安全透传
             hydrated.append(block)
-        return hydrated
+        return user_audio + hydrated
 
     # 有 envelope: True 的 Codex 风格包络处理
     media_envelope_items: list[dict[str, Any]] = []
@@ -164,45 +213,7 @@ def _hydrate_content_blocks(
             continue
 
         if b_type in ("input_audio", "audio"):
-            label = block.get("label", "[Audio #1]")
-            path_str = block.get("file_path") or block.get("file_name", "")
-            media_id = block.get("media_id")
-            raw_data = None
-            if media_id:
-                raw_data = media_store.read_bytes(media_id)
-            elif block.get("file_path"):
-                p = Path(block["file_path"])
-                if p.is_file():
-                    raw_data = p.read_bytes()
-
-            if raw_data:
-                b64_str = base64.b64encode(raw_data).decode("utf-8")
-                mime = block.get("mime_type", "audio/wav")
-                fmt = "wav" if mime.endswith("wav") else "mp3"
-                aud_block = {
-                    "type": "input_audio",
-                    "data": b64_str,
-                    "format": fmt,
-                    "input_audio": {
-                        "data": b64_str,
-                        "format": fmt,
-                    },
-                }
-                media_envelope_items.append({
-                    "type": "input_text",
-                    "text": f'<audio name="{label}" path="{path_str}">',
-                })
-                media_envelope_items.append(aud_block)
-                media_envelope_items.append({
-                    "type": "input_text",
-                    "text": "</audio>",
-                })
-            else:
-                name = block.get("file_name", "未知音频")
-                other_items.append({
-                    "type": "input_text",
-                    "text": f"[音频缺失或无法读取: {name}]",
-                })
+            media_envelope_items.append(_audio_text(block, media_store, transcriber))
             continue
 
         other_items.append(block)
@@ -211,7 +222,10 @@ def _hydrate_content_blocks(
     return media_envelope_items + other_items + text_items
 
 
-def to_wire(item: dict[str, Any], media_store: MediaStore | None = None) -> dict[str, Any]:
+def to_wire(
+    item: dict[str, Any], media_store: MediaStore | None = None,
+    transcriber: Transcriber | None = None,
+) -> dict[str, Any]:
     """将单条历史字典清洗并注水为合规的 API wire 字典。
 
     规则：
@@ -219,7 +233,7 @@ def to_wire(item: dict[str, Any], media_store: MediaStore | None = None) -> dict
     2. 剥离 reasoning 的 id（store=False 下 id 毫无意义）；
     3. 剥离 assistant message 的 id（规避网关的父子配对校验）；
     4. 对用户消息中的多模态 content 做惰性注水（读取本地二进制并压缩转 Base64）；
-    5. 对独立的 input_audio 项做音频注水；
+    5. 将旧版的独立音频项还原成用户文字消息；
     6. 保留语义核心字段（role, content, status, phase, encrypted_content 等）。
     """
     store = media_store or MediaStore()
@@ -228,28 +242,8 @@ def to_wire(item: dict[str, Any], media_store: MediaStore | None = None) -> dict
     if out.get("type") in ("reasoning", "message") or out.get("role") == "assistant":
         out.pop("id", None)
 
-    # 1. 独立音频项：type == "input_audio"
-    if out.get("type") == "input_audio":
-        media_id = out.get("media_id")
-        raw_data = None
-        if media_id:
-            raw_data = store.read_bytes(media_id)
-        elif out.get("file_path"):
-            p = Path(out["file_path"])
-            if p.is_file():
-                raw_data = p.read_bytes()
-
-        if raw_data:
-            b64_str = base64.b64encode(raw_data).decode("utf-8")
-            mime = out.get("mime_type", "")
-            fmt = "wav" if mime.endswith("wav") else "mp3"
-            return {
-                "type": "input_audio",
-                "input_audio": {
-                    "data": b64_str,
-                    "format": fmt,
-                },
-            }
+    if out.get("type") in ("input_audio", "audio"):
+        return {"role": "user", "content": [_audio_text(out, store, transcriber)]}
 
     # 2. 消息项：type == "message" 或带有 role
     content = out.get("content")
@@ -270,19 +264,22 @@ def to_wire(item: dict[str, Any], media_store: MediaStore | None = None) -> dict
         )
         out["content"] = content
     if isinstance(content, list):
-        out["content"] = _hydrate_content_blocks(content, store)
+        out["content"] = _hydrate_content_blocks(
+            content, store, transcriber, user_message=out.get("role") == "user",
+        )
 
     # 3. 工具结果项：type == "function_call_output"
     if out.get("type") == "function_call_output":
         output = out.get("output")
         if isinstance(output, list):
-            out["output"] = _hydrate_content_blocks(output, store)
+            out["output"] = _hydrate_content_blocks(output, store, transcriber)
 
     return out
 
 
 def build_input(
-    history: list[dict[str, Any]], media_store: MediaStore | None = None
+    history: list[dict[str, Any]], media_store: MediaStore | None = None,
+    transcriber: Transcriber | None = None,
 ) -> list[dict[str, Any]]:
     """将本地历史列表转换为发往 OpenAI Responses API 的 input 列表。
 
@@ -306,61 +303,5 @@ def build_input(
         if item_type == "reasoning" and idx < last_stale_idx:
             continue
 
-        # 若 message 混入了 input_audio 块，因 Responses API 规范中 input_audio 为顶级 Item，
-        # 此处自动平滑拆解为规范的 message 项与顶级 input_audio 项。
-        content = item.get("content")
-        if isinstance(content, list) and any(
-            isinstance(b, dict) and b.get("type") == "input_audio" and not b.get("envelope")
-            for b in content
-        ):
-            non_audio_blocks = [
-                b for b in content if isinstance(b, dict) and b.get("type") != "input_audio"
-            ]
-            audio_blocks = [
-                b for b in content if isinstance(b, dict) and b.get("type") == "input_audio"
-            ]
-
-            if non_audio_blocks:
-                msg_copy = {k: v for k, v in item.items() if k != "content"}
-                msg_copy["content"] = non_audio_blocks
-                result.append(to_wire(msg_copy, store))
-
-            for ab in audio_blocks:
-                audio_item = {
-                    "type": "input_audio",
-                    "media_id": ab.get("media_id"),
-                    "file_path": ab.get("file_path"),
-                    "mime_type": ab.get("mime_type", "audio/wav"),
-                }
-                result.append(to_wire(audio_item, store))
-            continue
-
-        # 若 function_call_output 混入了 input_audio 块，同理平滑拆解为
-        # 规范的 function_call_output（保留说明文本与图片）和顶级 input_audio 项。
-        output = item.get("output")
-        if item_type == "function_call_output" and isinstance(output, list) and any(
-            isinstance(b, dict) and b.get("type") == "input_audio" for b in output
-        ):
-            non_audio_blocks = [
-                b for b in output if isinstance(b, dict) and b.get("type") != "input_audio"
-            ]
-            audio_blocks = [
-                b for b in output if isinstance(b, dict) and b.get("type") == "input_audio"
-            ]
-
-            fc_copy = {k: v for k, v in item.items() if k != "output"}
-            fc_copy["output"] = non_audio_blocks if non_audio_blocks else "已读取音频文件"
-            result.append(to_wire(fc_copy, store))
-
-            for ab in audio_blocks:
-                audio_item = {
-                    "type": "input_audio",
-                    "media_id": ab.get("media_id"),
-                    "file_path": ab.get("file_path"),
-                    "mime_type": ab.get("mime_type", "audio/wav"),
-                }
-                result.append(to_wire(audio_item, store))
-            continue
-
-        result.append(to_wire(item, store))
+        result.append(to_wire(item, store, transcriber))
     return result

@@ -135,27 +135,20 @@ def test_wire_codex_envelope_and_recency_bias(
 
 
 def test_wire_audio_codex_envelope(sample_wav: Path, tmp_path: Path):
-    """验证音频包络在 Responses API content 中的正确格式。"""
+    """语音文字占用媒体区，排在提问之前。"""
     store = MediaStore(base_dir=tmp_path / "media")
-
     user_item = create_multimodal_message(
-        "分析声音",
-        attachments=[sample_wav],
-        media_store=store,
+        "分析声音", attachments=[sample_wav], media_store=store,
     )
 
     wire_item = to_wire(user_item, media_store=store)
-    content = wire_item["content"]
-    assert len(content) == 4
-
-    assert content[0]["type"] == "input_text"
-    assert content[0]["text"] == f'<audio name="[Audio #1]" path="{sample_wav.resolve()}">'
-    assert content[1]["type"] == "input_audio"
-    assert content[1]["format"] == "wav"
-    assert isinstance(content[1]["data"], str)
-    assert content[2]["type"] == "input_text"
-    assert content[2]["text"] == "</audio>"
-    assert content[3] == {"type": "input_text", "text": "分析声音"}
+    assert wire_item["content"] == [
+        {
+            "type": "input_text",
+            "text": f"[音频 {sample_wav.name} 未能自动转写，文件在 {sample_wav.resolve()}]",
+        },
+        {"type": "input_text", "text": "分析声音"},
+    ]
 
 
 def test_step_direct_multimodal_zero_tool_call(sample_png: Path, shell_jobs):

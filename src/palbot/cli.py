@@ -22,10 +22,11 @@ from palbot.input import (
 )
 from palbot.jobs import ShellJobs, TaskInbox, TaskNotification
 from palbot.logs import app_logging, event, setup_logging
-from palbot.media import create_multimodal_message
+from palbot.media import DEFAULT_MEDIA_DIR, create_multimodal_message
 from palbot.output import clean_tool_results, prepare_tmp_dir
 from palbot.session import append_items, load_history, repair_unpaired_calls
 from palbot.skills import prepare_skills
+from palbot.stt import prepare_transcriber
 
 try:
     from palbot.tools import (
@@ -76,6 +77,7 @@ def main() -> None:
     prepare_tmp_dir(config.workspace_dir)
     for warning in prepare_skills(config.builtin_skills):
         print(f"技能告警：{warning}")
+    transcriber = prepare_transcriber(config, DEFAULT_MEDIA_DIR)
     if set_workspace is not None:
         set_workspace(config.workspace_dir)
     if set_permission_mode is not None:
@@ -319,6 +321,7 @@ def main() -> None:
                         request_history=request_history,
                         on_tool_call=lambda name, args: print(f"  [工具] {name} {args}"),
                         jobs=jobs,
+                        transcriber=transcriber,
                         drain_notifications=drain_notifications,
                     )
             except openai.APIError as e:

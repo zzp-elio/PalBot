@@ -66,49 +66,21 @@ def test_wire_image_hydration(tmp_path: Path):
         assert res_img.size == (300, 400)
 
 
-def test_wire_audio_hydration(tmp_path: Path):
+def test_wire_legacy_audio_becomes_text(tmp_path: Path):
     store = MediaStore(base_dir=tmp_path)
-
-    wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00"
-    ref = store.save_file(wav_bytes, filename="voice.wav")
-
-    # 1. 测试直接作为顶级 item
-    history_top = [
-        {
-            "type": "input_audio",
-            "media_id": ref["media_id"],
-            "mime_type": "audio/wav",
-            "file_name": "voice.wav",
-        }
+    ref = store.save_file(b"old audio", filename="voice.wav")
+    audio = {"type": "input_audio", "media_id": ref["media_id"], "file_name": "voice.wav"}
+    placeholder = {
+        "type": "input_text",
+        "text": f"[音频 voice.wav 未能自动转写，文件在 {ref['file_path']}]",
+    }
+    question = {"type": "input_text", "text": "听一下这段语音"}
+    history = [audio, {"role": "user", "content": [question, audio]}]
+    assert build_input(history, media_store=store) == [
+        {"role": "user", "content": [placeholder]},
+        {"role": "user", "content": [placeholder, question]},
     ]
-    wire_top = build_input(history_top, media_store=store)
-    assert len(wire_top) == 1
-    assert wire_top[0]["type"] == "input_audio"
-    assert wire_top[0]["input_audio"]["format"] == "wav"
-    assert base64.b64decode(wire_top[0]["input_audio"]["data"]) == wav_bytes
-
-    # 2. 测试作为 message content 内部部件，自动拆解为规范顶级 item
-    history_nested = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "input_text", "text": "听一下这段语音"},
-                {
-                    "type": "input_audio",
-                    "media_id": ref["media_id"],
-                    "file_name": "voice.wav",
-                    "mime_type": "audio/wav",
-                },
-            ],
-        }
-    ]
-    wire_nested = build_input(history_nested, media_store=store)
-    assert len(wire_nested) == 2
-    assert wire_nested[0]["role"] == "user"
-    assert wire_nested[0]["content"] == [{"type": "input_text", "text": "听一下这段语音"}]
-    assert wire_nested[1]["type"] == "input_audio"
-    assert wire_nested[1]["input_audio"]["format"] == "wav"
-    assert base64.b64decode(wire_nested[1]["input_audio"]["data"]) == wav_bytes
+    assert history[0]["type"] == "input_audio"
 
 
 def test_wire_missing_image_graceful_degradation(tmp_path: Path):

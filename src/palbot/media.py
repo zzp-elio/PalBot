@@ -83,22 +83,20 @@ def detect_mime_type(data: bytes, filename: str | None = None) -> str:
             return "audio/mpeg"
 
     if filename:
+        ext = Path(filename).suffix.lower()
+        if ext == ".m4a":
+            return "audio/mp4"
         guessed, _ = mimetypes.guess_type(filename)
         if guessed:
-            if guessed in ("audio/x-m4a", "audio/m4a"):
-                return "audio/mp4"
             if guessed == "image/jpg":
                 return "image/jpeg"
             return guessed
-        ext = Path(filename).suffix.lower()
         if ext in (".jpg", ".jpeg"):
             return "image/jpeg"
         if ext == ".heic":
             return "image/heic"
         if ext == ".heif":
             return "image/heif"
-        if ext == ".m4a":
-            return "audio/mp4"
 
     return "application/octet-stream"
 
@@ -130,46 +128,6 @@ def _convert_heic_to_jpeg_if_possible(data: bytes, ext: str) -> tuple[bytes, str
                 os.remove(in_path)
             if os.path.exists(out_path):
                 os.remove(out_path)
-
-    return data, ext
-
-
-def _convert_m4a_to_wav_if_possible(data: bytes, ext: str) -> tuple[bytes, str]:
-    """尝试将 Apple M4A/AAC 转换为 Responses API 严格支持的 WAV 格式。"""
-    if ext.lower() not in (".m4a", ".aac", ".caf"):
-        return data, ext
-
-    afconvert_bin = shutil.which("afconvert")
-    ffmpeg_bin = shutil.which("ffmpeg")
-
-    import tempfile
-    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as in_f:
-        in_f.write(data)
-        in_path = in_f.name
-    out_path = in_path + ".wav"
-
-    try:
-        if afconvert_bin:
-            res = subprocess.run(
-                [afconvert_bin, in_path, "-f", "WAVE", "-d", "LEI16", out_path],
-                capture_output=True,
-                check=False,
-            )
-            if res.returncode == 0 and os.path.exists(out_path):
-                return Path(out_path).read_bytes(), ".wav"
-        elif ffmpeg_bin:
-            res = subprocess.run(
-                [ffmpeg_bin, "-y", "-i", in_path, out_path],
-                capture_output=True,
-                check=False,
-            )
-            if res.returncode == 0 and os.path.exists(out_path):
-                return Path(out_path).read_bytes(), ".wav"
-    finally:
-        if os.path.exists(in_path):
-            os.remove(in_path)
-        if os.path.exists(out_path):
-            os.remove(out_path)
 
     return data, ext
 
@@ -207,8 +165,6 @@ class MediaStore:
 
         # 尝试 Apple HEIC/HEIF 转换为 JPEG
         data, ext = _convert_heic_to_jpeg_if_possible(data, ext)
-        # 尝试 Apple M4A/AAC 转换为 WAV
-        data, ext = _convert_m4a_to_wav_if_possible(data, ext)
 
         digest = hashlib.sha256(data).hexdigest()
         detected_mime = mime_type or detect_mime_type(data, orig_filename)

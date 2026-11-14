@@ -1,6 +1,7 @@
 """从用户 TOML 读取普通设置，从环境读取密钥。"""
 
 import logging
+import math
 import os
 import re
 import tomllib
@@ -17,8 +18,23 @@ _SETTING_TYPES = (
     ("model", str), ("base_url", str), ("workspace", str),
     ("permission_mode", str), ("sandbox_terminal", bool), ("sandbox_read_paths", list),
     ("session_path", str), ("log_level", str), ("builtin_skills", bool),
+    ("stt_provider", str), ("stt_hotwords", list), ("stt_timeout_s", (int, float)),
 )
 
+
+DEFAULT_STT_HOTWORDS = (
+    "read_file", "write_file", "edit_file", "run_shell", "job_list", "job_output", "job_kill",
+    "STATE.md", "AGENTS.md", "README.md", "SKILL.md", "config.toml", "pyproject.toml",
+    "uv.lock", ".env", ".gitignore",
+    "PalBot", "Python", "uv", "pytest", "ruff", "git", "commit", "diff", "PR", "push",
+    "merge", "branch", "grep", "JSON", "TOML", "YAML", "API", "SDK", "MCP", "CLI", "TUI",
+    "Textual", "Seatbelt", "sandbox", "base_url", "PALBOT_API_KEY", "Responses API",
+    "Chat Completions", "OpenAI", "Codex", "Claude", "Cursor", "GitHub", "Telegram",
+    "skill", "subagent",
+    "LLM", "GPT", "Qwen", "DeepSeek", "Gemini", "Transformer", "token", "embedding", "RAG",
+    "agent", "prompt", "reasoning", "KV cache", "MoE", "PyTorch", "CUDA", "PPO", "DPO",
+    "GRPO", "RLHF", "LoRA", "SFT", "benchmark", "LoCoMo",
+)
 
 def load_environment(dotenv_path: Path | str | None = None) -> dict[str, str | None]:
     """按原有规则加载环境，并读取同一文件的原值用于输出隐藏。"""
@@ -44,6 +60,9 @@ class Config:
     sandbox_read_paths: tuple[str, ...] = ()
     log_level: str = "INFO"
     builtin_skills: bool = True
+    stt_provider: str = "local"
+    stt_hotwords: tuple[str, ...] = DEFAULT_STT_HOTWORDS
+    stt_timeout_s: float = 30.0
 
 
 def _read_settings() -> dict[str, Any]:
@@ -67,7 +86,10 @@ def _read_settings() -> dict[str, Any]:
             raise SystemExit(f"{path}：不认识的配置键 {key}")
         expected = types[key]
         if not isinstance(value, expected):
-            type_name = {str: "字符串", bool: "布尔值 true 或 false", list: "字符串数组"}
+            type_name = {
+                str: "字符串", bool: "布尔值 true 或 false", list: "字符串数组",
+                (int, float): "数字",
+            }
             raise SystemExit(f"{path}：{key} 应为{type_name[expected]}")
 
     for key in ("model", "base_url", "workspace", "session_path"):
@@ -86,6 +108,14 @@ def _read_settings() -> dict[str, Any]:
         # Seatbelt 会展开环境变量引用；TOML 只接受字面路径和 ~。
         if re.search(r"\$(?:\w+|\{[^}]*\})", read_path):
             raise SystemExit(f"{path}：sandbox_read_paths 请使用字面路径或 ~")
+    if settings.get("stt_provider", "local") not in ("local", "none"):
+        raise SystemExit(f"{path}：stt_provider 应为 local 或 none")
+    for word in settings.get("stt_hotwords", ()):
+        if not isinstance(word, str) or not word.strip() or "," in word:
+            raise SystemExit(f"{path}：stt_hotwords 应为不含逗号的非空字符串数组")
+    timeout = settings.get("stt_timeout_s", 30.0)
+    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        raise SystemExit(f"{path}：stt_timeout_s 应为大于 0 的有限数字")
     return settings
 
 
@@ -146,4 +176,7 @@ def load_config() -> Config:
         sandbox_read_paths=tuple(settings.get("sandbox_read_paths", sandbox_read_paths)),
         log_level=settings.get("log_level", log_level),
         builtin_skills=settings.get("builtin_skills", True),
+        stt_provider=settings.get("stt_provider", "local"),
+        stt_hotwords=tuple(settings.get("stt_hotwords", DEFAULT_STT_HOTWORDS)),
+        stt_timeout_s=float(settings.get("stt_timeout_s", 30.0)),
     )

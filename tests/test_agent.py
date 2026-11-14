@@ -3,6 +3,7 @@ import os
 import shlex
 import threading
 import time
+from array import array
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +17,9 @@ from openai.types.responses import (
 )
 
 import palbot.agent
+from palbot import stt
 from palbot.agent import StreamIncompleteError, agent_loop, build_input
+from palbot.media import MediaStore
 from palbot.sandbox import is_seatbelt_available
 from palbot.turn_control import TurnControl, TurnInterrupted
 
@@ -60,6 +63,48 @@ def completed_event(cached: int = 0, input_tokens: int = 100):
         input_tokens_details=SimpleNamespace(cached_tokens=cached),
     )
     return SimpleNamespace(type="response.completed", response=SimpleNamespace(usage=u))
+
+
+def test_agent_sends_cached_transcript_on_both_requests(tmp_path, monkeypatch, shell_jobs):
+    media_dir = tmp_path / "media"
+    monkeypatch.setattr("palbot.media.DEFAULT_MEDIA_DIR", media_dir)
+    ref = MediaStore(media_dir).save_file(b"fake audio", filename="a.wav")
+    history = [{"role": "user", "content": [{
+        "type": "input_audio", "file_name": "a.wav", "media_id": ref["media_id"],
+    }]}]
+    monkeypatch.setattr(stt, "model_ready", lambda _: True)
+    monkeypatch.setattr(stt, "_decode_audio", lambda _: array("f", [0.1]))
+    segments = []
+
+    def decode(stream):
+        segments.append(stream.samples)
+        stream.result = SimpleNamespace(text="读一下 STATE.md")
+
+    def create_stream():
+        stream = SimpleNamespace()
+        stream.accept_waveform = lambda _, samples: setattr(stream, "samples", samples)
+        return stream
+
+    recognizer = SimpleNamespace(create_stream=create_stream, decode_stream=decode)
+    monkeypatch.setattr(stt, "_make_recognizer", lambda *_: recognizer)
+    transcriber = stt.Transcriber("local", (), 2, tmp_path / "models", media_dir / "transcripts")
+    client = FakeClient(outputs=[[completed_event()], [completed_event()]])
+    try:
+        for _ in range(2):
+            agent_loop(
+                client, "fake-model", history, lambda *_: None, lambda *_: None, lambda *_: None,
+                cache_key="test-key", drain_steer=lambda: [], jobs=shell_jobs,
+                transcriber=transcriber,
+            )
+    finally:
+        transcriber._executor.shutdown()
+
+    assert len(client.calls) == 2
+    assert len(segments) == 1
+    for call in client.calls:
+        request = json.dumps(call["input"], ensure_ascii=False)
+        assert "input_audio" not in request
+        assert "[语音转写 a.wav]：读一下 STATE.md" in request
 
 
 def test_system_prompt_gives_a_stable_workspace_tmp_path(tmp_path, monkeypatch):

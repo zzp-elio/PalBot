@@ -19,6 +19,7 @@ from palbot.media import create_multimodal_message
 from palbot.output import TMP_DIR, deliver_tool_output, result_retention_days
 from palbot.skills import default_skills_dir, format_skills_catalog, load_skills
 from palbot.stream import TurnAssembler
+from palbot.stt import Transcriber
 from palbot.tools import JOB_TOOLS, TOOL_HANDLERS, TOOLS, get_workspace, redact_shell_output
 from palbot.turn_control import TurnControl, TurnInterrupted
 from palbot.wire import build_input, make_stale_marker
@@ -26,7 +27,7 @@ from palbot.wire import build_input, make_stale_marker
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = "你是 PalBot，一个在本地运行的个人秘书。回答简洁，必要时使用工具。"
-MAX_ROUNDS = 20  # 防止模型无限调工具
+MAX_ROUNDS = 50  # 防止模型无限调工具
 
 
 class StreamIncompleteError(Exception):
@@ -301,6 +302,7 @@ def agent_loop(
     request_history: RequestHistory | None = None,
     on_tool_call: Callable[[str, str], None] | None = None,
     drain_notifications: Callable[[], list[TaskNotification]] | None = None,
+    transcriber: Transcriber | None = None,
 ) -> str:
     """跑完一个回合，直接往 history 里追加；返回模型最后的文字回复。
 
@@ -333,7 +335,7 @@ def agent_loop(
             create_kwargs = {
                 "model": model,
                 "instructions": instructions,
-                "input": build_input(history),
+                "input": build_input(history, transcriber=transcriber),
                 "tools": TOOLS,
                 "store": False,
                 "stream": True,
@@ -370,7 +372,7 @@ def agent_loop(
                             stale_marker = make_stale_marker()
                             history.append(stale_marker)
                             on_item(stale_marker)
-                            create_kwargs["input"] = build_input(history)
+                            create_kwargs["input"] = build_input(history, transcriber=transcriber)
                             stream = client.responses.create(**create_kwargs)
                         else:
                             raise

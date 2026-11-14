@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from dotenv import dotenv_values
 
-from palbot.config import load_config, load_environment
+from palbot.config import DEFAULT_STT_HOTWORDS, load_config, load_environment
 
 
 @pytest.fixture(autouse=True)
@@ -54,6 +54,9 @@ def test_load_config_default_workspace(monkeypatch, tmp_path):
     assert cfg.sandbox_read_paths == ()
     assert cfg.log_level == "INFO"
     assert cfg.builtin_skills is True
+    assert cfg.stt_provider == "local"
+    assert cfg.stt_hotwords == DEFAULT_STT_HOTWORDS
+    assert cfg.stt_timeout_s == 30.0
     assert not (tmp_path / ".palbot").exists()
 
 
@@ -186,6 +189,14 @@ def test_only_missing_required_setting_is_reported(monkeypatch, tmp_path, missin
 
 
 @pytest.mark.parametrize(("content", "reason"), [
+    ('stt_provider = "cloud"', "stt_provider 应为 local 或 none"),
+    ('stt_hotwords = ["a,b"]', "stt_hotwords 应为不含逗号的非空字符串数组"),
+    ('stt_hotwords = [""]', "stt_hotwords 应为不含逗号的非空字符串数组"),
+    ('stt_hotwords = [1]', "stt_hotwords 应为不含逗号的非空字符串数组"),
+    ('stt_timeout_s = "30"', "stt_timeout_s 应为数字"),
+    ("stt_timeout_s = 0", "stt_timeout_s 应为大于 0 的有限数字"),
+    ("stt_timeout_s = true", "stt_timeout_s 应为大于 0 的有限数字"),
+    ("stt_timeout_s = nan", "stt_timeout_s 应为大于 0 的有限数字"),
     ('builtin_skills = "no"', "builtin_skills 应为布尔值"),
     ("model =", "无法读取 TOML"),
     ('sandbox_terminal = "true"', "sandbox_terminal 应为布尔值"),
@@ -219,3 +230,18 @@ def test_templates_keep_settings_and_credentials_separate():
         config = tomllib.load(stream)
     assert set(config) == {"model", "base_url"}
     assert set(dotenv_values(root / ".env.example")) == {"PALBOT_API_KEY"}
+
+
+def test_stt_settings_override_defaults(tmp_path, monkeypatch):
+    _write_toml(tmp_path, """
+model = "fake-model"
+base_url = "https://example.invalid/v1"
+stt_provider = "none"
+stt_hotwords = ["read_file", "STATE.md"]
+stt_timeout_s = 12.5
+""")
+    monkeypatch.setenv("PALBOT_API_KEY", "fake-key")
+    config = load_config()
+    assert config.stt_provider == "none"
+    assert config.stt_hotwords == ("read_file", "STATE.md")
+    assert config.stt_timeout_s == 12.5
