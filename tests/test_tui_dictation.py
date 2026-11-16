@@ -130,8 +130,8 @@ def test_dictation_inserts_at_saved_cursor_without_sending(tmp_path, microphone)
             assert app.focused is inp
             assert microphone.closed.is_set() and len(microphone.opened) == 1
             assert transcriber.calls == [(b"\x01\x00" * 960, 48_000)]
-            assert app.history == [] and app.pending_attachments == []
-            assert not app.session_path.exists()
+            assert app.runtime.history == [] and app.pending_attachments == []
+            assert not app.runtime.session_path.exists()
 
     asyncio.run(run())
 
@@ -157,7 +157,7 @@ def test_dictation_stops_at_three_minutes(tmp_path, microphone, monkeypatch):
             assert microphone.closed.is_set() and len(transcriber.calls) == 1
             transcriber.result.set_result(("到时了", ""))
             await wait_until(pilot, lambda: inp.value == "到时了")
-            assert app.history == []
+            assert app.runtime.history == []
 
     asyncio.run(run())
 
@@ -184,7 +184,7 @@ def test_dictation_restores_draft_and_ignores_stale_results(tmp_path, microphone
                 elif case == "failure":
                     transcriber.result.set_exception(RuntimeError("STT failed"))
                 elif case == "context":
-                    app.session_path = tmp_path / "new.jsonl"
+                    app.runtime.session_path = tmp_path / "new.jsonl"
                     inp.value = "新草稿"
                     transcriber.result.set_result(("旧结果", ""))
             await wait_until(pilot, lambda: not inp.disabled)
@@ -200,7 +200,7 @@ def test_dictation_restores_draft_and_ignores_stale_results(tmp_path, microphone
                     "timeout": "超时", "failure": "失败",
                 }
                 assert expected[case] in str(status.render())
-            assert app.history == [] and not app.session_path.exists()
+            assert app.runtime.history == [] and not app.runtime.session_path.exists()
 
     asyncio.run(run())
 
@@ -295,7 +295,7 @@ def test_dictation_exit_discards_capture_or_result(tmp_path, microphone, during)
             assert not transcriber.calls
         assert microphone.closed.wait(2)
         assert inp.value == "保留草稿"
-        assert app.history == [] and not app.session_path.exists()
+        assert app.runtime.history == [] and not app.runtime.session_path.exists()
 
     asyncio.run(run())
 
@@ -334,11 +334,11 @@ def test_dictation_while_agent_streams(tmp_path, microphone, monkeypatch):
                 await stop_recording(pilot, button)
                 transcriber.result.set_result(("只进草稿", ""))
                 await wait_until(pilot, lambda: inp.value == "只进草稿")
-                assert app.is_busy and len(app.history) == 1
+                assert app.is_busy and len(app.runtime.history) == 1
             finally:
                 release.set()
             await wait_until(pilot, lambda: not app.is_busy)
             assert inp.value == "只进草稿"
-            assert app.history[-1]["role"] == "assistant"
+            assert app.runtime.history[-1]["role"] == "assistant"
 
     asyncio.run(run())

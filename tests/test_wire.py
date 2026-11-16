@@ -1,6 +1,132 @@
 """测试 wire 模块：协议清洗、墓碑自解释与输入报文构建。"""
 
-from palbot.wire import build_input, make_stale_marker, to_wire
+from copy import deepcopy
+from datetime import datetime
+from unittest.mock import Mock
+
+import pytest
+
+from palbot import session
+from palbot.agent import build_system_prompt
+from palbot.wire import build_input, format_recorded_time, make_stale_marker, to_wire
+
+RECORDED_AT = "2026-11-15T10:31:59.123456+08:00"
+PREFIX = "[2026-11-15 10:31 UTC+08:00]"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (RECORDED_AT, PREFIX),
+        ("2026-11-15T10:00:00-04:00", "[2026-11-15 10:00 UTC-04:00]"),
+        ("2026-11-15T09:00:00Z", "[2026-11-15 09:00 UTC+00:00]"),
+        ("2026-11-15T10:31:59", ""),
+        ("无效时间", ""),
+        (None, ""),
+    ],
+)
+def test_format_recorded_time(value, expected):
+    assert format_recorded_time(value) == expected
+
+
+def test_continuation_and_cross_day_history_use_original_recorded_time(tmp_path, monkeypatch):
+    clock = Mock(fromisoformat=datetime.fromisoformat)
+    monkeypatch.setattr(session, "datetime", clock)
+    clock.now.return_value.astimezone.return_value = datetime.fromisoformat(RECORDED_AT)
+    path = tmp_path / "main.jsonl"
+    user = {"role": "user", "content": "昨天的原文"}
+    history = [user]
+    session.append_items(path, [user])
+
+    first_request = build_input(history)
+    assert first_request == [{"role": "user", "content": f"{PREFIX} 昨天的原文"}]
+    assert user == {"role": "user", "content": "昨天的原文", "recorded_at": RECORDED_AT}
+
+    clock.now.return_value.astimezone.return_value = datetime.fromisoformat(
+        "2026-11-16T11:00:00+08:00",
+    )
+    result = {"type": "function_call_output", "call_id": "call_1", "output": "完成"}
+    history.append(result)
+    session.append_items(path, [result])
+    assert build_input(history) == [*first_request, {
+        "type": "function_call_output", "call_id": "call_1", "output": "完成",
+    }]
+
+    follow_up = {"role": "user", "content": "今天的追问"}
+    history.append(follow_up)
+    session.append_items(path, [follow_up])
+    assert build_input(history)[-1] == {
+        "role": "user", "content": "[2026-11-16 11:00 UTC+08:00] 今天的追问",
+    }
+    assert build_input(history)[0] == first_request[0]
+
+
+def test_multimodal_time_prefix_precedes_hydrated_blocks():
+    content = [
+        {"type": "input_image", "image_url": "data:image/png;base64,AAAA",
+         "envelope": True, "file_name": "photo.png"},
+        {"type": "input_audio", "file_name": "voice.ogg", "envelope": True},
+        {"type": "input_text", "text": "这是什么？"},
+    ]
+    item = {"role": "user", "content": content, "recorded_at": RECORDED_AT}
+    original = deepcopy(item)
+    blocks = tuple(content)
+    baseline = to_wire({"role": "user", "content": content})
+
+    wire = to_wire(item)
+
+    assert item == original
+    assert item["content"] is content
+    assert all(block is old for block, old in zip(content, blocks, strict=True))
+    assert wire == {"role": "user", "content": [
+        {"type": "input_text", "text": PREFIX}, *baseline["content"],
+    ]}
+    assert wire["content"] is not content
+    assert to_wire(dict(wire, recorded_at=RECORDED_AT)) == wire
+
+
+@pytest.mark.parametrize("kind", ["input_audio", "audio"])
+def test_legacy_audio_becomes_user_message_with_recorded_time(kind):
+    item = {"type": kind, "file_name": "voice.ogg", "recorded_at": RECORDED_AT}
+    assert to_wire(item) == {"role": "user", "content": [
+        {"type": "input_text", "text": PREFIX},
+        {"type": "input_text", "text": "[音频 voice.ogg 未能自动转写]"},
+    ]}
+
+
+def test_matching_text_prefix_is_not_added_twice():
+    user = {"role": "user", "content": f"{PREFIX} 正文"}
+    assert to_wire(dict(user, recorded_at=RECORDED_AT)) == user
+
+
+@pytest.mark.parametrize(
+    ("item", "wire"),
+    [
+        ({"role": "user", "content": "任务完成", "input_source": "task_notification"},
+         {"role": "user", "content": "任务完成"}),
+        ({"role": "assistant", "content": "回复"}, {"role": "assistant", "content": "回复"}),
+        ({"type": "function_call", "name": "tool"}, {"type": "function_call", "name": "tool"}),
+        ({"type": "reasoning", "encrypted_content": "opaque"},
+         {"type": "reasoning", "encrypted_content": "opaque"}),
+    ],
+)
+def test_internal_items_keep_original_content_and_strip_metadata(item, wire):
+    assert to_wire(dict(item, recorded_at=RECORDED_AT)) == wire
+    assert build_input([dict(make_stale_marker(), recorded_at=RECORDED_AT)]) == []
+
+
+def test_system_prompt_has_fixed_recorded_time_explanation(tmp_path):
+    explanation = (
+        "用户消息前的时间戳仅用于理解先后、间隔和相对日期；与问题无关时不要主动提及，"
+        "不要仅凭消息间隔推测用户状态。它表示该条消息的记录时间，并非持续更新的当前时钟；"
+        "需要精确当前时间用现有终端工具查询。"
+    )
+    prompt = build_system_prompt(skills_dir=tmp_path)
+    assert prompt.splitlines()[:2] == [
+        "你是 PalBot，一个在本地运行的个人秘书。回答简洁，必要时使用工具。",
+        explanation,
+    ]
+    assert datetime.now().date().isoformat() not in prompt
 
 
 def test_interrupted_refusal_is_replayed_as_plain_assistant_text():

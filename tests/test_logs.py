@@ -18,6 +18,7 @@ from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessa
 from textual.widgets import Input
 
 from palbot import cli, tools, tui
+from palbot import runtime as runtime_module
 from palbot.agent import RequestHistory, StreamFailedError, agent_loop, run_tool
 from palbot.config import load_config, load_environment
 from palbot.logs import setup_logging
@@ -142,7 +143,7 @@ session_path = "~/tui-session.jsonl"
 log_level = "DEBUG"
 """)
     load = _dotenv(log_home, legacy_settings=False)
-    monkeypatch.setattr(tui, "load_environment", load)
+    monkeypatch.setattr(runtime_module, "load_environment", load)
     # 启动修复数量单独记录，启动事件不需要回合 ID。
     session_path = log_home / "tui-session.jsonl"
     append_items(session_path, [
@@ -158,7 +159,7 @@ log_level = "DEBUG"
         ],
         [_reply(), _complete()],
     ])
-    monkeypatch.setattr(tui, "OpenAI", lambda **kwargs: client)
+    monkeypatch.setattr(runtime_module, "OpenAI", lambda **kwargs: client)
 
     def run_in_test(app):
         logger.debug("diagnostic-debug %s", "fake-api-key-for-logs")
@@ -168,7 +169,7 @@ log_level = "DEBUG"
                 app.query_one("#prompt-input", Input).value = _USER_TEXT
                 await pilot.press("enter")
                 for _ in range(200):
-                    answered = any(item.get("role") == "assistant" for item in app.history)
+                    answered = any(item.get("role") == "assistant" for item in app.runtime.history)
                     if not app.is_busy and answered:
                         return
                     await asyncio.sleep(0.01)
@@ -179,8 +180,8 @@ log_level = "DEBUG"
     tui.main()
 
     text = _log_path(log_home).read_text()
-    assert "turn=- palbot.tui: event=app.start" in text
-    assert "turn=- palbot.tui: event=app.exit" in text
+    assert "turn=- palbot.runtime: event=app.start" in text
+    assert "turn=- palbot.runtime: event=app.exit" in text
     assert "event=session.repair repaired_count=1" in text
     assert "host=api.example.invalid" in text
     assert "model=fixture-model" in text
@@ -210,7 +211,7 @@ log_level = "DEBUG"
 def test_cli_keeps_tool_prompt_without_logging_stdout(log_home, monkeypatch, capsys):
     monkeypatch.delenv("PALBOT_SESSION_PATH")
     _toml(log_home, 'session_path = "~/cli-session.jsonl"')
-    monkeypatch.setattr(cli, "load_environment", _dotenv(log_home))
+    monkeypatch.setattr(runtime_module, "load_environment", _dotenv(log_home))
     monkeypatch.setattr(cli, "input_reader", lambda q: (q.put(_USER_TEXT), q.put(None)))
     # 预览中只有命令，stdout 内容来自文件而非命令的字面参数。
     (log_home / "output.txt").write_text(_STDOUT)
@@ -218,7 +219,7 @@ def test_cli_keeps_tool_prompt_without_logging_stdout(log_home, monkeypatch, cap
         [_done(_tool("run_shell", "cli-shell", command="cat output.txt")), _complete()],
         [_reply(), _complete()],
     ])
-    monkeypatch.setattr(cli, "OpenAI", lambda **kwargs: client)
+    monkeypatch.setattr(runtime_module, "OpenAI", lambda **kwargs: client)
     cli.main()
     text = _log_path(log_home).read_text()
     assert "event=app.start ui=cli" in text and "event=app.exit ui=cli" in text

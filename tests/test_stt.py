@@ -13,6 +13,7 @@ import av
 import pytest
 
 from palbot import cli, stt, tui
+from palbot import runtime as runtime_module
 from palbot.config import Config
 from palbot.media import MediaStore
 from palbot.wire import build_input
@@ -373,10 +374,10 @@ def test_startup_download_failure_does_not_prevent_startup(
     )
     calls = []
     started = []
-    monkeypatch.setattr(entry, "load_environment", dict)
-    monkeypatch.setattr(entry, "load_config", lambda: config)
-    monkeypatch.setattr(entry, "setup_logging", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(entry, "OpenAI", lambda **_: started.append(True))
+    monkeypatch.setattr(runtime_module, "load_environment", dict)
+    monkeypatch.setattr(runtime_module, "load_config", lambda: config)
+    monkeypatch.setattr(runtime_module, "setup_logging", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime_module, "OpenAI", lambda **_: started.append(True))
 
     def ensure(path, on_progress):
         calls.append(path)

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from palbot.logs import event
 from palbot.media import MediaStore
+from palbot.session import parse_recorded_at
 
 if TYPE_CHECKING:
     from palbot.stt import Transcriber
@@ -22,7 +23,16 @@ logger = logging.getLogger(__name__)
 # 本地专有字段：仅用于本地会话记录和控制流，绝不发给上游 API。
 # 例如 "interrupted" 记录该消息因用户按 Ctrl+C 或断流而被打断；
 # 若发给 API，OpenAI 网关会报 400 Extra inputs are not permitted。
-LOCAL_KEYS: tuple[str, ...] = ("interrupted", "input_source")
+LOCAL_KEYS: tuple[str, ...] = ("interrupted", "input_source", "recorded_at")
+
+
+def format_recorded_time(value: object) -> str:
+    """用时间戳自带的 UTC 偏移格式化记录时间，精确到分钟。"""
+    timestamp = parse_recorded_at(value)
+    if timestamp is None or timestamp.tzinfo is None:
+        return ""
+    offset = timestamp.strftime("%z")
+    return f"[{timestamp.date().isoformat()} {timestamp:%H:%M} UTC{offset[:3]}:{offset[3:5]}]"
 
 
 def make_stale_marker(reason: str = "invalid_encrypted_content") -> dict[str, str]:
@@ -234,7 +244,8 @@ def to_wire(
     3. 剥离 assistant message 的 id（规避网关的父子配对校验）；
     4. 对用户消息中的多模态 content 做惰性注水（读取本地二进制并压缩转 Base64）；
     5. 将旧版的独立音频项还原成用户文字消息；
-    6. 保留语义核心字段（role, content, status, phase, encrypted_content 等）。
+    6. 给用户消息的请求副本加记录时间前缀（后台通知除外）；
+    7. 保留语义核心字段（role, content, status, phase, encrypted_content 等）。
     """
     store = media_store or MediaStore()
     out = {k: v for k, v in item.items() if k not in LOCAL_KEYS}
@@ -242,10 +253,6 @@ def to_wire(
     if out.get("type") in ("reasoning", "message") or out.get("role") == "assistant":
         out.pop("id", None)
 
-    if out.get("type") in ("input_audio", "audio"):
-        return {"role": "user", "content": [_audio_text(out, store, transcriber)]}
-
-    # 2. 消息项：type == "message" 或带有 role
     content = out.get("content")
     if (
         item.get("interrupted")
@@ -263,12 +270,23 @@ def to_wire(
             for part in content
         )
         out["content"] = content
-    if isinstance(content, list):
+    if out.get("type") in ("input_audio", "audio"):
+        out = {"role": "user", "content": [_audio_text(out, store, transcriber)]}
+    elif isinstance(content, list):
         out["content"] = _hydrate_content_blocks(
             content, store, transcriber, user_message=out.get("role") == "user",
         )
 
-    # 3. 工具结果项：type == "function_call_output"
+    if out.get("role") == "user" and item.get("input_source") != "task_notification":
+        prefix = format_recorded_time(item.get("recorded_at"))
+        content = out.get("content")
+        if prefix and isinstance(content, str) and not content.startswith(prefix):
+            out["content"] = f"{prefix} {content}"
+        elif prefix and isinstance(content, list):
+            block = {"type": "input_text", "text": prefix}
+            if not content or content[0] != block:
+                content.insert(0, block)
+
     if out.get("type") == "function_call_output":
         output = out.get("output")
         if isinstance(output, list):

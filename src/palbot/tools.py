@@ -11,12 +11,14 @@ import logging
 import os
 import re
 import shlex
+import stat
 import subprocess
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from palbot.config import load_session_path
 from palbot.jobs import JobUnavailable, ShellJobs, stop_shell
@@ -38,6 +40,77 @@ MAX_SHELL_OUTPUT_BYTES = 20 * 1024 * 1024
 DEFAULT_READ_LINES = 2000
 SHELL_FOREGROUND_SECONDS = 10.0
 JOB_TOOLS = ("job_list", "job_output", "job_kill")
+SEND_USER_MESSAGE = "send_user_message"
+SEND_USER_FILE = "send_user_file"
+MESSAGE_DELIVERED = "已送达。"
+MESSAGE_TIMEOUT = 15.0
+MessageDelivery = Callable[[str, TurnControl | None], bool]
+_DeliveryResult = TypeVar("_DeliveryResult")
+
+
+@dataclass(frozen=True)
+class UserFile:
+    """已通过读取权限检查的本地文件及其投递选项。"""
+
+    path: Path
+    caption: str
+    as_document: bool
+
+
+FileDelivery = Callable[[UserFile, TurnControl | None], bool]
+
+
+class FileDeliveryError(Exception):
+    """入口可安全返回给模型的投递失败原因。"""
+
+
+def wait_for_message_delivery(
+    confirmation: Future[_DeliveryResult], control: TurnControl | None,
+    *, timeout: float | None = None,
+) -> _DeliveryResult:
+    """等待入口确认，允许回合取消，并给阻塞等待设置上限。"""
+    deadline = time.monotonic() + (MESSAGE_TIMEOUT if timeout is None else timeout)
+    try:
+        while (remaining := deadline - time.monotonic()) > 0:
+            if control is not None:
+                control.raise_if_cancelled()
+            try:
+                return confirmation.result(timeout=min(0.1, remaining))
+            except TimeoutError:
+                if confirmation.done():
+                    raise
+        raise TimeoutError
+    finally:
+        confirmation.cancel()
+
+
+def send_user_message(
+    text: str, *, deliver: MessageDelivery | None, control: TurnControl | None,
+) -> str:
+    """只向当前回合入口发送说明，入口确认后才回报送达。"""
+    if not isinstance(text, str) or not text.strip():
+        return "未送达：文本为空或不是字符串。"
+    if deliver is None:
+        return "未送达：当前回合没有可用的展示入口。"
+    try:
+        if control is not None:
+            control.raise_if_cancelled()
+        delivered = deliver(text, control)
+        if control is not None:
+            control.raise_if_cancelled()
+    except TurnInterrupted:
+        return "未送达：回合已取消。"
+    except TimeoutError:
+        return "未送达：等待入口确认超时。"
+    except CancelledError:
+        return "未送达：发送已取消。"
+    except Exception:
+        event(logger, "message.delivery_failed", level=logging.WARNING, exc_info=True,
+              stack_only=True)
+        return "未送达：入口展示失败。"
+    if not delivered:
+        return "未送达：入口未确认展示。"
+    return f"{MESSAGE_DELIVERED}最终答复请勿重复这段说明。"
 
 
 class ToolPermissionError(PermissionError, ValueError):
@@ -208,6 +281,45 @@ def safe_path(
             raise ToolPermissionError(f"沙箱拦截：物理沙箱已开启，{reason}：{resolved}")
 
     return resolved
+
+
+def send_user_file(
+    path: str, caption: str = "", as_document: bool = False,
+    *, deliver: FileDelivery | None, control: TurnControl | None,
+) -> str:
+    """检查现有文件的读取权限，由当前入口负责投递和确认。"""
+    if not isinstance(path, str) or not path.strip() or "://" in path or "\x00" in path:
+        return "未送达：path 必须是有效的本地文件路径。"
+    if not isinstance(caption, str) or not isinstance(as_document, bool):
+        return "未送达：caption 必须是字符串，as_document 必须是布尔值。"
+    try:
+        if control is not None:
+            control.raise_if_cancelled()
+        full = safe_path(path, action="read_file")
+        if not stat.S_ISREG(full.stat().st_mode):
+            return "未送达：目标不是普通文件。"
+        if deliver is None:
+            return "当前入口不支持文件投递；未上传，文件仍在本机"
+        delivered = deliver(UserFile(full, caption, as_document), control)
+        if control is not None:
+            control.raise_if_cancelled()
+    except (ToolPermissionError, FileDeliveryError) as exc:
+        return f"未送达：{exc}"
+    except FileNotFoundError:
+        return "未送达：文件不存在。"
+    except TurnInterrupted:
+        return "未送达：回合已取消。"
+    except TimeoutError:
+        return "未送达：等待文件投递确认超时。"
+    except CancelledError:
+        return "未送达：文件投递已取消。"
+    except OSError:
+        return "未送达：无法访问本地文件。"
+    except Exception:
+        event(logger, "file.delivery_failed", level=logging.WARNING, exc_info=True,
+              stack_only=True)
+        return "未送达：文件路径无效或入口投递失败。"
+    return MESSAGE_DELIVERED if delivered else "未送达：入口未确认文件投递。"
 
 
 SUPPORTED_IMAGE_EXTS = (
@@ -571,6 +683,8 @@ TOOL_HANDLERS = {
     "job_list": ShellJobs.list_jobs,
     "job_output": ShellJobs.output,
     "job_kill": ShellJobs.stop,
+    SEND_USER_MESSAGE: send_user_message,
+    SEND_USER_FILE: send_user_file,
 }
 
 
@@ -639,4 +753,48 @@ TOOLS = [
         "job_id": "任务编号",
     }),
     _tool("job_kill", "按编号停止后台 Shell 任务", {"job_id": "任务编号"}),
+    _tool(
+        SEND_USER_MESSAGE,
+        (
+            "在当前与用户的这一回合中，把一段完整说明立刻显示给用户，及时的回复用户可以提升用户体验。用来降低等待时的不确定感："
+            "较长任务开始时用一两句话说明接下来要做什么；或在已有实证的阶段结果、计划变化、"
+            "需要用户决定的阻碍、以及接下来会明显等待时，告知真实情况。\n\n"
+            "只传入要让用户看见的正文。不要选择或填写入口、聊天对象。短任务或马上就能给出最终答复时不必调用。"
+            "不要在每个工具前后都播报，不要发送空泛的「正在处理」「马上好了」，"
+            "不要编造百分比、剩余时间、已完成或尚未发生的工作，不要写出思维过程或敏感细节，"
+            "也不要把用户已经看过的内容再发一遍。\n\n"
+            "本工具不会结束任务。最终结论仍用普通回复交付，且不要重复已经用本工具说过的话。"
+            "同一段说明只调用一次。\n\n"
+            "适合：先说明将检查测试和依赖，再开始跑测试。\n"
+            "不适合：每执行一次 read_file 都说「正在读取文件」；"
+            "在已经能给出最终答复时再发一句「我查完了」。"
+        ),
+        {"text": "要立即显示给用户的完整说明，使用简洁的中文，必要的英文术语保留，不能为空。"},
+    ),
+    _tool(
+        SEND_USER_FILE,
+        (
+            "把一个已经存在的本地文件立刻交给当前用户，例如图片、报告或代码文件。"
+            "这是交付已有产物，不是生成图片或改写文件。\n\n"
+            "只传入本地路径，可选简短说明，以及是否按原文件发送。不要选择或填写入口、聊天对象。"
+            "当用户要看或收下某个已有文件时可以使用。不要用这个工具代替普通正文答复，"
+            "也不要把路径当作已经发送成功的证明。\n\n"
+            "不要发送敏感或秘密文件，不要扫盘枚举系统或凭证目录，不要在没有新请求时反复投递同一文件，"
+            "不要在入口尚未确认时声称已经送达。当前入口能够投递文件时，应真正把文件交给用户；"
+            "若当前入口不支持文件投递，应如实说明未上传、文件仍在本机。不要按入口改用不同工具。"
+        ),
+        {"path": "要交付的本地文件路径（工作区相对路径或绝对路径），必须是已存在的普通文件。"},
+        optional={
+            "caption": {
+                "type": "string",
+                "description": "随文件一起显示的简短纯文本说明，不能过长。",
+            },
+            "as_document": {
+                "type": "boolean",
+                "description": (
+                    "为真时按原文件发送（不使用照片预览）。默认按文件类型选择预览或原文件。"
+                ),
+            },
+        },
+    ),
 ]

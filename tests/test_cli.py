@@ -4,6 +4,7 @@ import threading
 import pytest
 
 from palbot import cli
+from palbot import runtime as runtime_module
 from palbot.cli import (
     cli_approval_handler,
     drain_queue_steer,
@@ -110,15 +111,11 @@ def test_cli_only_mode_shows_permission_status(tmp_path, monkeypatch, capsys, co
         api_key="fake-key", base_url="https://example.invalid", model="fake-model",
         workspace_dir=tmp_path, session_path=tmp_path / "session.jsonl",
     )
-    monkeypatch.setattr(cli, "load_config", lambda: config)
-    monkeypatch.setattr(cli, "load_environment", dict)
-    monkeypatch.setattr(cli, "setup_logging", lambda *args, **kwargs: None)
-    monkeypatch.setattr(cli, "OpenAI", lambda **kwargs: None)
+    monkeypatch.setattr(runtime_module, "load_config", lambda: config)
+    monkeypatch.setattr(runtime_module, "load_environment", dict)
+    monkeypatch.setattr(runtime_module, "setup_logging", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runtime_module, "OpenAI", lambda **kwargs: object())
     monkeypatch.setattr("palbot.media.DEFAULT_MEDIA_DIR", tmp_path / "media")
-    for setter in ("set_workspace", "set_permission_mode", "set_sandbox_terminal",
-                   "set_approval_handler"):
-        monkeypatch.setattr(cli, setter, None)
-
     # 等 CLI 进入空闲读输入的分支，避免把斜杠命令作为排队的旧输入合并。
     waiting = threading.Event()
     monkeypatch.setattr(cli, "flush_pending_tty_input", waiting.set)
@@ -134,8 +131,10 @@ def test_cli_only_mode_shows_permission_status(tmp_path, monkeypatch, capsys, co
         seen.extend(history)
 
     monkeypatch.setattr(cli, "input_reader", read_input)
-    monkeypatch.setattr(cli, "agent_loop", fake_agent)
+    monkeypatch.setattr(runtime_module, "agent_loop", fake_agent)
     cli.main()
 
     assert ("当前审批模式" in capsys.readouterr().out) == (command == "/mode")
-    assert seen == ([] if command == "/mode" else [{"role": "user", "content": command}])
+    assert [(item["role"], item["content"]) for item in seen] == (
+        [] if command == "/mode" else [("user", command)]
+    )

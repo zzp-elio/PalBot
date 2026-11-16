@@ -14,6 +14,8 @@ def isolate_palbot_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("PALBOT_SESSION_PATH", raising=False)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")
+    monkeypatch.setenv("OWNER_ID", "")
 
 
 @pytest.fixture

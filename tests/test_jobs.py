@@ -16,12 +16,14 @@ from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessa
 from textual.widgets import Input
 
 from palbot import cli, tools
+from palbot import runtime as runtime_module
 from palbot.agent import agent_loop, run_tool, step
 from palbot.config import Config
 from palbot.jobs import ShellJobs, TaskNotification
 from palbot.sandbox import is_seatbelt_available
 from palbot.session import load_history
 from palbot.tui import PalBotApp, SystemNoticeCard
+from palbot.turn_control import TurnControl
 
 
 @pytest.fixture
@@ -156,13 +158,11 @@ def test_cli_exit_stops_background_process(workspace, monkeypatch):
     ready = threading.Event()
     pids = []
     config = Config("fake-key", "https://example.invalid", "fake-model", workspace,
-                    workspace / "session.jsonl")
-    monkeypatch.setattr(cli, "load_environment", dict)
-    monkeypatch.setattr(cli, "load_config", lambda: config)
-    monkeypatch.setattr(cli, "OpenAI", lambda **_: None)
-    monkeypatch.setattr(cli, "setup_logging", lambda *_, **_kw: None)
-    monkeypatch.setattr(cli, "set_permission_mode", None)
-    monkeypatch.setattr(cli, "set_approval_handler", None)
+                    workspace / "session.jsonl", permission_mode="turbo")
+    monkeypatch.setattr(runtime_module, "load_environment", dict)
+    monkeypatch.setattr(runtime_module, "load_config", lambda: config)
+    monkeypatch.setattr(runtime_module, "OpenAI", lambda **_: object())
+    monkeypatch.setattr(runtime_module, "setup_logging", lambda *_, **_kw: None)
 
     def read(q):
         q.put("开始")
@@ -180,7 +180,7 @@ def test_cli_exit_stops_background_process(workspace, monkeypatch):
         ready.set()
 
     monkeypatch.setattr(cli, "input_reader", read)
-    monkeypatch.setattr(cli, "agent_loop", agent)
+    monkeypatch.setattr(runtime_module, "agent_loop", agent)
     cli.main()
     assert len(pids) == 1
     with pytest.raises(ProcessLookupError):
@@ -287,12 +287,12 @@ def test_tui_displays_notice_while_streaming_and_delivers_at_boundary(workspace,
                 app.query_one("#prompt-input", Input).value = "开始"
                 await pilot.press("enter")
                 await until(entered.is_set)
-                app._post_task_notification(TaskNotification("任务 #9 完成（退出码 0）\nmarker"))
+                app.runtime.post_notification(TaskNotification("任务 #9 完成（退出码 0）\nmarker"))
                 await until(lambda: any("#9" in str(card.render()) for card in app.query(
                     SystemNoticeCard
                 )))
                 assert app.is_busy and len(calls) == 1
-                assert "marker" not in str(app.history)
+                assert "marker" not in str(app.runtime.history)
                 app.query_one("#prompt-input", Input).value = "真正的用户插话"
                 await pilot.press("enter")
                 release.set()
@@ -305,12 +305,13 @@ def test_tui_displays_notice_while_streaming_and_delivers_at_boundary(workspace,
                 assert len(notices) == 1 and "marker" in notices[0]["content"]
                 assert "input_source" not in notices[0]
                 assert "真正的用户插话" not in notices[0]["content"]
-                assert {"role": "user", "content": "真正的用户插话"} in wire
+                assert wire[-1]["role"] == "user"
+                assert wire[-1]["content"].partition("] ")[2] == "真正的用户插话"
                 if tool_batch:
                     assert wire[wire.index(notices[0]) - 1]["type"] == "function_call_output"
                 assert sum(
                     item.get("input_source") == "task_notification"
-                    for item in load_history(app.session_path)
+                    for item in load_history(app.runtime.session_path)
                 ) == 1
             finally:
                 release.set()
@@ -333,19 +334,19 @@ def test_tui_real_idle_completion_and_wake_limit(workspace):
         async with app.run_test() as pilot:
             for n in range(1, 7):
                 assert f"#{n}" in tools.run_shell(
-                    "echo completed", background=True, jobs=app._jobs,
+                    "echo completed", background=True, jobs=app.runtime.jobs,
                 )
                 await until(lambda n=n: sum(
-                    item.get("input_source") == "task_notification" for item in app.history
+                    item.get("input_source") == "task_notification" for item in app.runtime.history
                 ) == n and not app.is_busy)
             assert len(calls) == 5
             assert "#6" in str(list(app.query(SystemNoticeCard))[-1].render())
-            assert "#6" in str(load_history(app.session_path)[-1])
+            assert "#6" in str(load_history(app.runtime.session_path)[-1])
             app.query_one("#prompt-input", Input).value = "继续"
             await pilot.press("enter")
             await until(lambda: len(calls) == 6 and not app.is_busy)
             assert "#6" in str(calls[-1]["input"])
-            tools.run_shell("echo again", background=True, jobs=app._jobs)
+            tools.run_shell("echo again", background=True, jobs=app.runtime.jobs)
             await until(lambda: len(calls) == 7 and not app.is_busy)
 
     asyncio.run(drive())
@@ -368,9 +369,9 @@ def test_tui_ctrl_c_keeps_background_and_exit_reaps_it(workspace):
             client=SimpleNamespace(responses=Client()), session_path=workspace / "session.jsonl",
         )
         async with app.run_test() as pilot:
-            tools.run_shell("echo PID=$$; exec sleep 30", background=True, jobs=app._jobs)
-            await until(lambda: "PID=" in app._jobs.output("1"))
-            pid = pid_from_output(app._jobs.output("1"))
+            tools.run_shell("echo PID=$$; exec sleep 30", background=True, jobs=app.runtime.jobs)
+            await until(lambda: "PID=" in app.runtime.jobs.output("1"))
+            pid = pid_from_output(app.runtime.jobs.output("1"))
             app.query_one("#prompt-input", Input).value = "开始"
             await pilot.press("enter")
             await until(running.is_set)
@@ -408,12 +409,12 @@ def test_user_can_chat_after_model_auto_backgrounds_a_command(workspace, monkeyp
             await pilot.press("enter")
             await until(lambda: len(calls) == 2 and not app.is_busy)
             assert "已转后台" in str(calls[1]["input"])
-            await until(lambda: "PID=" in app._jobs.output("#1"))
-            pid = pid_from_output(app._jobs.output("#1"))
+            await until(lambda: "PID=" in app.runtime.jobs.output("#1"))
+            pid = pid_from_output(app.runtime.jobs.output("#1"))
             inp.value = "另外，跟我打个招呼"
             await pilot.press("enter")
             await until(lambda: len(calls) == 3 and not app.is_busy)
-            assert app.history[-1]["content"][0]["text"] == "已回复"
+            assert app.runtime.history[-1]["content"][0]["text"] == "已回复"
             os.kill(pid, 0)
             assert all(
                 request["instructions"] == calls[0]["instructions"]
@@ -424,7 +425,7 @@ def test_user_can_chat_after_model_auto_backgrounds_a_command(workspace, monkeyp
             assert {"job_list", "job_output", "job_kill"} <= {
                 tool["name"] for tool in calls[0]["tools"]
             }
-            assert "已停止" in run_tool(call("job_kill", job_id="#1"), jobs=app._jobs)
+            assert "已停止" in run_tool(call("job_kill", job_id="#1"), jobs=app.runtime.jobs)
 
     asyncio.run(drive())
 
@@ -449,10 +450,10 @@ def test_force_quit_cleans_jobs_before_os_exit(workspace, monkeypatch):
         nonlocal pid
         app = PalBotApp(session_path=workspace / "session.jsonl")
         async with app.run_test():
-            tools.run_shell("echo PID=$$; exec sleep 30", background=True, jobs=app._jobs)
-            await until(lambda: "PID=" in app._jobs.output("#1"))
-            pid = pid_from_output(app._jobs.output("#1"))
-            app._turn_state = "running"
+            tools.run_shell("echo PID=$$; exec sleep 30", background=True, jobs=app.runtime.jobs)
+            await until(lambda: "PID=" in app.runtime.jobs.output("#1"))
+            pid = pid_from_output(app.runtime.jobs.output("#1"))
+            app.runtime._control = TurnControl()
             app._force_quit()
             await until(forced.is_set)
 

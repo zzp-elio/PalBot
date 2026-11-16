@@ -229,7 +229,9 @@ def test_templates_keep_settings_and_credentials_separate():
     with (root / "config.example.toml").open("rb") as stream:
         config = tomllib.load(stream)
     assert set(config) == {"model", "base_url"}
-    assert set(dotenv_values(root / ".env.example")) == {"PALBOT_API_KEY"}
+    dotenv = dotenv_values(root / ".env.example")
+    assert set(dotenv) == {"PALBOT_API_KEY", "TELEGRAM_BOT_TOKEN", "OWNER_ID"}
+    assert dotenv["TELEGRAM_BOT_TOKEN"] == dotenv["OWNER_ID"] == ""
 
 
 def test_stt_settings_override_defaults(tmp_path, monkeypatch):

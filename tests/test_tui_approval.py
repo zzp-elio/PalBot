@@ -26,6 +26,7 @@ from palbot.tools import (
     set_workspace,
 )
 from palbot.tui import ApprovalModal, PalBotApp
+from palbot.turn_control import TurnControl
 
 
 class _ShellClient:
@@ -143,7 +144,8 @@ def test_quoted_dangerous_command_prompts_in_tui_and_can_be_denied(tmp_path):
                 await asyncio.sleep(0.01)
             assert client.calls == 2 and not app.is_busy and sample.exists()
             output = next(
-                item["output"] for item in app.history if item.get("type") == "function_call_output"
+                item["output"] for item in app.runtime.history
+                if item.get("type") == "function_call_output"
             )
             assert "用户拒绝" in output
 
@@ -190,12 +192,14 @@ def test_tui_remembers_only_exact_command_in_current_session(tmp_path, monkeypat
                 await wait_until(lambda: client.calls == 2 and not app.is_busy)
 
                 repeated = _ShellClient(command)
-                app.client = repeated
+                app.runtime.client = repeated
                 await send()
                 await wait_until(lambda: repeated.calls == 2 and not app.is_busy)
-                assert sum(payload in str(item.get("output", "")) for item in app.history) == 2
+                assert sum(
+                    payload in str(item.get("output", "")) for item in app.runtime.history
+                ) == 2
 
-                app.client = _ShellClient("printf second")
+                app.runtime.client = _ShellClient("printf second")
                 await send()
                 await wait_until(lambda: isinstance(app.screen, ApprovalModal))
                 assert app.screen.command == "printf second"
@@ -222,9 +226,10 @@ def test_app_request_tool_approval_thread_sync(monkeypatch):
             callback("once")
 
     monkeypatch.setattr(app, "push_screen", mock_push_screen_allow)
-    monkeypatch.setattr(app, "call_from_thread", lambda fn: fn())
+    monkeypatch.setattr(app, "post_message", lambda msg: msg.callback(*msg.args) or True)
+    monkeypatch.setattr(app, "pop_screen", lambda: None)
 
-    res = app._request_tool_approval(request)
+    res = app._request_tool_approval(request, TurnControl())
     assert res == "once" and not memory.is_command_allowed(request.resource)
 
     # 界面只返回选择，不自行修改记忆。
@@ -233,7 +238,7 @@ def test_app_request_tool_approval_thread_sync(monkeypatch):
             callback("session")
 
     monkeypatch.setattr(app, "push_screen", mock_push_screen_remember)
-    res = app._request_tool_approval(request)
+    res = app._request_tool_approval(request, TurnControl())
     assert res == "session" and not memory.is_command_allowed(request.resource)
 
     # 模拟 push_screen：用户选择 deny
@@ -242,7 +247,7 @@ def test_app_request_tool_approval_thread_sync(monkeypatch):
             callback("reject")
 
     monkeypatch.setattr(app, "push_screen", mock_push_screen_deny)
-    res = app._request_tool_approval(request)
+    res = app._request_tool_approval(request, TurnControl())
     assert res == "reject"
 
 
@@ -349,12 +354,16 @@ def test_ctrl_c_during_approval_closes_dialog_without_running_tool(tmp_path):
             assert not app.is_busy
             assert not isinstance(app.screen, ApprovalModal)
             assert not (tmp_path / "never-written.txt").exists()
-            outputs = [item for item in app.history if item.get("type") == "function_call_output"]
-            assert outputs == [{
+            outputs = [
+                item for item in app.runtime.history if item.get("type") == "function_call_output"
+            ]
+            (output,) = outputs
+            assert output == {
                 "type": "function_call_output",
                 "call_id": "write-1",
                 "output": "用户中断，该工具未执行",
-            }]
+                "recorded_at": output["recorded_at"],
+            }
             assert client.calls == 1
 
     try:

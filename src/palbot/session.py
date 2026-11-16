@@ -10,6 +10,16 @@ from palbot.logs import event
 logger = logging.getLogger(__name__)
 
 
+def parse_recorded_at(value: object) -> datetime | None:
+    """解析会话信封里的 ISO 时间。"""
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
 def repair_unpaired_calls(
     history: list[dict], output: str = "程序异常退出，工具结果缺失"
 ) -> list[dict]:
@@ -42,17 +52,19 @@ def append_items(path: Path, items: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
         for item in items:
+            ts = datetime.now().astimezone().isoformat()
             entry = {
                 "type": "item",
-                "ts": datetime.now().astimezone().isoformat(),
-                "item": item,
+                "ts": ts,
+                "item": {key: value for key, value in item.items() if key != "recorded_at"},
             }
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            item["recorded_at"] = ts
         f.flush()
 
 
 def load_history(path: Path) -> list[dict]:
-    """从 JSONL 读取历史记录，跳过坏行与非 item 行，并修复未配对工具调用。"""
+    """从 JSONL 读入新旧历史项，恢复记录时间并修复未配对工具调用。"""
     if not path.exists():
         event(logger, "session.repair", repaired_count=0)
         return []
@@ -65,8 +77,24 @@ def load_history(path: Path) -> list[dict]:
             entry = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(entry, dict) and entry.get("type") == "item" and "item" in entry:
-            history.append(entry["item"])
+        if not isinstance(entry, dict):
+            continue
+        entry_type = entry.get("type")
+        if entry_type == "item":
+            item = entry.get("item")
+            ts = entry.get("ts")
+        elif "role" in entry or entry_type in (
+            "message", "input_audio", "audio", "reasoning", "reasoning_stale",
+            "function_call", "function_call_output",
+        ):
+            item, ts = entry, None
+        else:
+            continue
+        if isinstance(item, dict):
+            item.pop("recorded_at", None)
+            if parse_recorded_at(ts) is not None:
+                item["recorded_at"] = ts
+            history.append(item)
     repaired = repair_unpaired_calls(history)
     if repaired:
         append_items(path, repaired)

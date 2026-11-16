@@ -11,14 +11,14 @@
 
 from __future__ import annotations
 
-import hashlib
+import json
 import logging
 import os
-import queue
 import shlex
 import sys
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,7 +29,7 @@ from openai import OpenAI
 from rich.console import Group
 from rich.markdown import Markdown
 from rich.text import Text
-from textual import events, on, work
+from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -37,48 +37,29 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import Button, Input, Label, Static
-from textual.worker import Worker, WorkerState
 
-from palbot.agent import RequestHistory, StreamIncompleteError, agent_loop
-from palbot.config import available_dotenv_names, load_config, load_environment
-from palbot.input import QueuedInput, drain_queue_steer, drain_queued_inputs, merge_queued_inputs
-from palbot.jobs import ShellJobs, TaskInbox, TaskNotification
-from palbot.logs import app_logging, setup_logging
+from palbot.config import available_dotenv_names
+from palbot.jobs import TaskNotification
 from palbot.logs import event as log_event
 from palbot.media import (
-    DEFAULT_MEDIA_DIR,
     SUPPORTED_AUDIO_EXTS,
     SUPPORTED_MEDIA_EXTS,
-    create_multimodal_message,
 )
-from palbot.output import clean_tool_results, prepare_tmp_dir
-from palbot.session import append_items, load_history
-from palbot.skills import prepare_skills
+from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView, open_runtime
 from palbot.stream import REFUSAL_PREFIX
-from palbot.stt import Transcriber, prepare_transcriber
-from palbot.turn_control import TurnControl, TurnInterrupted
-
-try:
-    from palbot.tools import (
-        ApprovalDecision,
-        ApprovalRequest,
-        approval_session_description,
-        get_permission_mode,
-        is_sandbox_terminal_enabled,
-        set_approval_handler,
-        set_permission_mode,
-        set_sandbox_terminal,
-        set_workspace,
-    )
-except ImportError:  # pragma: no cover
-    ApprovalRequest = None
-    approval_session_description = None
-    get_permission_mode = None
-    is_sandbox_terminal_enabled = None
-    set_approval_handler = None
-    set_permission_mode = None
-    set_sandbox_terminal = None
-    set_workspace = None
+from palbot.stt import Transcriber
+from palbot.tools import (
+    MESSAGE_DELIVERED,
+    SEND_USER_MESSAGE,
+    ApprovalDecision,
+    ApprovalRequest,
+    approval_session_description,
+    get_permission_mode,
+    is_sandbox_terminal_enabled,
+    redact_shell_output,
+    wait_for_message_delivery,
+)
+from palbot.turn_control import TurnControl
 
 logger = logging.getLogger(__name__)
 
@@ -642,10 +623,24 @@ class ApprovalModal(ModalScreen[str]):
         self.app.action_interrupt_or_quit()
 
 
-class TaskFinished(Message):
-    def __init__(self, notice: TaskNotification) -> None:
+def _user_message_text(arguments: object) -> str:
+    if not isinstance(arguments, str):
+        return ""
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        return ""
+    text = args.get("text") if isinstance(args, dict) else None
+    return text if isinstance(text, str) and text.strip() else ""
+
+
+class TurnUpdate(Message):
+    """将本入口的展示回调排进 Textual 消息队列。"""
+
+    def __init__(self, callback: Callable, args: tuple) -> None:
         super().__init__()
-        self.notice = notice
+        self.callback = callback
+        self.args = args
 
 
 _RECORDING_LIMIT_SECONDS = 180
@@ -746,92 +741,111 @@ class PalBotApp(App):
         sandbox_read_paths: tuple[str, ...] = (),
         skill_warnings: list[str] | None = None,
         transcriber: Transcriber | None = None,
+        *,
+        runtime: Runtime | None = None,
+        telegram_notice: str | None = None,
+        start_telegram: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
-        self.client = client
-        self.model = model
-        self.history: list[dict[str, Any]] = history if history is not None else []
-        self.session_path = session_path or Path("~/.palbot/main.jsonl").expanduser()
-        self.cache_key = cache_key
-        self.dotenv_data = dict(dotenv_data or {})
-        self.sandbox_read_paths = sandbox_read_paths
-        self.skill_warnings = skill_warnings or []
-        self.transcriber = transcriber
+        self.runtime = runtime or Runtime(
+            client, model, session_path or Path.home() / ".palbot" / "main.jsonl",
+            history if history is not None else [],
+            cache_key=cache_key, dotenv_data=dotenv_data, sandbox_read_paths=sandbox_read_paths,
+            skill_warnings=skill_warnings, transcriber=transcriber,
+        )
+        self._owns_runtime = runtime is None
+        self.telegram_notice = telegram_notice
+        self.start_telegram = start_telegram
         self._dictation: _Dictation | None = None
         self._microphone_error: str | None = None
-        self.request_history = RequestHistory()
-
-        self.input_queue: queue.Queue[QueuedInput | str | None] = queue.Queue()
-        self._task_inbox = TaskInbox()
-        self._jobs = ShellJobs(self._post_task_notification)
-        self._turn_state = "idle"
-        self._turn_control: TurnControl | None = None
-        self._turn_worker: Worker | None = None
-        self._exit_after_turn = False
         self._force_exit_scheduled = False
         self._current_assistant_card: AssistantMessageCard | None = None
+        self._message_calls: set[str] = set()
         self._current_reasoning_card: ReasoningCard | None = None
         self._last_cached_tokens: int | None = None
         self._last_total_tokens: int | None = None
         self.pending_attachments: list[Path] = []
         self._handling_input_change: bool = False
+        self.turn_view = TurnView(
+            user_item=self._post_turn_update(self._mount_user_item),
+            item=self._post_turn_update(self._mount_turn_item),
+            started=self._post_turn_update(self._refresh_default_status),
+            finished=self._post_turn_update(self._on_turn_completed),
+            notice=self._post_turn_update(self._mount_notice),
+            notification=self._post_turn_update(self._show_task_notification),
+            text=self._post_turn_update(self._handle_text_done),
+            delta=self._post_turn_update(self._handle_text_delta),
+            reasoning_delta=self._post_turn_update(self._handle_reasoning_delta),
+            reasoning_done=self._post_turn_update(self._handle_reasoning_done),
+            usage=self._post_turn_update(self._handle_usage),
+            approval=self._request_tool_approval,
+            deliver_message=self._deliver_user_message,
+        )
 
-        if set_approval_handler is not None:
-            set_approval_handler(self._request_tool_approval)
+    def _post_turn_update(self, callback: Callable) -> Callable:
+        def post(*args: object) -> None:
+            self.post_message(TurnUpdate(callback, args))
+        return post
+
+    @on(TurnUpdate)
+    def _apply_turn_update(self, update: TurnUpdate) -> None:
+        update.callback(*update.args)
 
     def on_unmount(self) -> None:
         self._discard_dictation()
-        self._jobs.close()
-        if set_approval_handler is not None:
-            set_approval_handler(None)
+        self.runtime.stop()
+        if self._owns_runtime:
+            self.runtime.close()
 
     @property
     def is_busy(self) -> bool:
-        return self._turn_state != "idle"
+        return self.runtime.busy
 
-    def _request_tool_approval(self, request: ApprovalRequest) -> ApprovalDecision:
-        """跨线程安全审批请求。由 worker 线程同步调用，阻塞等待 UI 用户响应。"""
-        event = threading.Event()
-        result_holder: dict[str, str] = {"action": "reject"}
-        control = self._turn_control
+    def _request_tool_approval(
+        self, request: ApprovalRequest, control: TurnControl,
+    ) -> ApprovalDecision:
+        """由回合线程等待 TUI 审批，界面关闭或超时时拒绝。"""
+        done = threading.Event()
+        abandoned = threading.Event()
+        choice: ApprovalDecision = "reject"
         modal = ApprovalModal(request)
 
-        def on_dismiss(action: str | None) -> None:
-            result_holder["action"] = action or "reject"
-            event.set()
+        def on_dismiss(action: ApprovalDecision | None) -> None:
+            nonlocal choice
+            choice = action or "reject"
+            done.set()
 
         def show_modal() -> None:
-            if control is not None and control.cancelled:
-                event.set()
-            else:
+            if not abandoned.is_set() and not control.cancelled:
                 self.push_screen(modal, on_dismiss)
 
         def close_modal() -> None:
             if self.screen is modal:
                 self.pop_screen()
 
-        self.call_from_thread(show_modal)
-        if control is None:
-            event.wait()
-        elif not control.wait(event):
-            self.call_from_thread(close_modal)
-            raise TurnInterrupted()
-
-        action = result_holder["action"]
-        if action == "once":
-            return "once"
-        if action == "session":
-            return "session"
-        return "reject"
+        # 消息入队后即可等待，避免界面退出时卡在同步 UI 调用。
+        if not self.post_message(TurnUpdate(show_modal, ())):
+            return "reject"
+        try:
+            deadline = time.monotonic() + APPROVAL_TIMEOUT
+            while not control.cancelled and time.monotonic() < deadline:
+                if done.wait(0.1):
+                    return choice
+            control.raise_if_cancelled()
+            return "reject"
+        finally:
+            abandoned.set()
+            if not done.is_set():
+                self.post_message(TurnUpdate(close_modal, ()))
 
     def _status_mode_tag(self) -> str:
-        mode = get_permission_mode() if get_permission_mode is not None else "default"
-        is_sb = bool(is_sandbox_terminal_enabled and is_sandbox_terminal_enabled())
+        mode = get_permission_mode()
+        is_sb = is_sandbox_terminal_enabled()
         sb = "沙箱:开" if is_sb else "沙箱:关"
         return f"[{mode} · {sb}]"
 
     def _refresh_default_status(self) -> None:
-        if self._turn_state == "stopping":
+        if self.runtime.stopping:
             self._update_status_bar("[bold yellow]● 正在停止...[/bold yellow]")
             return
         if self.is_busy:
@@ -855,9 +869,12 @@ class PalBotApp(App):
                         "你的常驻 AI 伙伴\n"
                         "[#52525b]◢███[/][#38bdf8]███▄[/]  "
                     ),
-                    (f"{self.model} · 随时待命\n", "dim"),
+                    (f"{self.runtime.model} · 随时待命\n", "dim"),
                     Text.from_markup("[#38bdf8]█[bold black] ● ● [/bold black]█[/]   "),
-                    (f"{self.session_path} · {len(self.history)} 条上下文", "dim"),
+                    (
+                        f"{self.runtime.session_path} · {len(self.runtime.snapshot())} 条上下文",
+                        "dim",
+                    ),
                 ),
                 id="header-title",
             )
@@ -890,19 +907,32 @@ class PalBotApp(App):
             )
 
     async def on_mount(self) -> None:
-        """应用挂载后自举加载已有历史记录，并聚焦底部输入框。"""
+        """应用挂载后加载主会话，并聚焦输入框。"""
+        await self._render_history(self.runtime.snapshot(), restore_input=True)
+        if self.telegram_notice:
+            self._mount_notice(self.telegram_notice)
+        self.query_one("#prompt-input", HistoryInput).focus()
+        self._refresh_default_status()
+        self.runtime.start(self.turn_view)
+        if self.start_telegram is not None:
+            self.start_telegram()
+
+    async def _render_history(self, history: list[dict], *, restore_input: bool = False) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         inp = self.query_one("#prompt-input", HistoryInput)
-
-        names = available_dotenv_names(self.dotenv_data)
+        names = available_dotenv_names(self.runtime.dotenv_data)
         if names:
             await scroll.mount(SystemNoticeCard(f"命令可使用的环境变量：{', '.join(names)}"))
-        if self.skill_warnings:
-            warnings = "\n".join(self.skill_warnings)
+        if self.runtime.skill_warnings:
+            warnings = "\n".join(self.runtime.skill_warnings)
             await scroll.mount(SystemNoticeCard(f"技能告警：\n{warnings}"))
 
-        for raw_entry in self.history:
+        message_calls: dict[str, object] = {}
+        shown_messages: set[str] = set()
+        for raw_entry in history:
             item = raw_entry.get("item", raw_entry) if isinstance(raw_entry, dict) else {}
+            if not isinstance(item, dict):
+                continue
             role = item.get("role")
             content = item.get("content")
             item_type = item.get("type")
@@ -913,7 +943,8 @@ class PalBotApp(App):
                 user_text = extract_text_content(content)
                 if user_text:
                     await scroll.mount(UserMessageCard(user_text))
-                    inp.record_history(user_text)
+                    if restore_input:
+                        inp.record_history(user_text)
             elif role == "assistant":
                 bot_text = extract_text_content(content)
                 if bot_text.strip():
@@ -930,19 +961,33 @@ class PalBotApp(App):
             elif item_type == "function_call":
                 name = item.get("name", "unknown")
                 args = item.get("arguments", "{}")
+                if name == SEND_USER_MESSAGE:
+                    call_id = item.get("call_id")
+                    if isinstance(call_id, str):
+                        message_calls[call_id] = args
+                    continue
                 await scroll.mount(ToolCallCard(name, args))
             elif item_type == "function_call_output":
                 output = item.get("output", "")
+                call_id = item.get("call_id")
+                if isinstance(call_id, str) and call_id in message_calls:
+                    if (
+                        call_id not in shown_messages and isinstance(output, str)
+                        and output.startswith(MESSAGE_DELIVERED)
+                        and (text := _user_message_text(message_calls[call_id]))
+                    ):
+                        shown_messages.add(call_id)
+                        await scroll.mount(self._completed_user_message(text))
+                    continue
                 await scroll.mount(ToolCallCard("结果回传", "", output))
 
         scroll.scroll_end(animate=False)
-        inp.focus()
-        self._refresh_default_status()
 
     def _dictation_unavailable(self) -> str | None:
         if self._microphone_error:
             return self._microphone_error
-        reason = self.transcriber.unavailable_reason() if self.transcriber else "provider_none"
+        transcriber = self.runtime.transcriber
+        reason = transcriber.unavailable_reason() if transcriber else "provider_none"
         return {
             "provider_none": "本地语音转写已关闭",
             "model_missing": "本地语音模型未安装，请重启 PalBot 下载",
@@ -959,7 +1004,7 @@ class PalBotApp(App):
             self._update_status_bar(Text(reason))
             return
         inp = self.query_one("#prompt-input", HistoryInput)
-        recording = _Dictation(inp.value, inp.cursor_position, self.session_path)
+        recording = _Dictation(inp.value, inp.cursor_position, self.runtime.session_path)
         self._dictation = recording
         inp.disabled = True
         self._show_dictation_phase("starting", "录音", disabled=True)
@@ -1027,13 +1072,13 @@ class PalBotApp(App):
         if not pcm:
             self._finish_dictation("没有录到声音")
             return
-        assert self.transcriber is not None
+        assert self.runtime.transcriber is not None
         try:
-            recording.transcription = self.transcriber.submit_dictation(pcm, rate)
+            recording.transcription = self.runtime.transcriber.submit_dictation(pcm, rate)
         except RuntimeError:
             self._finish_dictation("无法启动听写转写")
             return
-        recording.deadline = time.monotonic() + self.transcriber.timeout_s
+        recording.deadline = time.monotonic() + self.runtime.transcriber.timeout_s
         self._show_dictation_phase("transcribing", "转写中", disabled=True)
 
     def _poll_transcription(self, recording: _Dictation) -> None:
@@ -1084,7 +1129,7 @@ class PalBotApp(App):
         inp = self.query_one("#prompt-input", HistoryInput)
         inp.disabled = False
         inp.focus()
-        if self.session_path == recording.session_path and inp.value == recording.draft:
+        if self.runtime.session_path == recording.session_path and inp.value == recording.draft:
             # Focus 默认选中全文，等它处理完再恢复光标并插入。
             inp.call_after_refresh(self._insert_dictation, inp, recording, text)
         self._update_status_bar(Text(f"● {message}"))
@@ -1092,7 +1137,7 @@ class PalBotApp(App):
     def _insert_dictation(self, inp: HistoryInput, recording: _Dictation, text: str) -> None:
         if (
             self._dictation is None and not self._exit
-            and self.session_path == recording.session_path and inp.value == recording.draft
+            and self.runtime.session_path == recording.session_path and inp.value == recording.draft
         ):
             inp.cursor_position = recording.cursor
             if text:
@@ -1186,271 +1231,91 @@ class PalBotApp(App):
         # 退出命令快速响应
         if text in ("/exit", "/quit"):
             if self.is_busy:
-                self._exit_after_turn = True
+                self.runtime.finish_then(self._post_turn_update(self.exit))
                 await scroll.mount(SystemNoticeCard("本回合结束后退出。"))
             else:
                 self.exit()
             return
 
-        # 权限模式查看与切换命令
-        if text == "/mode":
-            mode = get_permission_mode() if get_permission_mode is not None else "default"
-            sb = (
-                "开启 (ON)"
-                if (is_sandbox_terminal_enabled and is_sandbox_terminal_enabled())
-                else "关闭 (OFF)"
-            )
-            notice = (
-                f"🛡️  [bold #38bdf8]权限与物理沙箱状态[/bold #38bdf8]\n"
-                f"· 当前审批模式: [bold yellow]{mode}[/bold yellow] "
-                f"(manual: 未授权操作需审批 | default: 敏感审批 | turbo: 全速放行)\n"
-                f"· 终端内核沙箱: [bold green]{sb}[/bold green] "
-                f"(macOS Seatbelt 物理隔离：仅当前工作区可写)\n\n"
-                f"快捷命令:\n"
-                f"· [bold]/turbo[/bold]    切换至全速模式\n"
-                f"· [bold]/default[/bold]  切换至默认安全模式\n"
-                f"· [bold]/manual[/bold]   切换至全量审批模式\n"
-                f"· [bold]/sandbox[/bold]  开启/关闭终端物理沙箱"
-            )
-            await scroll.mount(SystemNoticeCard(notice, markup=True))
-            scroll.scroll_end(animate=False)
+        if text == "/refresh":
+            self.runtime.mark_spoke(self.turn_view)
+            if self.is_busy:
+                self._mount_notice("请在本回合结束后刷新。")
+                return
+            history = self.runtime.snapshot()
+            await scroll.remove_children()
+            await self._render_history(history)
             self._refresh_default_status()
             return
 
-        if text.startswith("/mode "):
-            target_mode = text.split(maxsplit=1)[1].strip().lower()
-            if target_mode in ("manual", "default", "turbo"):
-                if set_permission_mode is not None:
-                    set_permission_mode(target_mode)
-                desc = {
-                    "turbo": "全速放行模式（所有命令自动执行，Safety Floor 保底）",
-                    "default": "默认安全模式（只读命令放行，变更及未知命令需审批）",
-                    "manual": "全量审批模式（本会话未授权的工具操作需人工审批）",
-                }[target_mode]
-                await scroll.mount(
-                    SystemNoticeCard(
-                        f"⚡ 已切换权限模式为 [bold yellow]{target_mode}[/bold yellow]：{desc}",
-                        markup=True,
-                    )
-                )
-            else:
-                await scroll.mount(
-                    SystemNoticeCard(
-                        f"⚠️ 未知模式: {target_mode}，可选: manual | default | turbo"
-                    )
-                )
-            scroll.scroll_end(animate=False)
+        if text and (notice := self.runtime.command(text, self.turn_view)) is not None:
+            self._mount_notice(notice)
             self._refresh_default_status()
             return
 
-        if text == "/turbo":
-            if set_permission_mode is not None:
-                set_permission_mode("turbo")
-            await scroll.mount(
-                SystemNoticeCard(
-                    "⚡ 已切换至 [bold yellow]Turbo[/bold yellow] 模式："
-                    "所有命令自动放行（Safety Floor 绝对底线保底）。",
-                    markup=True,
-                )
-            )
-            scroll.scroll_end(animate=False)
-            self._refresh_default_status()
-            return
-
-        if text == "/default":
-            if set_permission_mode is not None:
-                set_permission_mode("default")
-            await scroll.mount(
-                SystemNoticeCard(
-                    "🛡️ 已切换至 [bold yellow]Default[/bold yellow] 模式："
-                    "只读命令放行，变更与未知命令需人机审批。",
-                    markup=True,
-                )
-            )
-            scroll.scroll_end(animate=False)
-            self._refresh_default_status()
-            return
-
-        if text == "/manual":
-            if set_permission_mode is not None:
-                set_permission_mode("manual")
-            await scroll.mount(
-                SystemNoticeCard(
-                    "🔒 已切换至 [bold yellow]Manual[/bold yellow] 模式："
-                    "本会话未授权的工具操作需人工审批。",
-                    markup=True,
-                )
-            )
-            scroll.scroll_end(animate=False)
-            self._refresh_default_status()
-            return
-
-        # 终端物理沙箱控制命令
-        if text == "/sandbox" or text.startswith("/sandbox "):
-            parts = text.split(maxsplit=1)
-            current_sb = (
-                is_sandbox_terminal_enabled()
-                if is_sandbox_terminal_enabled is not None
-                else False
-            )
-            if len(parts) == 1:
-                new_state = not current_sb
-            else:
-                arg = parts[1].strip().lower()
-                new_state = arg in ("1", "true", "on", "yes", "enable", "open")
-
-            if set_sandbox_terminal is not None:
-                set_sandbox_terminal(new_state)
-
-            if new_state:
-                await scroll.mount(
-                    SystemNoticeCard(
-                        "📦 终端内核沙箱已 [bold green]开启 (ON)[/bold green]："
-                        "激活 macOS Seatbelt 物理写隔离，除工作区外全盘禁止写入。",
-                        markup=True,
-                    )
-                )
-            else:
-                await scroll.mount(
-                    SystemNoticeCard(
-                        "⚠️ 终端内核沙箱已 [bold red]关闭 (OFF)[/bold red]："
-                        "子进程将直接使用当前用户常规权限运行。",
-                        markup=True,
-                    )
-                )
-            scroll.scroll_end(animate=False)
-            self._refresh_default_status()
-            return
-
-        # 1. 若当前 Agent 处于忙碌状态：将输入送入插话队列，界面立即渲染插话反馈
-        if self.is_busy:
-            self._task_inbox.user_spoke()
-            self.input_queue.put(QueuedInput(text, attachments))
+        queued = self.runtime.submit(text, self.turn_view, attachments)
+        if queued:
             preview = " ".join([text, *(p.name for p in attachments)]).strip()
             await scroll.mount(InterjectionCard(preview))
             scroll.scroll_end(animate=True)
-            if self._turn_state == "stopping":
+            if self.runtime.stopping:
                 self._update_status_bar("[bold yellow]● 正在停止，消息已排队...[/bold yellow]")
             else:
                 self._update_status_bar(
                     "[bold #c084fc]⚡ 已捕获插话，将在本轮操作收尾处交由模型消化...[/bold #c084fc]"
                 )
-            return
+        else:
+            self._refresh_default_status()
 
-        # 2. 若当前处于空闲状态：开启新回合
-        try:
-            if attachments:
-                user_item = create_multimodal_message(text, attachments=attachments)
-            else:
-                user_item = create_multimodal_message(text)
-        except ValueError as e:
-            # 明确的多模态输入错误（如 macOS 悬浮预览受限、剪贴板无图等）
-            await scroll.mount(SystemNoticeCard(str(e)))
-            scroll.scroll_end(animate=True)
-            self._update_status_bar("[dim]● 输入有误 | 就绪[/dim]")
-            return
-        except Exception:
-            log_event(logger, "input.attachment_dropped", level=logging.WARNING,
-                      exc_info=True, stack_only=True, reason="assembly_error",
-                      count=len(attachments))
-            user_item = {"role": "user", "content": text}
-
-        self._save_pending_notifications()
-        self._task_inbox.user_spoke()
-        self._turn_state = "running"
-        self._turn_control = TurnControl()
-        self._current_assistant_card = None
-        self._current_reasoning_card = None
-        self.history.append(user_item)
-        append_items(self.session_path, [user_item])
-        display_text = extract_text_content(user_item["content"])
-        await scroll.mount(UserMessageCard(display_text))
+    def _mount_user_item(self, item: dict) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        scroll.mount(UserMessageCard(extract_text_content(item["content"])))
         scroll.scroll_end(animate=True)
 
-        self._refresh_default_status()
-        self._turn_worker = self.run_agent_turn_worker(self._turn_control)
+    def _mount_turn_item(self, item: dict) -> None:
+        if item.get("type") == "function_call":
+            if item.get("name") == SEND_USER_MESSAGE:
+                self._message_calls.add(item.get("call_id", ""))
+                return
+            self._mount_tool_call(item.get("name", ""), item.get("arguments", "{}"))
+        elif item.get("type") == "function_call_output":
+            call_id = item.get("call_id", "")
+            if call_id in self._message_calls:
+                self._message_calls.discard(call_id)
+                return
+            self._mount_tool_result(item.get("output", ""))
 
-    @work(thread=True)
-    def run_agent_turn_worker(self, control: TurnControl) -> None:
-        """后台线程 Worker：安全驱动 Agent Loop 并将流式事件通过调度器推向 UI。"""
-        if self.client is None:
-            self.call_from_thread(
-                self._mount_notice,
-                "API 客户端未初始化，无法发起网络请求。",
-            )
-            return
+    def _completed_user_message(self, text: str) -> AssistantMessageCard:
+        card = AssistantMessageCard()
+        card.mark_completed(redact_shell_output(text, self.runtime.dotenv_data))
+        return card
 
-        def save_callback(item: dict[str, Any]) -> None:
-            append_items(self.session_path, [item])
-            if item.get("type") == "function_call":
-                self.call_from_thread(
-                    self._mount_tool_call,
-                    item.get("name", ""),
-                    item.get("arguments", "{}"),
-                )
-            elif item.get("type") == "function_call_output":
-                self.call_from_thread(
-                    self._mount_tool_result,
-                    item.get("output", ""),
-                )
+    def _deliver_user_message(self, text: str, control: TurnControl | None) -> bool:
+        confirmation: Future[bool] = Future()
 
-        def on_reasoning_delta(delta: str) -> None:
-            self.call_from_thread(self._handle_reasoning_delta, delta)
+        async def mount() -> None:
+            if confirmation.cancelled() or (control is not None and control.cancelled):
+                confirmation.cancel()
+                return
+            try:
+                if self._current_assistant_card is not None:
+                    self._current_assistant_card.mark_completed()
+                    self._current_assistant_card = None
+                card = self._completed_user_message(text)
+                await self.query_one("#chat-scroll", VerticalScroll).mount(card)
+                self._stick_to_bottom()
+            except Exception as exc:
+                if confirmation.set_running_or_notify_cancel():
+                    confirmation.set_exception(exc)
+                return
+            if confirmation.set_running_or_notify_cancel():
+                confirmation.set_result(True)
+            else:
+                await card.remove()
 
-        def on_reasoning_done() -> None:
-            self.call_from_thread(self._handle_reasoning_done)
-
-        def on_delta(delta: str) -> None:
-            self.call_from_thread(self._handle_text_delta, delta)
-
-        def on_text(text: str, phase: str | None) -> None:
-            self.call_from_thread(self._handle_text_done, text, phase)
-
-        def on_usage(cached: int, total: int) -> None:
-            self.call_from_thread(self._handle_usage, cached, total)
-
-        def drain_steer() -> list[QueuedInput]:
-            msgs, _ = drain_queue_steer(self.input_queue)
-            return msgs
-
-        try:
-            agent_loop(
-                self.client,
-                self.model,
-                self.history,
-                save_callback,
-                on_text,
-                on_delta,
-                cache_key=self.cache_key,
-                drain_steer=drain_steer,
-                on_reasoning_delta=on_reasoning_delta,
-                on_reasoning_done=on_reasoning_done,
-                on_usage=on_usage,
-                control=control,
-                dotenv_data=self.dotenv_data,
-                sandbox_read_paths=self.sandbox_read_paths,
-                session_path=self.session_path,
-                request_history=self.request_history,
-                jobs=self._jobs,
-                transcriber=self.transcriber,
-                drain_notifications=self._task_inbox.drain,
-            )
-        except TurnInterrupted:
-            self.call_from_thread(self._mount_notice, "已中断本回合。")
-        except StreamIncompleteError as e:
-            self.call_from_thread(self._mount_notice, str(e))
-        except Exception as e:
-            self.call_from_thread(self._mount_notice, f"请求异常：{type(e).__name__}: {e}")
-
-    @on(Worker.StateChanged)
-    def _handle_turn_worker_state(self, event: Worker.StateChanged) -> None:
-        if event.worker is not self._turn_worker:
-            return
-        if event.state in (WorkerState.SUCCESS, WorkerState.ERROR):
-            self._turn_worker = None
-            self._turn_control = None
-            self._turn_state = "idle"
-            self._on_turn_completed()
+        if not self.post_message(events.Callback(mount)):
+            return False
+        return wait_for_message_delivery(confirmation, control)
 
     # --- UI 线程更新调度器 ---
 
@@ -1513,34 +1378,8 @@ class PalBotApp(App):
         scroll.mount(SystemNoticeCard(notice))
         self._stick_to_bottom()
 
-    def _post_task_notification(self, notice: TaskNotification) -> None:
-        self._task_inbox.put(notice)
-        self.post_message(TaskFinished(notice))
-
-    @on(TaskFinished)
-    def _handle_task_finished(self, event: TaskFinished) -> None:
-        self._mount_notice(event.notice.text)
-        if not self.is_busy and not self._exit_after_turn:
-            self._consume_pending_notifications()
-
-    def _save_pending_notifications(self) -> bool:
-        notices = self._task_inbox.drain()
-        for notice in notices:
-            item = notice.history_item()
-            self.history.append(item)
-            append_items(self.session_path, [item])
-        return bool(notices)
-
-    def _consume_pending_notifications(self) -> None:
-        if (
-            self._save_pending_notifications()
-            and self.client is not None
-            and self._task_inbox.allow_wake()
-        ):
-            self._turn_state = "running"
-            self._turn_control = TurnControl()
-            self._refresh_default_status()
-            self._turn_worker = self.run_agent_turn_worker(self._turn_control)
+    def _show_task_notification(self, notice: TaskNotification) -> None:
+        self._mount_notice(notice.text)
 
     def _handle_usage(self, cached: int, total: int) -> None:
         self._last_cached_tokens = cached
@@ -1579,69 +1418,25 @@ class PalBotApp(App):
         if self._current_reasoning_card is not None:
             self._current_reasoning_card.mark_completed()
             self._current_reasoning_card = None
-        if self._exit_after_turn:
-            self.exit()
-            return
-        # 检查队列中是否有尚未消化的遗留输入
-        queued_inputs, _ = drain_queued_inputs(self.input_queue)
-        if queued_inputs:
-            combined = merge_queued_inputs(queued_inputs)
-            scroll = self.query_one("#chat-scroll", VerticalScroll)
-            try:
-                user_item = create_multimodal_message(
-                    combined.text, attachments=combined.attachments,
-                )
-            except ValueError as e:
-                scroll.mount(SystemNoticeCard(str(e)))
-                self._update_status_bar("[dim]● 排队指令有误 | 就绪[/dim]")
-                self._consume_pending_notifications()
-                return
-            except Exception:
-                log_event(logger, "input.attachment_dropped", level=logging.WARNING,
-                          exc_info=True, stack_only=True, reason="queued_assembly_error")
-                if not combined.text:
-                    self._refresh_default_status()
-                    self._consume_pending_notifications()
-                    return
-                user_item = {"role": "user", "content": combined.text}
-            self._save_pending_notifications()
-            self.history.append(user_item)
-            append_items(self.session_path, [user_item])
-            display_text = extract_text_content(user_item["content"])
-            scroll.mount(UserMessageCard(display_text))
-            self._turn_state = "running"
-            self._turn_control = TurnControl()
-            self._update_status_bar("[bold #38bdf8]● 正在执行排队的后续指令...[/bold #38bdf8]")
-            self._turn_worker = self.run_agent_turn_worker(self._turn_control)
+        if self.is_busy or self._last_total_tokens is None or self._last_cached_tokens is None:
+            self._refresh_default_status()
         else:
-            self._consume_pending_notifications()
-            if self.is_busy:
-                return
-            if self._last_total_tokens is not None and self._last_cached_tokens is not None:
-                pct = (
-                    f"{(self._last_cached_tokens / self._last_total_tokens * 100):.1f}%"
-                    if self._last_total_tokens > 0
-                    else "0.0%"
-                )
-                tag = self._status_mode_tag()
-                status_text = (
-                    f"[dim]● 就绪 | {tag} | "
-                    f"缓存: {self._last_cached_tokens}/{self._last_total_tokens} tokens ({pct}) | "
-                    f"Enter 发送 · ↑/↓ 历史 · Ctrl+C 中断[/dim]"
-                )
-                self._update_status_bar(status_text)
-            else:
-                self._refresh_default_status()
+            pct = (
+                self._last_cached_tokens / self._last_total_tokens * 100
+                if self._last_total_tokens > 0 else 0.0
+            )
+            self._update_status_bar(
+                f"[dim]● 就绪 | {self._status_mode_tag()} | "
+                f"缓存: {self._last_cached_tokens}/{self._last_total_tokens} tokens ({pct:.1f}%) | "
+                "Enter 发送 · ↑/↓ 历史 · Ctrl+C 中断[/dim]"
+            )
 
     def action_interrupt_or_quit(self) -> None:
-        """Ctrl+C 处理器：忙碌时中断回合，空闲时提示或退出。"""
-        if self._turn_state == "idle":
+        """Ctrl+C 忙碌时中断本回合，空闲时退出。"""
+        if not self.is_busy:
             self.exit()
-        elif self._turn_state == "running":
-            self._turn_state = "stopping"
-            self._update_status_bar("[bold yellow]● 正在停止...[/bold yellow]")
-            if self._turn_control is not None:
-                self._turn_control.cancel()
+        elif self.runtime.cancel():
+            self._refresh_default_status()
 
     def action_quit_app(self) -> None:
         """Ctrl+Q 请求停止后退出，约三秒后强制退出。"""
@@ -1650,7 +1445,7 @@ class PalBotApp(App):
         if not self.is_busy:
             self.exit()
             return
-        self._exit_after_turn = True
+        self.runtime.finish_then(self._post_turn_update(self.exit))
         self.action_interrupt_or_quit()
         if not self._force_exit_scheduled:
             self._force_exit_scheduled = True
@@ -1658,7 +1453,7 @@ class PalBotApp(App):
 
     def _force_quit(self) -> None:
         """先让界面恢复终端；阻塞线程未退出时再结束进程。"""
-        self._jobs.close()
+        self.runtime.jobs.close()
         self.exit()
         if self.is_busy:
             watchdog = threading.Timer(0.25, os._exit, args=(0,))
@@ -1667,40 +1462,19 @@ class PalBotApp(App):
 
 
 def main() -> None:
-    """TUI 主入口。"""
-    dotenv_data = load_environment()
-    config = load_config()
-    clean_tool_results(config.workspace_dir)
-    setup_logging(dotenv_data, level=config.log_level)
-    prepare_tmp_dir(config.workspace_dir)
-    skill_warnings = prepare_skills(config.builtin_skills)
-    transcriber = prepare_transcriber(config, DEFAULT_MEDIA_DIR)
-    if set_workspace is not None:
-        set_workspace(config.workspace_dir)
-    if set_permission_mode is not None:
-        set_permission_mode(config.permission_mode)
-    if set_sandbox_terminal is not None:
-        set_sandbox_terminal(config.sandbox_terminal)
-    client = OpenAI(api_key=config.api_key, base_url=config.base_url)
+    """在一个 Runtime 内运行 TUI 和已配置的 Telegram 长轮询。"""
+    from palbot.telegram import open_telegram
 
-    session_path = config.session_path
-    cache_key = "palbot-" + hashlib.sha256(str(session_path).encode("utf-8")).hexdigest()[:12]
-    history = load_history(session_path)
+    with open_runtime("tui") as runtime:
+        def report(notice: str) -> None:
+            app.turn_view.notice(notice)
 
-    app = PalBotApp(
-        client=client,
-        model=config.model,
-        history=history,
-        session_path=session_path,
-        cache_key=cache_key,
-        dotenv_data=dotenv_data,
-        sandbox_read_paths=config.sandbox_read_paths,
-        skill_warnings=skill_warnings,
-        transcriber=transcriber,
-    )
-    with app._jobs, app_logging(logger, "tui", config, session_path, len(history)):
-        app.run()
-
+        with open_telegram(runtime, report) as (telegram, notice):
+            app = PalBotApp(
+                runtime=runtime, telegram_notice=notice,
+                start_telegram=telegram.start if telegram is not None else None,
+            )
+            app.run()
 
 if __name__ == "__main__":
     main()

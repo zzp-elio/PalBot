@@ -396,3 +396,10 @@ def append_entry(path: Path, entry: dict) -> None:
 ## 12. 一句话结论
 
 单窗口秘书 = **一个只追加的 `main.jsonl`（完整真相）+ 内存里由「最后一次 reset/compaction」投影出的 working context（模型所见）**；`/clear` 只打 reset 边界；压缩以后同样只追加，不改写历史。这和 OpenClaw main session、Jeeves marker、Pi/Claude compaction boundary 同一家族，又保持 PalBot 现在「几十行 Python」的体量。
+
+## 13. 模型可见的用户消息时间（2026-11-15）
+
+- **Hermes Agent**，本机源码 commit `1fcc57e6d23052e46265efc30b57c7e9a971e08b`。`_hmwa_apply_message_timestamp` 分别返回用于 Agent 的 `message_text`、干净的 `persist_user_message` 和独立的 `persist_user_timestamp`。回放时 `_build_gateway_agent_history` 从 `msg.get("timestamp")` 取时间，按开关渲染。开关默认关闭，括号前缀包含星期、秒和时区缩写。[入站处理](https://github.com/NousResearch/hermes-agent/blob/1fcc57e6d23052e46265efc30b57c7e9a971e08b/gateway/run_turn_prepare.py#L600-L629) [历史回放](https://github.com/NousResearch/hermes-agent/blob/1fcc57e6d23052e46265efc30b57c7e9a971e08b/gateway/run.py#L1282-L1298) [默认开关](https://github.com/NousResearch/hermes-agent/blob/1fcc57e6d23052e46265efc30b57c7e9a971e08b/gateway/run.py#L1219-L1230) [前缀格式](https://github.com/NousResearch/hermes-agent/blob/1fcc57e6d23052e46265efc30b57c7e9a971e08b/gateway/message_timestamps.py#L103-L137)
+- **OpenClaw**，本机源码 commit `f77032845236b5f6093c81b12be9bc4bbf69c3da`。`buildTemporalContextText` 从 `Date.now()` 构造 `Current date`，并写入 `Time zone`。Telegram 把 `msg.date * 1000` 得到的 `messageTimestamp` 交给 `formatInboundEnvelope`。[运行时日期](https://github.com/openclaw/openclaw/blob/f77032845236b5f6093c81b12be9bc4bbf69c3da/src/agents/date-time.ts#L65-L77) [Telegram 时间来源](https://github.com/openclaw/openclaw/blob/f77032845236b5f6093c81b12be9bc4bbf69c3da/extensions/telegram/src/bot-message-context.session.ts#L201) [入站信封](https://github.com/openclaw/openclaw/blob/f77032845236b5f6093c81b12be9bc4bbf69c3da/extensions/telegram/src/bot-message-context.session.ts#L409-L422)
+
+对 PalBot 的适用范围见[决定 026](../decisions/026-用户消息记录时间前缀.md)。Hermes 的回放说明已有时间元数据可以在请求边界渲染。PalBot 使用信封 `ts` 作为记录时间，精确到分钟并保留原始 UTC 偏移。OpenClaw 的运行时日期和 Telegram 平台时间是另外两种时间来源。以上为固定版本的静态源码核对，实际对话中模型如何使用时间仍需人工试聊。

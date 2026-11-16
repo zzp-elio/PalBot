@@ -20,13 +20,28 @@ from palbot.output import TMP_DIR, deliver_tool_output, result_retention_days
 from palbot.skills import default_skills_dir, format_skills_catalog, load_skills
 from palbot.stream import TurnAssembler
 from palbot.stt import Transcriber
-from palbot.tools import JOB_TOOLS, TOOL_HANDLERS, TOOLS, get_workspace, redact_shell_output
+from palbot.tools import (
+    JOB_TOOLS,
+    SEND_USER_FILE,
+    SEND_USER_MESSAGE,
+    TOOL_HANDLERS,
+    TOOLS,
+    FileDelivery,
+    MessageDelivery,
+    get_workspace,
+    redact_shell_output,
+)
 from palbot.turn_control import TurnControl, TurnInterrupted
 from palbot.wire import build_input, make_stale_marker
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_PROMPT = "你是 PalBot，一个在本地运行的个人秘书。回答简洁，必要时使用工具。"
+SYSTEM_PROMPT = (
+    "你是 PalBot，一个在本地运行的个人秘书。回答简洁，必要时使用工具。\n"
+    "用户消息前的时间戳仅用于理解先后、间隔和相对日期；与问题无关时不要主动提及，"
+    "不要仅凭消息间隔推测用户状态。它表示该条消息的记录时间，并非持续更新的当前时钟；"
+    "需要精确当前时间用现有终端工具查询。"
+)
 MAX_ROUNDS = 50  # 防止模型无限调工具
 
 
@@ -160,6 +175,8 @@ def run_tool(
     dotenv_data: Mapping[str, str | None] | None = None,
     sandbox_read_paths: tuple[str, ...] = (),
     session_path: Path | None = None,
+    deliver_message: MessageDelivery | None = None,
+    deliver_file: FileDelivery | None = None,
 ) -> Any:
     """执行一个 function_call；任何错误都变成文本交还给模型，让它自己调整。"""
     with tool_context(getattr(item, "call_id", "")):
@@ -172,7 +189,7 @@ def run_tool(
         try:
             args = json.loads(item.arguments or "{}")
             fields.update(_tool_log_fields(item.name, args))
-            if control is not None:
+            if control is not None and item.name not in (SEND_USER_MESSAGE, SEND_USER_FILE):
                 control.raise_if_cancelled()
             if item.name == "run_shell":
                 res = handler(
@@ -180,13 +197,27 @@ def run_tool(
                     sandbox_read_paths=sandbox_read_paths, session_path=session_path, jobs=jobs,
                 )
             else:
-                res = handler(jobs, **args) if item.name in JOB_TOOLS else handler(**args)
+                if item.name == SEND_USER_MESSAGE:
+                    res = (
+                        handler(**args, deliver=deliver_message, control=control)
+                        if isinstance(args, dict) and set(args) == {"text"}
+                        else "未送达：只接受 text 参数。"
+                    )
+                elif item.name == SEND_USER_FILE:
+                    res = (
+                        handler(**args, deliver=deliver_file, control=control)
+                        if isinstance(args, dict)
+                        and {"path"} <= args.keys() <= {"path", "caption", "as_document"}
+                        else "未送达：需要 path 参数，只可附加 caption 和 as_document。"
+                    )
+                else:
+                    res = handler(jobs, **args) if item.name in JOB_TOOLS else handler(**args)
                 event(
                     logger, "tool.done", outcome="ok", **fields,
                     elapsed_ms=round((time.monotonic() - started) * 1000),
                     output_chars=len(res) if isinstance(res, str) else None,
                 )
-            if not isinstance(res, str) or item.name == "read_file":
+            if not isinstance(res, str) or item.name in ("read_file", SEND_USER_MESSAGE):
                 return res
             # Shell 与任务结果已按启动时的环境脱敏。
             if item.name not in ("run_shell", *JOB_TOOLS):
@@ -196,6 +227,8 @@ def run_tool(
         except TurnInterrupted:
             raise
         except Exception as e:
+            if item.name in (SEND_USER_MESSAGE, SEND_USER_FILE):
+                return "未送达：发送参数或入口无效。"
             event(
                 logger, "tool.error", level=logging.WARNING, exc_info=True,
                 error_type=type(e).__name__, outcome="error", **fields,
@@ -303,6 +336,8 @@ def agent_loop(
     on_tool_call: Callable[[str, str], None] | None = None,
     drain_notifications: Callable[[], list[TaskNotification]] | None = None,
     transcriber: Transcriber | None = None,
+    deliver_message: MessageDelivery | None = None,
+    deliver_file: FileDelivery | None = None,
 ) -> str:
     """跑完一个回合，直接往 history 里追加；返回模型最后的文字回复。
 
@@ -449,6 +484,8 @@ def agent_loop(
                         call, control, dotenv_data=dotenv_data,
                         sandbox_read_paths=sandbox_read_paths, session_path=session_path,
                         jobs=jobs,
+                        deliver_message=deliver_message,
+                        deliver_file=deliver_file,
                     )
                     output_item = {
                         "type": "function_call_output",

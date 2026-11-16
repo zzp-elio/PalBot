@@ -6,7 +6,7 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +50,7 @@ def available_dotenv_names(dotenv_data: Mapping[str, str | None]) -> tuple[str, 
 
 @dataclass
 class Config:
-    api_key: str
+    api_key: str = field(repr=False)
     base_url: str
     model: str
     workspace_dir: Path

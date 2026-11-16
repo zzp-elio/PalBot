@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- task-001 ~ task-041、task-043 ~ task-056 已完成。[task-055](docs/tasks/task-055.md) 附件交互修复已自测，待提交；已知限制：iTerm 拖入可自动暂存，VS Code 集成终端拖入仍需 Enter，用户已接受、不强制适配。[task-056](docs/tasks/task-056.md) TUI 按钮语音听写已自测，待 Mika 审查。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。
+- task-001 ~ task-041、task-043 ~ task-056 已完成并提交（HEAD `0a53147`）。[task-057](docs/tasks/task-057.md) 至 [task-063](docs/tasks/task-063.md) 已审查通过，纳入本次提交：共享 Runtime 与 Telegram owner 私聊（文本、图片、语音），入口展示改善，通用中途正文与文件投递，短回复排版，以及用户消息记录时间前缀。决定见 [024](docs/decisions/024-单后端多入口与Telegram私聊.md)、[025](docs/decisions/025-回合中途正文工具不复制历史消息.md)、[026](docs/decisions/026-用户消息记录时间前缀.md)。061 真机文件发送尚未收到确认，不以真机已验收计。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。
 
 ## 任务索引
 
@@ -65,6 +65,13 @@
 - [task-054](docs/tasks/task-054.md) | done | 音频一律本地转写成文字再发给模型（sherpa-onnx Qwen3-ASR），修复音频让会话每轮 400
 - [task-055](docs/tasks/task-055.md) | done | TUI 粘贴媒体路径自动暂存附件，点 × 后状态栏与待发列表同步
 - [task-056](docs/tasks/task-056.md) | done | TUI 按钮语音听写：录音转写插入输入框，不自动发送
+- [task-057](docs/tasks/task-057.md) | done | 共享运行时与 Telegram owner 私聊（文本、审批、单实例）
+- [task-058](docs/tasks/task-058.md) | done | Telegram 图片与语音进入主会话（复用 MediaStore、转写与最小相册聚合）
+- [task-059](docs/tasks/task-059.md) | done | Telegram 入口改善展示：输入状态、审批卡片、关闭链接预览与命令菜单
+- [task-060](docs/tasks/task-060.md) | done | 通用 send_user_message 工具：当前回合中途向 owner 展示正文
+- [task-061](docs/tasks/task-061.md) | done | 通用 send_user_file 工具：当前回合向 owner 交付本地单文件
+- [task-062](docs/tasks/task-062.md) | done | Telegram 适配层短消息常见排版（成熟库 + 长文纯文本）
+- [task-063](docs/tasks/task-063.md) | done | 给用户消息附加记录时间前缀（请求组装时注入，不改原文）
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
@@ -81,7 +88,8 @@
 - Skills 第一版见 [task-052](docs/tasks/task-052.md)（[决定 021](docs/decisions/021-Skills第一版.md)）；以下为第一版不做、以后再做：产品说明书 skill（palbot-guide，等 PalBot 稳定后）、skill 安装器与自动学习、项目级 skill、手动调用 `/skill:名字`
 - 调研并实现：上下文压缩（与长期记忆分开；参考备忘同上）
 - 调研并实现：定时任务
-- 调研并实现：聊天渠道和TUI接入（如 Telegram、weixin、qq），并且实现多槽渲染不同的item流
+- 聊天渠道第一版见 [task-057](docs/tasks/task-057.md) 与 [task-058](docs/tasks/task-058.md)（[决定 024](docs/decisions/024-单后端多入口与Telegram私聊.md)）：同一后端与主会话接入 Telegram owner 私聊；058 覆盖图片、语音/音频和最小相册聚合，普通文档与视频暂不做。[task-059](docs/tasks/task-059.md) 只改善 Telegram 展示层（输入状态、审批卡片、关闭链接预览、命令菜单与本地说明），不改后端。[task-060](docs/tasks/task-060.md) 增加通用中途正文工具，历史不复制 message，见 [决定 025](docs/decisions/025-回合中途正文工具不复制历史消息.md)。[task-061](docs/tasks/task-061.md) 增加通用出站文件工具（第一版只发本地单文件：图片默认预览，需要原文件时用 `as_document`；Telegram 适配层上传，工具经通用回调注入；TUI/CLI 保留普通工具记录、不专门展示路径。实现时收尾 060 文案与测试预期）。[task-062](docs/tasks/task-062.md) 只在 Telegram 适配层为短回复做常见排版（成熟库 + entities，长文仍纯文本拆分），不改历史或后端。以下为第一版不做、以后再做：群聊、webhook、把 TUI 旧对话补发到 Telegram、入站普通文档与视频、出站语音或相册、URL 下载、微信/QQ 等其他渠道、多槽渲染不同的 item 流、Telegram 正文流式，以及表格/公式/长文格式化拆分等完整排版
+- 用户消息记录时间见 [task-063](docs/tasks/task-063.md) 与 [决定 026](docs/decisions/026-用户消息记录时间前缀.md)；以下暂不做：地点感知（不要把本机或服务器所在地说成用户位置）、系统提示里的走动时钟、单独的当前时间工具
 - 调研并实现：崩溃恢复（进程级；会话层的未配对调用修复与逐条落盘已由 005/007 完成）
 - 调研并实现：可以个Agent发语音、图片、视频； Agent可以语音发回来（可能需要接入语音模型）。
 - 以后再做：并行执行工具（含调研 Responses API 的并行工具调用）

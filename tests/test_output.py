@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from palbot import cli, output, tools, tui
+from palbot import runtime as runtime_module
 from palbot.agent import run_tool
 from palbot.config import Config
 
@@ -71,10 +72,10 @@ def test_startup_prepares_tmp_directory_or_warns(entry, blocked, tmp_path, monke
         (workspace / ".palbot").write_text("not a directory")
     config = Config("fake-key", "https://example.invalid", "fake-model", workspace, session,
                     builtin_skills=False)
-    monkeypatch.setattr(entry, "load_environment", dict)
-    monkeypatch.setattr(entry, "load_config", lambda: config)
-    monkeypatch.setattr(entry, "setup_logging", lambda *_, **__: None)
-    monkeypatch.setattr(entry, "OpenAI", lambda **_: None)
+    monkeypatch.setattr(runtime_module, "load_environment", dict)
+    monkeypatch.setattr(runtime_module, "load_config", lambda: config)
+    monkeypatch.setattr(runtime_module, "setup_logging", lambda *_, **__: None)
+    monkeypatch.setattr(runtime_module, "OpenAI", lambda **_: None)
     for name in ("_WORKSPACE", "_PERMISSION_MODE", "_SANDBOX_TERMINAL", "_APPROVAL_HANDLER",
                  "_APPROVAL_MEMORY"):
         monkeypatch.setattr(tools, name, getattr(tools, name))
@@ -84,7 +85,7 @@ def test_startup_prepares_tmp_directory_or_warns(entry, blocked, tmp_path, monke
         def run(app):
             async def check():
                 async with app.run_test():
-                    assert app.session_path == session
+                    assert app.runtime.session_path == session
             asyncio.run(check())
 
         monkeypatch.setattr(tui.PalBotApp, "run", run)

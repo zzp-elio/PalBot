@@ -25,7 +25,7 @@ SUPPORTED_IMAGE_EXTS = (
     ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic", ".heif"
 )
 SUPPORTED_AUDIO_EXTS = (
-    ".wav", ".mp3", ".m4a", ".aac", ".caf", ".ogg", ".flac"
+    ".wav", ".mp3", ".m4a", ".aac", ".caf", ".ogg", ".oga", ".opus", ".flac"
 )
 SUPPORTED_MEDIA_EXTS = SUPPORTED_IMAGE_EXTS + SUPPORTED_AUDIO_EXTS
 
@@ -49,6 +49,7 @@ AUDIO_MIME_EXT_MAP = {
     "audio/x-m4a": ".m4a",
     "audio/aac": ".aac",
     "audio/ogg": ".ogg",
+    "audio/opus": ".opus",
     "audio/flac": ".flac",
 }
 
@@ -86,6 +87,10 @@ def detect_mime_type(data: bytes, filename: str | None = None) -> str:
         ext = Path(filename).suffix.lower()
         if ext == ".m4a":
             return "audio/mp4"
+        if ext in (".ogg", ".oga"):
+            return "audio/ogg"
+        if ext == ".opus":
+            return "audio/opus"
         guessed, _ = mimetypes.guess_type(filename)
         if guessed:
             if guessed == "image/jpg":

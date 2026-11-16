@@ -10,6 +10,7 @@ import pytest
 from openai.types.responses import ResponseFunctionToolCall
 
 from palbot import cli, tools, tui
+from palbot import runtime as runtime_module
 from palbot.agent import SYSTEM_PROMPT, agent_loop, build_system_prompt
 from palbot.skills import (
     MAX_CATALOG_CHARS,
@@ -189,9 +190,9 @@ def test_startup_warnings_with_builtin_disabled(entry, tmp_path, monkeypatch, ca
     for name in ("_WORKSPACE", "_PERMISSION_MODE", "_SANDBOX_TERMINAL", "_APPROVAL_HANDLER",
                  "_APPROVAL_MEMORY"):
         monkeypatch.setattr(tools, name, getattr(tools, name))
-    monkeypatch.setattr(entry, "load_environment", dict)
-    monkeypatch.setattr(entry, "setup_logging", lambda *_, **__: None)
-    monkeypatch.setattr(entry, "OpenAI", lambda **_: None)
+    monkeypatch.setattr(runtime_module, "load_environment", dict)
+    monkeypatch.setattr(runtime_module, "setup_logging", lambda *_, **__: None)
+    monkeypatch.setattr(runtime_module, "OpenAI", lambda **_: None)
     root = default_skills_dir()
     for name in ("bad-one", "bad-two"):
         _skill(root, name, "description: a: b")
@@ -202,7 +203,7 @@ def test_startup_warnings_with_builtin_disabled(entry, tmp_path, monkeypatch, ca
             def run(app):
                 async def check():
                     async with app.run_test():
-                        notice = app.query_one(tui.SystemNoticeCard)
+                        notice = list(app.query(tui.SystemNoticeCard))[0]
                         rendered = str(notice.render())
                         assert "bad-one" in rendered and "bad-two" in rendered
                 asyncio.run(check())

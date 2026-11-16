@@ -1,0 +1,424 @@
+"""同一进程内调度回合、插话和后台通知，并维护主会话。"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import logging
+import queue
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from openai import OpenAI
+
+from palbot.agent import RequestHistory, StreamIncompleteError, agent_loop
+from palbot.config import load_config, load_environment
+from palbot.input import QueuedInput, merge_queued_inputs
+from palbot.jobs import ShellJobs, TaskInbox, TaskNotification
+from palbot.logs import app_logging, event, setup_logging
+from palbot.media import DEFAULT_MEDIA_DIR, create_multimodal_message
+from palbot.output import clean_tool_results, prepare_tmp_dir
+from palbot.session import append_items, load_history
+from palbot.skills import prepare_skills
+from palbot.stt import Transcriber, prepare_transcriber
+from palbot.tools import (
+    ApprovalDecision,
+    ApprovalRequest,
+    FileDelivery,
+    MessageDelivery,
+    get_approval_handler,
+    get_permission_mode,
+    is_sandbox_terminal_enabled,
+    redact_shell_output,
+    set_approval_handler,
+    set_permission_mode,
+    set_sandbox_terminal,
+    set_workspace,
+)
+from palbot.turn_control import TurnControl, TurnInterrupted
+
+logger = logging.getLogger(__name__)
+
+APPROVAL_TIMEOUT = 300.0
+
+
+def _ignore(*_args: object) -> None:
+    pass
+
+
+@dataclass(eq=False)
+class TurnView:
+    """已有回合的展示回调。入口回调须自行切到各自的 UI 线程。"""
+
+    user_item: Callable[[dict], None] = _ignore
+    item: Callable[[dict], None] = _ignore
+    started: Callable[[], None] = _ignore
+    finished: Callable[[], None] = _ignore
+    notice: Callable[[str], None] = _ignore
+    notification: Callable[[TaskNotification], None] = _ignore
+    text: Callable[[str, str | None], None] = _ignore
+    delta: Callable[[str], None] = _ignore
+    reasoning_delta: Callable[[str], None] = _ignore
+    reasoning_done: Callable[[], None] = _ignore
+    usage: Callable[[int, int], None] = _ignore
+    reply: Callable[[str], None] = _ignore
+    approval: Callable[[ApprovalRequest, TurnControl], ApprovalDecision] | None = None
+    tool_call: Callable[[str, str], None] | None = None
+    deliver_message: MessageDelivery | None = None
+    deliver_file: FileDelivery | None = None
+
+
+class Runtime:
+    def __init__(
+        self,
+        client: OpenAI | None,
+        model: str,
+        session_path: Path,
+        history: list[dict],
+        *,
+        cache_key: str | None = None,
+        dotenv_data: dict[str, str | None] | None = None,
+        sandbox_read_paths: tuple[str, ...] = (),
+        transcriber: Transcriber | None = None,
+        skill_warnings: list[str] | None = None,
+    ) -> None:
+        self.client = client
+        self.model = model
+        self.session_path = session_path
+        self.history = history
+        self.dotenv_data = dict(dotenv_data or {})
+        self.sandbox_read_paths = sandbox_read_paths
+        self.transcriber = transcriber
+        self.skill_warnings = skill_warnings or []
+        digest = hashlib.sha256(str(session_path).encode("utf-8")).hexdigest()
+        self.cache_key = cache_key or f"palbot-{digest[:12]}"
+        self.request_history = RequestHistory()
+        self.jobs = ShellJobs(self.post_notification)
+
+        self._saved_count = len(history)
+        self._snapshot_lock = threading.Lock()
+        self._history_closed = False
+        self._input: queue.SimpleQueue[tuple[QueuedInput, TurnView]] = queue.SimpleQueue()
+        self._inbox = TaskInbox()
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="palbot-runtime", daemon=True)
+        self._closed = False
+        self._control: TurnControl | None = None
+        self._active_view: TurnView | None = None
+        self._latest_view = TurnView()
+        self._after_turn: Callable[[], None] | None = None
+
+    def start(self, view: TurnView) -> None:
+        """在入口就绪后启动唯一回合线程。"""
+        self._latest_view = view
+        set_approval_handler(self._approve)
+        self._thread.start()
+
+    def finish_then(self, callback: Callable[[], None]) -> None:
+        """完成当前回合后通知本地入口退出，停止接受后续输入。"""
+        with self._lock:
+            active = self._control is not None
+            if active:
+                self._after_turn = callback
+            else:
+                self._closed = True
+                self._wake.set()
+        if not active:
+            callback()
+
+    def stop(self) -> None:
+        """立即停收并请求中断，供界面退出时调用。"""
+        with self._lock:
+            self._closed = True
+            self._wake.set()
+        self.cancel()
+
+    def close(self) -> None:
+        """停止运行时、回收 ShellJobs，并等待回合结束。"""
+        self.stop()
+        self.jobs.close()
+        if self._thread.ident is not None:
+            self._thread.join(timeout=3)
+            # 即使 SDK 卡在读取，释放进程锁前也要停止后续历史写入。
+            with self._snapshot_lock:
+                self._history_closed = True
+            if get_approval_handler() == self._approve:
+                set_approval_handler(None)
+
+    @property
+    def busy(self) -> bool:
+        with self._lock:
+            return self._control is not None or (not self._closed and not self._input.empty())
+
+    @property
+    def stopping(self) -> bool:
+        with self._lock:
+            return self._control is not None and self._control.cancelled
+
+    def snapshot(self) -> list[dict]:
+        """只取已经写完的历史项，供 TUI 手动刷新。"""
+        with self._snapshot_lock:
+            return self.history[:self._saved_count]
+
+    def submit(self, text: str, view: TurnView, attachments: list[Path] | None = None) -> bool:
+        """提交用户输入，返回它是否在忙碌时作为插话排队。"""
+        with self._lock:
+            if self._closed or self._after_turn is not None:
+                return False
+            queued = self._control is not None or not self._input.empty()
+            self._latest_view = view
+            self._inbox.user_spoke()
+            self._input.put((QueuedInput(text.strip(), attachments or []), view))
+            self._wake.set()
+            return queued
+
+    def cancel(self) -> bool:
+        """请求中止当前回合，保留队列中的插话。"""
+        with self._lock:
+            control = self._control
+        if control is None:
+            return False
+        control.cancel()
+        return True
+
+    def command(self, text: str, view: TurnView) -> str | None:
+        """分派两个入口共用的状态命令。None 表示普通用户输入。"""
+        cmd, _, argument = text.partition(" ")
+        arg = argument.strip().lower()
+        if cmd not in ("/mode", "/sandbox") and text not in (
+            "/manual", "/default", "/turbo", "/cancel",
+        ):
+            return None
+        self.mark_spoke(view)
+        if text == "/cancel":
+            return "正在停止本回合。" if self.cancel() else "当前没有进行中的回合。"
+        if text == "/mode":
+            sb = "开启 (ON)" if is_sandbox_terminal_enabled() else "关闭 (OFF)"
+            return f"当前审批模式: {get_permission_mode()} | 终端内核沙箱: {sb}"
+        if cmd == "/mode" or text in ("/manual", "/default", "/turbo"):
+            mode = arg if cmd == "/mode" else cmd[1:]
+            descriptions = {
+                "manual": "本会话未授权的工具操作需人工审批",
+                "default": "只读命令放行，变更与未知命令需审批",
+                "turbo": "自动放行，安全底线仍生效",
+            }
+            if mode not in descriptions:
+                return f"未知模式: {mode}，可选: manual | default | turbo"
+            set_permission_mode(mode)
+            return f"已切换审批模式为 {mode}。{descriptions[mode]}。"
+        if cmd == "/sandbox":
+            enabled = not is_sandbox_terminal_enabled() if not arg else arg in (
+                "1", "true", "on", "yes", "enable", "open",
+            )
+            set_sandbox_terminal(enabled)
+            return f"终端内核沙箱已{'开启 (ON)' if enabled else '关闭 (OFF)'}。"
+        return None
+
+    def mark_spoke(self, view: TurnView) -> None:
+        """更新后台通知的目标入口。"""
+        with self._lock:
+            self._latest_view = view
+
+    def post_notification(self, notice: TaskNotification) -> None:
+        """通知按最近的入口展示，并进入原有后台任务收件箱。"""
+        with self._lock:
+            if self._closed:
+                return
+            view = self._latest_view
+            self._inbox.put(notice)
+            self._wake.set()
+        view.notification(notice)
+
+    def _approve(self, request: ApprovalRequest) -> ApprovalDecision:
+        view, control = self._active_view, self._control
+        if view is None or view.approval is None or control is None:
+            return "reject"
+        control.raise_if_cancelled()
+        try:
+            decision = view.approval(request, control)
+        except TurnInterrupted:
+            raise
+        except Exception:
+            event(logger, "approval.unavailable", level=logging.WARNING)
+            return "reject"
+        control.raise_if_cancelled()
+        return decision
+
+    def _drain_inputs(self, *, by_view: bool = False) -> list[tuple[QueuedInput, TurnView]]:
+        batch = []
+        while not self._input.empty():
+            batch.append(self._input.get_nowait())
+        if by_view and batch:
+            first_view = batch[0][1]
+            for index, (_, view) in enumerate(batch):
+                if view is not first_view:
+                    for entry in batch[index:]:
+                        self._input.put(entry)
+                    self._wake.set()
+                    return batch[:index]
+        return batch
+
+    def _steer(self) -> list[QueuedInput]:
+        with self._lock:
+            if self._closed:
+                return []
+            return [msg for msg, _view in self._drain_inputs()]
+
+    def _save(self, item: dict) -> None:
+        with self._snapshot_lock:
+            if self._history_closed:
+                raise TurnInterrupted()
+            # Agent 先往内存追加，再要求写盘。失败时移除尚未写成的尾项。
+            try:
+                append_items(self.session_path, [item])
+            except OSError:
+                del self.history[self._saved_count:]
+                raise
+            else:
+                self._saved_count = len(self.history)
+
+    def _append(self, item: dict) -> None:
+        self.history.append(item)
+        self._save(item)
+
+    def _run(self) -> None:
+        while True:
+            self._wake.wait()
+            with self._lock:
+                if self._closed:
+                    return
+                self._wake.clear()
+                batch = self._drain_inputs(by_view=True)
+                notices = self._inbox.drain()
+                wake = (
+                    not batch and bool(notices) and self.client is not None
+                    and self._inbox.allow_wake()
+                )
+                view = batch[0][1] if batch else self._latest_view
+                control = TurnControl() if batch or wake else None
+                self._control, self._active_view = control, view
+
+            try:
+                for notice in notices:
+                    self._append(notice.history_item())
+                if control is not None:
+                    if batch and not self._accept(batch, view):
+                        continue
+                    self._turn(view, control)
+            except TurnInterrupted:
+                view.notice("已中断本回合。")
+            except StreamIncompleteError as exc:
+                view.notice(redact_shell_output(str(exc), self.dotenv_data))
+            except Exception as exc:
+                message = redact_shell_output(str(exc), self.dotenv_data)
+                view.notice(f"请求异常：{type(exc).__name__}: {message}")
+            finally:
+                with self._lock:
+                    self._control = self._active_view = None
+                    after_turn, self._after_turn = self._after_turn, None
+                    if after_turn is not None:
+                        self._closed = True
+                        self._wake.set()
+                if control is not None:
+                    view.finished()
+                if after_turn is not None:
+                    after_turn()
+
+    def _accept(self, batch: list[tuple[QueuedInput, TurnView]], view: TurnView) -> bool:
+        combined = merge_queued_inputs(msg for msg, _view in batch)
+        try:
+            item = create_multimodal_message(combined.text, attachments=combined.attachments)
+        except ValueError as exc:
+            view.notice(redact_shell_output(str(exc), self.dotenv_data))
+            return False
+        except Exception:
+            event(logger, "input.attachment_dropped", level=logging.WARNING,
+                  exc_info=True, stack_only=True, reason="assembly_error",
+                  count=len(combined.attachments))
+            if not combined.text:
+                view.notice("媒体读取失败。")
+                return False
+            item = {"role": "user", "content": combined.text}
+        self._append(item)
+        view.user_item(item)
+        return True
+
+    def _turn(self, view: TurnView, control: TurnControl) -> None:
+        if self.client is None:
+            view.notice("API 客户端未初始化，无法发起网络请求。")
+            return
+
+        view.started()
+        final_text: list[str] = []
+
+        def save(item: dict[str, Any]) -> None:
+            self._save(item)
+            view.item(item)
+            # 工具轮次可能也有未标 phase 的正文，等下一段最终答复。
+            if item.get("type") == "function_call":
+                final_text.clear()
+
+        def on_text(text: str, phase: str | None) -> None:
+            view.text(text, phase)
+            if phase != "commentary":
+                final_text.append(text)
+
+        agent_loop(
+            self.client, self.model, self.history, save, on_text, view.delta,
+            jobs=self.jobs, cache_key=self.cache_key, drain_steer=self._steer,
+            on_reasoning_delta=view.reasoning_delta, on_reasoning_done=view.reasoning_done,
+            on_usage=view.usage, on_tool_call=view.tool_call, control=control,
+            dotenv_data=self.dotenv_data, sandbox_read_paths=self.sandbox_read_paths,
+            session_path=self.session_path, request_history=self.request_history,
+            transcriber=self.transcriber, drain_notifications=self._inbox.drain,
+            deliver_message=view.deliver_message,
+            deliver_file=view.deliver_file,
+        )
+        if final_text:
+            view.reply("\n\n".join(final_text))
+
+
+@contextmanager
+def instance_lock() -> Iterator[None]:
+    """先锁定进程，再读取可能需要修复的会话文件。"""
+    path = Path.home() / ".palbot" / "palbot.lock"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("PalBot 已在运行。请先退出当前实例。") from None
+        yield
+
+
+@contextmanager
+def open_runtime(ui: str) -> Iterator[Runtime]:
+    """所有启动方式共用配置、初始化与清理。"""
+    with instance_lock():
+        dotenv_data = load_environment()
+        config = load_config()
+        clean_tool_results(config.workspace_dir)
+        setup_logging(dotenv_data, level=config.log_level)
+        prepare_tmp_dir(config.workspace_dir)
+        skill_warnings = prepare_skills(config.builtin_skills)
+        transcriber = prepare_transcriber(config, DEFAULT_MEDIA_DIR)
+        set_workspace(config.workspace_dir)
+        set_permission_mode(config.permission_mode)
+        set_sandbox_terminal(config.sandbox_terminal)
+        client = OpenAI(api_key=config.api_key, base_url=config.base_url)
+        history = load_history(config.session_path)
+        runtime = Runtime(
+            client, config.model, config.session_path, history,
+            dotenv_data=dotenv_data, sandbox_read_paths=config.sandbox_read_paths,
+            transcriber=transcriber, skill_warnings=skill_warnings,
+        )
+        with app_logging(logger, ui, config, config.session_path, len(history)):
+            try:
+                yield runtime
+            finally:
+                runtime.close()

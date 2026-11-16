@@ -22,7 +22,7 @@ from palbot.media import (
     create_multimodal_message,
 )
 from palbot.tui import PalBotApp
-from palbot.wire import build_input, to_wire
+from palbot.wire import build_input, format_recorded_time, to_wire
 
 
 @pytest.fixture
@@ -308,8 +308,8 @@ def test_tui_attachment_tray_and_input_interception(
             assert app.pending_attachments == []
             assert tray.styles.display == "none"
             # 会话历史中已成功记录组装后的多模态消息
-            assert len(app.history) == 1
-            last_item = app.history[0]
+            assert len(app.runtime.history) == 1
+            last_item = app.runtime.history[0]
             assert last_item["role"] == "user"
             assert len(last_item["content"]) == 3
             assert last_item["content"][0]["type"] == "input_image"
@@ -401,7 +401,7 @@ def test_tui_paste_stages_media_and_preserves_draft(
                 assert inp.value == draft
                 assert inp.selection == before
             assert len(app.query(".attachment-pill")) == len(expected)
-            assert app.history == []
+            assert app.runtime.history == []
 
     asyncio.run(run())
 
@@ -425,7 +425,7 @@ def test_tui_paste_inserts_text_without_staging(tmp_path, sample_png, form):
             await pilot.pause()
             assert inp.value == f"前{pasted.splitlines()[0]}后"
             assert app.pending_attachments == []
-            assert app.history == []
+            assert app.runtime.history == []
 
     asyncio.run(run())
 
@@ -459,7 +459,7 @@ def test_tui_attachment_commands_stage_without_paste(tmp_path, sample_png2, samp
             await pilot.press("enter")
             assert app.pending_attachments == [path]
             assert inp.value == ""
-            assert app.history == []
+            assert app.runtime.history == []
 
     asyncio.run(run())
 
@@ -475,7 +475,7 @@ def test_tui_attachment_click_updates_status_and_excludes_removed_media(
     def fake_agent(_client, _model, history, *_args, **_kwargs):
         calls.append(build_input(history, media_store=store))
 
-    monkeypatch.setattr("palbot.tui.agent_loop", fake_agent)
+    monkeypatch.setattr("palbot.runtime.agent_loop", fake_agent)
 
     async def run():
         app = PalBotApp(client=MagicMock(), session_path=tmp_path / "session.jsonl")
@@ -508,8 +508,10 @@ def test_tui_attachment_click_updates_status_and_excludes_removed_media(
             inp.value = "只发文字"
             await pilot.press("enter")
             await app.workers.wait_for_complete()
-            assert app.history == [{"role": "user", "content": "只发文字"}]
-            assert calls == [[{"role": "user", "content": "只发文字"}]]
+            (item,) = app.runtime.history
+            prefix = format_recorded_time(item["recorded_at"])
+            assert prefix and item["role"] == "user" and item["content"] == "只发文字"
+            assert calls == [[{"role": "user", "content": f"{prefix} 只发文字"}]]
             assert not list(store.blobs_dir.iterdir())
 
     asyncio.run(run())
