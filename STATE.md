@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- task-001 ~ task-041、task-043 ~ task-056 已完成并提交（HEAD `0a53147`）。[task-057](docs/tasks/task-057.md) 至 [task-063](docs/tasks/task-063.md) 已审查通过，纳入本次提交：共享 Runtime 与 Telegram owner 私聊（文本、图片、语音），入口展示改善，通用中途正文与文件投递，短回复排版，以及用户消息记录时间前缀。决定见 [024](docs/decisions/024-单后端多入口与Telegram私聊.md)、[025](docs/decisions/025-回合中途正文工具不复制历史消息.md)、[026](docs/decisions/026-用户消息记录时间前缀.md)。061 真机文件发送尚未收到确认，不以真机已验收计。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。 [task-064](docs/tasks/task-064.md) 已实现基础 `web_search`，用户已确认真机搜索成功（异常路径与 Telegram 入口未全部实测）。[task-065](docs/tasks/task-065.md) 已实现 `web_fetch(url)`，独立审查无必须修复项，尚未收到真机提取成功反馈，保持待验证。
+- task-001 ~ task-041、task-043 ~ task-056 已完成并提交（HEAD `0a53147`）。[task-057](docs/tasks/task-057.md) 至 [task-063](docs/tasks/task-063.md) 已审查通过，纳入本次提交：共享 Runtime 与 Telegram owner 私聊（文本、图片、语音），入口展示改善，通用中途正文与文件投递，短回复排版，以及用户消息记录时间前缀。决定见 [024](docs/decisions/024-单后端多入口与Telegram私聊.md)、[025](docs/decisions/025-回合中途正文工具不复制历史消息.md)、[026](docs/decisions/026-用户消息记录时间前缀.md)。061 真机文件发送尚未收到确认，不以真机已验收计。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。 [task-064](docs/tasks/task-064.md) 已实现基础 `web_search`，用户已确认真机搜索成功（异常路径与 Telegram 入口未全部实测）。[task-065](docs/tasks/task-065.md) 已实现 `web_fetch(url)`，用户于 2026-11-16 16:56（北京时间）确认真机网页读取成功（异常路径、Telegram 入口与搜索后读取的组合流程未全部实测）。
 
 ## 任务索引
 
@@ -73,12 +73,14 @@
 - [task-062](docs/tasks/task-062.md) | done | Telegram 适配层短消息常见排版（成熟库 + 长文纯文本）
 - [task-063](docs/tasks/task-063.md) | done | 给用户消息附加记录时间前缀（请求组装时注入，不改原文）
 - [task-064](docs/tasks/task-064.md) | done | 用官方 tavily-python 接入基础 web_search 函数工具
-- [task-065](docs/tasks/task-065.md) | doing | 用官方 tavily-python Extract 接入通用 web_fetch(url)
+- [task-065](docs/tasks/task-065.md) | done | 用官方 tavily-python Extract 接入通用 web_fetch(url)
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
 
 > 以下只是需求级计划，没有卡片，也没有定技术方案。轮到时先调研、在 `docs/decisions/` 记录决定，再建卡、移到上面的"任务索引"。
+
+2026-11-16：后续方向上，后台任务与子 Agent 互相耦合，宜一并考虑；定时任务相对独立。文档（尤其 `docs/` 下任务卡、决定与调研）随代码保持最新；`docs/guide/` 可等产品更成熟后再集中更新。继续使用现有简略任务系统，不升级为企业级流程。
 
 - 调研并实现：输入与事件处理，做到后台工作时也能随时秒回
 - 后台任务第一版见 [task-050](docs/tasks/task-050.md)；以下为第一版不做、以后再做：实时终端界面（与 050 的输出文件共用）、后台命令的交互输入、退出后恢复后台任务（落盘）

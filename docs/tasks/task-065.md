@@ -1,7 +1,7 @@
 ---
 id: task-065
 title: 用官方 tavily-python Extract 接入通用 web_fetch(url)
-status: doing
+status: done
 depends_on: [task-064]
 created: 2026-11-16
 ---
@@ -77,3 +77,4 @@ created: 2026-11-16
 
 同一 Tavily 客户端同时提供 search 与 extract；无密钥策略与 064 一致。超时说明以已安装 SDK 为准，避免把 30 秒说成整次工具调用的硬上限。
 2026-11-16：实现已完成并经独立审查，无必须修复项；离线全量 715 项通过。尚未收到真机 Extract 成功反馈，本卡保持 doing，不以真机已验收计。
+2026-11-16 16:56（北京时间，UTC+08:00）：用户确认真实网页读取（`web_fetch`）成功。这只覆盖基础提取的真机成功路径；Telegram 入口、额度/网络/认证等异常路径，以及搜索后再读取的组合流程，并未全部实测。
