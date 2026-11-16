@@ -25,11 +25,14 @@ from palbot.output import clean_tool_results, prepare_tmp_dir
 from palbot.session import append_items, load_history
 from palbot.skills import prepare_skills
 from palbot.stt import Transcriber, prepare_transcriber
+from palbot.tavily_search import make_tavily_search
 from palbot.tools import (
     ApprovalDecision,
     ApprovalRequest,
     FileDelivery,
     MessageDelivery,
+    WebFetch,
+    WebSearch,
     get_approval_handler,
     get_permission_mode,
     is_sandbox_terminal_enabled,
@@ -85,6 +88,8 @@ class Runtime:
         sandbox_read_paths: tuple[str, ...] = (),
         transcriber: Transcriber | None = None,
         skill_warnings: list[str] | None = None,
+        search: WebSearch | None = None,
+        fetch: WebFetch | None = None,
     ) -> None:
         self.client = client
         self.model = model
@@ -94,6 +99,8 @@ class Runtime:
         self.sandbox_read_paths = sandbox_read_paths
         self.transcriber = transcriber
         self.skill_warnings = skill_warnings or []
+        self.search = search
+        self.fetch = fetch
         digest = hashlib.sha256(str(session_path).encode("utf-8")).hexdigest()
         self.cache_key = cache_key or f"palbot-{digest[:12]}"
         self.request_history = RequestHistory()
@@ -142,6 +149,9 @@ class Runtime:
         """停止运行时、回收 ShellJobs，并等待回合结束。"""
         self.stop()
         self.jobs.close()
+        close_search = getattr(self.search, "close", None)
+        if callable(close_search):
+            close_search()
         if self._thread.ident is not None:
             self._thread.join(timeout=3)
             # 即使 SDK 卡在读取，释放进程锁前也要停止后续历史写入。
@@ -378,6 +388,8 @@ class Runtime:
             transcriber=self.transcriber, drain_notifications=self._inbox.drain,
             deliver_message=view.deliver_message,
             deliver_file=view.deliver_file,
+            search=self.search,
+            fetch=self.fetch,
         )
         if final_text:
             view.reply("\n\n".join(final_text))
@@ -412,10 +424,13 @@ def open_runtime(ui: str) -> Iterator[Runtime]:
         set_sandbox_terminal(config.sandbox_terminal)
         client = OpenAI(api_key=config.api_key, base_url=config.base_url)
         history = load_history(config.session_path)
+        service = make_tavily_search()
         runtime = Runtime(
             client, config.model, config.session_path, history,
             dotenv_data=dotenv_data, sandbox_read_paths=config.sandbox_read_paths,
             transcriber=transcriber, skill_warnings=skill_warnings,
+            search=service,
+            fetch=None if service is None else service.fetch,
         )
         with app_logging(logger, ui, config, config.session_path, len(history)):
             try:

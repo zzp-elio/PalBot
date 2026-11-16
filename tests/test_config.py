@@ -209,7 +209,7 @@ def test_only_missing_required_setting_is_reported(monkeypatch, tmp_path, missin
     ("session_path = 1", "session_path 应为字符串"),
     ('model = ""', "model 不能为空"),
     *[(f'{key} = "secret-test-value"', f"{key} 是敏感配置，请放到 .env") for key in (
-        "api_key", "PALBOT_API_KEY", "TELEGRAM_BOT_TOKEN", "OWNER_ID",
+        "api_key", "PALBOT_API_KEY", "TELEGRAM_BOT_TOKEN", "OWNER_ID", "TAVILY_API_KEY",
     )],
 ])
 def test_invalid_toml_reports_path_and_reason(tmp_path, content, reason):
@@ -230,8 +230,8 @@ def test_templates_keep_settings_and_credentials_separate():
         config = tomllib.load(stream)
     assert set(config) == {"model", "base_url"}
     dotenv = dotenv_values(root / ".env.example")
-    assert set(dotenv) == {"PALBOT_API_KEY", "TELEGRAM_BOT_TOKEN", "OWNER_ID"}
-    assert dotenv["TELEGRAM_BOT_TOKEN"] == dotenv["OWNER_ID"] == ""
+    assert set(dotenv) == {"PALBOT_API_KEY", "TELEGRAM_BOT_TOKEN", "OWNER_ID", "TAVILY_API_KEY"}
+    assert dotenv["TELEGRAM_BOT_TOKEN"] == dotenv["OWNER_ID"] == dotenv["TAVILY_API_KEY"] == ""
 
 
 def test_stt_settings_override_defaults(tmp_path, monkeypatch):

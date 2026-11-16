@@ -345,6 +345,8 @@ class SessionApprovals:
     def __init__(self) -> None:
         self._commands: set[str] = set()
         self._paths: set[tuple[str, str]] = set()
+        self._searches: set[str] = set()
+        self._fetches: set[str] = set()
 
     def allow_command(self, command: str) -> None:
         self._commands.add(command.strip())
@@ -358,9 +360,23 @@ class SessionApprovals:
     def is_path_allowed(self, action: str, resolved_path: str) -> bool:
         return (action, resolved_path) in self._paths
 
+    def allow_search(self, query: str) -> None:
+        self._searches.add(query.strip())
+
+    def is_search_allowed(self, query: str) -> bool:
+        return query.strip() in self._searches
+
+    def allow_fetch(self, url: str) -> None:
+        self._fetches.add(url.strip())
+
+    def is_fetch_allowed(self, url: str) -> bool:
+        return url.strip() in self._fetches
+
     def clear(self) -> None:
         self._commands.clear()
         self._paths.clear()
+        self._searches.clear()
+        self._fetches.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +384,7 @@ class SessionApprovals:
 # ---------------------------------------------------------------------------
 
 class ToolPolicyEvaluator:
-    """统一评估所有工具调用的权限策略（run_shell / read_file / write_file / edit_file）。"""
+    """统一评估工具调用权限（run_shell、文件工具、web_search 与 web_fetch）。"""
 
     def __init__(
         self,
@@ -471,5 +487,10 @@ class ToolPolicyEvaluator:
             )
             if not needs_approval or self.memory.is_path_allowed(action, str(resolved)):
                 return PermissionEffect.ALLOW
+
+        if tool_name == "web_search" and self.memory.is_search_allowed(resource):
+            return PermissionEffect.ALLOW
+        if tool_name == "web_fetch" and self.memory.is_fetch_allowed(resource):
+            return PermissionEffect.ALLOW
 
         return PermissionEffect.ASK

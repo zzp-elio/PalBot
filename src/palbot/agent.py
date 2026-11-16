@@ -26,8 +26,12 @@ from palbot.tools import (
     SEND_USER_MESSAGE,
     TOOL_HANDLERS,
     TOOLS,
+    WEB_FETCH,
+    WEB_SEARCH,
     FileDelivery,
     MessageDelivery,
+    WebFetch,
+    WebSearch,
     get_workspace,
     redact_shell_output,
 )
@@ -130,7 +134,8 @@ def _tool_log_fields(name: str, args: Any) -> dict[str, Any]:
         return {}
     fields = {}
     preview_key = {"run_shell": "command", "read_file": "path",
-                   "write_file": "path", "edit_file": "path"}.get(name)
+                   "write_file": "path", "edit_file": "path",
+                   "web_search": "query", "web_fetch": "url"}.get(name)
     if preview_key is not None and isinstance(args.get(preview_key), str):
         fields["preview"] = args[preview_key]
     for key in ("content", "old_text", "new_text"):
@@ -177,6 +182,8 @@ def run_tool(
     session_path: Path | None = None,
     deliver_message: MessageDelivery | None = None,
     deliver_file: FileDelivery | None = None,
+    search: WebSearch | None = None,
+    fetch: WebFetch | None = None,
 ) -> Any:
     """执行一个 function_call；任何错误都变成文本交还给模型，让它自己调整。"""
     with tool_context(getattr(item, "call_id", "")):
@@ -209,6 +216,19 @@ def run_tool(
                         if isinstance(args, dict)
                         and {"path"} <= args.keys() <= {"path", "caption", "as_document"}
                         else "未送达：需要 path 参数，只可附加 caption 和 as_document。"
+                    )
+                elif item.name == WEB_SEARCH:
+                    res = (
+                        handler(**args, search=search, control=control)
+                        if isinstance(args, dict)
+                        and {"query"} <= args.keys() <= {"query", "max_results"}
+                        else "搜索失败：需要 query 参数，只可附加 max_results。"
+                    )
+                elif item.name == WEB_FETCH:
+                    res = (
+                        handler(**args, fetch=fetch, control=control)
+                        if isinstance(args, dict) and set(args) == {"url"}
+                        else "读取失败：只接受 url 参数。"
                     )
                 else:
                     res = handler(jobs, **args) if item.name in JOB_TOOLS else handler(**args)
@@ -338,6 +358,8 @@ def agent_loop(
     transcriber: Transcriber | None = None,
     deliver_message: MessageDelivery | None = None,
     deliver_file: FileDelivery | None = None,
+    search: WebSearch | None = None,
+    fetch: WebFetch | None = None,
 ) -> str:
     """跑完一个回合，直接往 history 里追加；返回模型最后的文字回复。
 
@@ -486,6 +508,8 @@ def agent_loop(
                         jobs=jobs,
                         deliver_message=deliver_message,
                         deliver_file=deliver_file,
+                        search=search,
+                        fetch=fetch,
                     )
                     output_item = {
                         "type": "function_call_output",
