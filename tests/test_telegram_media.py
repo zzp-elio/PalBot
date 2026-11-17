@@ -377,7 +377,7 @@ def test_album_and_following_text_keep_order_in_busy_interjection(tmp_path, down
             await adapter.on_message(
                 media_update(2, photo=photo("second"), media_group_id="a"), None,
             )
-            await until(lambda: bot.texts.count("已接收插话。") == 2)
+            await until(lambda: runtime._input.qsize() == 2)
             release.set()
             await until(lambda: len(requests) == 2 and not runtime.busy)
         finally:

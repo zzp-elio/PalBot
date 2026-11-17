@@ -14,7 +14,17 @@ import openai
 from palbot.config import available_dotenv_names
 from palbot.input import QueuedInput, merge_queued_inputs
 from palbot.jobs import ShellJobs, TaskNotification
-from palbot.logs import base_url_host, event, tool_context, turn_context
+from palbot.logs import (
+    ToolResult,
+    arg_char_counts,
+    base_url_host,
+    event,
+    log_tool_call,
+    log_tool_done,
+    tool_context,
+    tool_was_started,
+    turn_context,
+)
 from palbot.media import create_multimodal_message
 from palbot.output import TMP_DIR, deliver_tool_output, result_retention_days
 from palbot.skills import default_skills_dir, format_skills_catalog, load_skills
@@ -30,6 +40,7 @@ from palbot.tools import (
     WEB_SEARCH,
     FileDelivery,
     MessageDelivery,
+    ToolPermissionError,
     WebFetch,
     WebSearch,
     get_workspace,
@@ -129,21 +140,6 @@ def _record_turn(model: str, history: RequestHistory) -> Iterator[_TurnStats]:
             )
 
 
-def _tool_log_fields(name: str, args: Any) -> dict[str, Any]:
-    if not isinstance(args, dict):
-        return {}
-    fields = {}
-    preview_key = {"run_shell": "command", "read_file": "path",
-                   "write_file": "path", "edit_file": "path",
-                   "web_search": "query", "web_fetch": "url"}.get(name)
-    if preview_key is not None and isinstance(args.get(preview_key), str):
-        fields["preview"] = args[preview_key]
-    for key in ("content", "old_text", "new_text"):
-        if isinstance(args.get(key), str):
-            fields[f"{key}_chars"] = len(args[key])
-    return fields
-
-
 def interrupted_output(started: bool, elapsed: float | None) -> str:
     """Ctrl+C 打断工具时，给没有结果的调用补的文字。"""
     if started:
@@ -172,6 +168,12 @@ def build_system_prompt(
     return f"{prompt}\n\n{catalog}" if catalog else prompt
 
 
+def _as_tool_result(value: Any) -> ToolResult:
+    if isinstance(value, ToolResult):
+        return value
+    return ToolResult(value, executed=True)
+
+
 def run_tool(
     item,
     control: TurnControl | None = None,
@@ -189,75 +191,126 @@ def run_tool(
     with tool_context(getattr(item, "call_id", "")):
         started = time.monotonic()
         handler = TOOL_HANDLERS.get(item.name)
-        fields: dict[str, Any] = {"tool": item.name}
+        raw_arguments = item.arguments or "{}"
+        args: Any = {"_raw": raw_arguments}
+
+        def finish(result: ToolResult, *, exc_info: bool = False) -> Any:
+            log_tool_done(
+                logger, result, tool=item.name,
+                elapsed_ms=round((time.monotonic() - started) * 1000),
+                args=args, exc_info=exc_info,
+            )
+            text = result.text
+            if not isinstance(text, str) or item.name in ("read_file", SEND_USER_MESSAGE):
+                return text
+            if item.name not in ("run_shell", *JOB_TOOLS):
+                text = redact_shell_output(text, dotenv_data)
+            return deliver_tool_output(
+                text, getattr(item, "call_id", "") or item.name, get_workspace().resolve(),
+            )
+
         if handler is None:
-            event(logger, "tool.error", level=logging.WARNING, outcome="unknown_tool", **fields)
-            return f"错误：未知工具 {item.name}"
+            log_tool_call(logger, item.name, args)
+            return finish(ToolResult(
+                f"错误：未知工具 {item.name}", outcome="error",
+                error_code="unknown_tool", executed=False,
+            ))
         try:
-            args = json.loads(item.arguments or "{}")
-            fields.update(_tool_log_fields(item.name, args))
+            loaded = json.loads(raw_arguments)
+        except json.JSONDecodeError as exc:
+            log_tool_call(logger, item.name, args)
+            # 发送类工具原先把解析失败也回收成“未送达”，保持用户可见文案不变。
+            message = (
+                "未送达：发送参数或入口无效。"
+                if item.name in (SEND_USER_MESSAGE, SEND_USER_FILE)
+                else f"错误：{type(exc).__name__}: {exc}"
+            )
+            return finish(ToolResult(
+                message, outcome="invalid", error_code="invalid_args",
+                error_type=type(exc).__name__, executed=False,
+            ))
+        args = loaded if isinstance(loaded, dict) else {"_value": loaded}
+        log_tool_call(logger, item.name, args, **arg_char_counts(args))
+        try:
             if control is not None and item.name not in (SEND_USER_MESSAGE, SEND_USER_FILE):
                 control.raise_if_cancelled()
             if item.name == "run_shell":
-                res = handler(
+                value = handler(
                     **args, control=control, dotenv_data=dotenv_data,
                     sandbox_read_paths=sandbox_read_paths, session_path=session_path, jobs=jobs,
                 )
-            else:
-                if item.name == SEND_USER_MESSAGE:
-                    res = (
-                        handler(**args, deliver=deliver_message, control=control)
-                        if isinstance(args, dict) and set(args) == {"text"}
-                        else "未送达：只接受 text 参数。"
+            elif item.name == SEND_USER_MESSAGE:
+                value = (
+                    handler(**args, deliver=deliver_message, control=control)
+                    if isinstance(args, dict) and set(args) == {"text"}
+                    else ToolResult(
+                        "未送达：只接受 text 参数。", outcome="invalid",
+                        error_code="invalid_args", executed=False,
                     )
-                elif item.name == SEND_USER_FILE:
-                    res = (
-                        handler(**args, deliver=deliver_file, control=control)
-                        if isinstance(args, dict)
-                        and {"path"} <= args.keys() <= {"path", "caption", "as_document"}
-                        else "未送达：需要 path 参数，只可附加 caption 和 as_document。"
-                    )
-                elif item.name == WEB_SEARCH:
-                    res = (
-                        handler(**args, search=search, control=control)
-                        if isinstance(args, dict)
-                        and {"query"} <= args.keys() <= {"query", "max_results"}
-                        else "搜索失败：需要 query 参数，只可附加 max_results。"
-                    )
-                elif item.name == WEB_FETCH:
-                    res = (
-                        handler(**args, fetch=fetch, control=control)
-                        if isinstance(args, dict) and set(args) == {"url"}
-                        else "读取失败：只接受 url 参数。"
-                    )
-                else:
-                    res = handler(jobs, **args) if item.name in JOB_TOOLS else handler(**args)
-                event(
-                    logger, "tool.done", outcome="ok", **fields,
-                    elapsed_ms=round((time.monotonic() - started) * 1000),
-                    output_chars=len(res) if isinstance(res, str) else None,
                 )
-            if not isinstance(res, str) or item.name in ("read_file", SEND_USER_MESSAGE):
-                return res
-            # Shell 与任务结果已按启动时的环境脱敏。
-            if item.name not in ("run_shell", *JOB_TOOLS):
-                res = redact_shell_output(res, dotenv_data)
-            return deliver_tool_output(res, getattr(item, "call_id", "") or item.name,
-                                       get_workspace().resolve())
+            elif item.name == SEND_USER_FILE:
+                value = (
+                    handler(**args, deliver=deliver_file, control=control)
+                    if isinstance(args, dict)
+                    and {"path"} <= args.keys() <= {"path", "caption", "as_document"}
+                    else ToolResult(
+                        "未送达：需要 path 参数，只可附加 caption 和 as_document。",
+                        outcome="invalid", error_code="invalid_args", executed=False,
+                    )
+                )
+            elif item.name == WEB_SEARCH:
+                value = (
+                    handler(**args, search=search, control=control)
+                    if isinstance(args, dict)
+                    and {"query"} <= args.keys() <= {"query", "max_results"}
+                    else ToolResult(
+                        "搜索失败：需要 query 参数，只可附加 max_results。",
+                        outcome="invalid", error_code="invalid_args", executed=False,
+                    )
+                )
+            elif item.name == WEB_FETCH:
+                value = (
+                    handler(**args, fetch=fetch, control=control)
+                    if isinstance(args, dict) and set(args) == {"url"}
+                    else ToolResult(
+                        "读取失败：只接受 url 参数。",
+                        outcome="invalid", error_code="invalid_args", executed=False,
+                    )
+                )
+            else:
+                value = handler(jobs, **args) if item.name in JOB_TOOLS else handler(**args)
+            return finish(_as_tool_result(value))
         except TurnInterrupted:
-            raise
-        except Exception as e:
-            if item.name in (SEND_USER_MESSAGE, SEND_USER_FILE):
-                return "未送达：发送参数或入口无效。"
-            event(
-                logger, "tool.error", level=logging.WARNING, exc_info=True,
-                error_type=type(e).__name__, outcome="error", **fields,
-                elapsed_ms=round((time.monotonic() - started) * 1000),
+            log_tool_done(
+                logger, ToolResult(
+                    "cancelled", outcome="cancelled", error_code="cancelled",
+                    executed=tool_was_started(),
+                ),
+                tool=item.name, elapsed_ms=round((time.monotonic() - started) * 1000),
+                args=args,
             )
-            message = f"错误：{type(e).__name__}: {e}"
+            raise
+        except ToolPermissionError as exc:
+            message = f"错误：{type(exc).__name__}: {exc}"
             if item.name in ("run_shell", *JOB_TOOLS):
                 message = redact_shell_output(message, dotenv_data)
-            return message
+            return finish(ToolResult(
+                message, outcome="denied", error_code="denied",
+                error_type=type(exc).__name__, executed=False,
+            ))
+        except Exception as exc:
+            if item.name in (SEND_USER_MESSAGE, SEND_USER_FILE):
+                return finish(ToolResult(
+                    "未送达：发送参数或入口无效。", outcome="error",
+                    error_code="error", error_type=type(exc).__name__, executed=False,
+                ), exc_info=True)
+            message = f"错误：{type(exc).__name__}: {exc}"
+            if item.name in ("run_shell", *JOB_TOOLS):
+                message = redact_shell_output(message, dotenv_data)
+            return finish(ToolResult(
+                message, outcome="error", error_code="error",
+                error_type=type(exc).__name__, executed=False,
+            ), exc_info=True)
 
 
 def _save_interrupted_messages(

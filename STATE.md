@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- task-001 ~ task-041、task-043 ~ task-056 已完成并提交（HEAD `0a53147`）。[task-057](docs/tasks/task-057.md) 至 [task-063](docs/tasks/task-063.md) 已审查通过，纳入本次提交：共享 Runtime 与 Telegram owner 私聊（文本、图片、语音），入口展示改善，通用中途正文与文件投递，短回复排版，以及用户消息记录时间前缀。决定见 [024](docs/decisions/024-单后端多入口与Telegram私聊.md)、[025](docs/decisions/025-回合中途正文工具不复制历史消息.md)、[026](docs/decisions/026-用户消息记录时间前缀.md)。061 真机文件发送尚未收到确认，不以真机已验收计。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。 [task-064](docs/tasks/task-064.md) 已实现基础 `web_search`，用户已确认真机搜索成功（异常路径与 Telegram 入口未全部实测）。[task-065](docs/tasks/task-065.md) 已实现 `web_fetch(url)`，用户于 2026-11-16 16:56（北京时间）确认真机网页读取成功（异常路径、Telegram 入口与搜索后读取的组合流程未全部实测）。
+- task-001 ~ task-041、task-043 ~ task-056 已完成并提交（HEAD `0a53147`）。[task-057](docs/tasks/task-057.md) 至 [task-063](docs/tasks/task-063.md) 已审查通过，纳入本次提交：共享 Runtime 与 Telegram owner 私聊（文本、图片、语音），入口展示改善，通用中途正文与文件投递，短回复排版，以及用户消息记录时间前缀。决定见 [024](docs/decisions/024-单后端多入口与Telegram私聊.md)、[025](docs/decisions/025-回合中途正文工具不复制历史消息.md)、[026](docs/decisions/026-用户消息记录时间前缀.md)。061 真机文件发送尚未收到确认，不以真机已验收计。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。 [task-064](docs/tasks/task-064.md) 已实现基础 `web_search`，用户已确认真机搜索成功（异常路径与 Telegram 入口未全部实测）。[task-065](docs/tasks/task-065.md) 已实现 `web_fetch(url)`，用户于 2026-11-16 16:56（北京时间）确认真机网页读取成功（异常路径、Telegram 入口与搜索后读取的组合流程未全部实测）。[task-066](docs/tasks/task-066.md) 已增强工具调用日志：记录脱敏后的实际参数，并如实记录成败；待独立只读审查。[task-067](docs/tasks/task-067.md) 已完成「前台秘书可交互、后台任务与子 Agent」调研，见 [调研报告](docs/research/task-067-foreground-secretary-and-workers.md)；仅调研，不表示实施获批。 2026-11-17 傍晚（北京时间）已在同一报告中补充 OSS 全名单对照与 OpenAI/Anthropic/Google 一手文章；仍不表示实施获批。 同日稍后补查 LangChain 官方 Deep Agents 文章与文档，写入报告第 21–23 节及来源短 ID；仍仅为调研。 随后用同一来源 LC-03 与现行决定、代码做逐项对照，写入第 24 节；仍不表示实施获批。 同日晚间补记任务查询建议，并调研共享工作区、DAG 是否必要与长任务文档续接，写入第 25 节；仍仅为调研。同日稍后补写第 26 节完整控制流程，并另写未批准的设计草案 [docs/research/palbot-secretary-and-workers-design.md](docs/research/palbot-secretary-and-workers-design.md)；仍仅为调研与方案，不表示实施获批。 同日 22:05 后对照 Codex 只读笔记 [docs/research/task-067-oss-control-flows.md](docs/research/task-067-oss-control-flows.md)，已将若干控制点收紧写入设计草案与报告第 27 节；仍仅为调研与方案，不表示实施获批。 同日 t1041 已拍板设计草案第 10 节三项（任务目录、Turbo 继承、仓外项目仅在改该仓库时绑定）；方案整体仍待批准实施。
 
 ## 任务索引
 
@@ -74,6 +74,8 @@
 - [task-063](docs/tasks/task-063.md) | done | 给用户消息附加记录时间前缀（请求组装时注入，不改原文）
 - [task-064](docs/tasks/task-064.md) | done | 用官方 tavily-python 接入基础 web_search 函数工具
 - [task-065](docs/tasks/task-065.md) | done | 用官方 tavily-python Extract 接入通用 web_fetch(url)
+- [task-066](docs/tasks/task-066.md) | done | 工具调用日志增强：记录实际参数并如实记录成败
+- [task-067](docs/tasks/task-067.md) | done | 调研前台秘书可交互、后台任务与子 Agent（不实施）
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
@@ -82,10 +84,10 @@
 
 2026-11-16：后续方向上，后台任务与子 Agent 互相耦合，宜一并考虑；定时任务相对独立。文档（尤其 `docs/` 下任务卡、决定与调研）随代码保持最新；`docs/guide/` 可等产品更成熟后再集中更新。继续使用现有简略任务系统，不升级为企业级流程。
 
-- 调研并实现：输入与事件处理，做到后台工作时也能随时秒回
+- 调研并实现：输入与事件处理，做到后台工作时也能随时秒回。相关调研（未批准实施）见 [task-067](docs/tasks/task-067.md) / [调研报告](docs/research/task-067-foreground-secretary-and-workers.md)
 - 后台任务第一版见 [task-050](docs/tasks/task-050.md)；以下为第一版不做、以后再做：实时终端界面（与 050 的输出文件共用）、后台命令的交互输入、退出后恢复后台任务（落盘）
-- 调研并实现：任务系统，能感知多个任务及其进展
-- 调研并实现：agent team / 子 agent，但是我觉得什么事情应该直接交给当前正在跟我对话的这个“主”Agent，什么事情应该使用agent team，这个是一个应该讨论的事情，要不要设计为Agentic的形式让Agent自己判断？
+- 调研并实现：任务系统，能感知多个任务及其进展。与子 Agent 一并由 task-067 调研，实施另议
+- 调研并实现：agent team / 子 agent，但是我觉得什么事情应该直接交给当前正在跟我对话的这个“主”Agent，什么事情应该使用agent team，这个是一个应该讨论的事情，要不要设计为Agentic的形式让Agent自己判断？相关调研见 task-067，实施另议
 - 权限等后续事项见 [task-042](docs/tasks/task-042.md) 待讨论备忘，已裁决事项拆入 [task-046](docs/tasks/task-046.md) 至 [task-049](docs/tasks/task-049.md)
 - 调研并实现：用一个速度很快的审阅模型判断命令是否该执行（防 LLM 手抖，不是防黑客；需先详细调研，现在不定方案）
 - 调研并实现：记忆系统（参考备忘见 [agent-memory-references](docs/research/agent-memory-references.md)）

@@ -106,13 +106,14 @@ def test_tui_and_telegram_share_backend_and_refresh(tmp_path, monkeypatch):
                 await until(window.is_set)
                 await adapter.on_message(owner_update("排队插话"), None)
                 assert len(requests) == 2
+                assert runtime._input.qsize() == 1
                 release.set()
                 await until(lambda: any("Telegram 的回复" == msg for msg in bot.texts))
                 assert not runtime.busy
                 assert [card.text_buffer for card in app.query(AssistantMessageCard)] == [
                     "TUI 的回复",
                 ]
-                assert bot.texts == ["已接收插话。", "Telegram 的回复"]
+                assert bot.texts == ["Telegram 的回复"]
 
                 before = session.read_bytes()
                 inp.value = "/refresh"

@@ -253,8 +253,11 @@ class Runtime:
             decision = view.approval(request, control)
         except TurnInterrupted:
             raise
-        except Exception:
-            event(logger, "approval.unavailable", level=logging.WARNING)
+        except Exception as exc:
+            event(
+                logger, "approval.unavailable", level=logging.WARNING, exc_info=True,
+                stack_only=True, error_type=type(exc).__name__, error_code="callback_failed",
+            )
             return "reject"
         control.raise_if_cancelled()
         return decision

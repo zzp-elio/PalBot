@@ -36,6 +36,7 @@ from telegram.error import (
 )
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
+from palbot.logs import event
 from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView
 from palbot.telegram_format import MESSAGE_LIMIT, format_short_message
 from palbot.telegram_media import MediaRejected, receive_attachments
@@ -334,12 +335,10 @@ class TelegramEntrance:
     def _submit(self, text: str, attachments: list[Path] | None = None) -> None:
         if self._closing.is_set():
             return
-        queued = (
+        if attachments:
             self.runtime.submit(text, self.view, attachments)
-            if attachments else self.runtime.submit(text, self.view)
-        )
-        if queued:
-            self.post("已接收插话。")
+        else:
+            self.runtime.submit(text, self.view)
 
     def _queue_incoming(self, message: Message) -> None:
         now = asyncio.get_running_loop().time()
@@ -384,9 +383,12 @@ class TelegramEntrance:
             attachments = await receive_attachments(self._app.bot, messages)
         except MediaRejected as exc:
             self.post(str(exc))
-        except Exception:
-            # 网络异常可能包含带 token 的下载链接。
-            logger.warning("Telegram 附件下载或入库失败。")
+        except Exception as exc:
+            # 下载链接可能含 bot token，只记分类和脱敏栈，不记正文或文件内容。
+            event(
+                logger, "telegram.attachment_failed", level=logging.WARNING, exc_info=True,
+                stack_only=True, error_type=type(exc).__name__, error_code="receive_failed",
+            )
             self.post("附件接收失败，请重新发送。")
         else:
             caption = "\n".join(message.caption.strip() for message in messages
@@ -543,9 +545,11 @@ class TelegramEntrance:
                     control.raise_if_cancelled()
                 return await self._upload_user_file(self._app.bot, file, control) is not None
         except TimedOut as exc:
-            raise FileDeliveryError("Telegram 文件上传超时。") from exc
+            raise FileDeliveryError("Telegram 文件上传超时。", "timeout") from exc
         except TelegramError as exc:
-            raise FileDeliveryError(f"文件上传失败（{_failure_reason(exc)}）。") from exc
+            raise FileDeliveryError(
+                f"文件上传失败（{_failure_reason(exc)}）。", "telegram_error",
+            ) from exc
         finally:
             self._outbound.discard(task)
             if control is None or not control.cancelled:
@@ -556,11 +560,13 @@ class TelegramEntrance:
     ) -> Message:
         caption = self._redact(file.caption)
         if max(len(file.caption), len(caption)) > _CAPTION_LIMIT:
-            raise FileDeliveryError(f"Telegram 文件说明最多 {_CAPTION_LIMIT} 字符。")
+            raise FileDeliveryError(
+                f"Telegram 文件说明最多 {_CAPTION_LIMIT} 字符。", "invalid_args",
+            )
         with file.path.open("rb") as stream:
             size = os.fstat(stream.fileno()).st_size
             if size > _DOCUMENT_LIMIT:
-                raise FileDeliveryError("文件超过 Telegram 的 50 MB 上传上限。")
+                raise FileDeliveryError("文件超过 Telegram 的 50 MB 上传上限。", "too_large")
             upload = InputFile(
                 stream, filename=self._redact(file.path.name), read_file_handle=False,
             )

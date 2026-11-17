@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 from palbot.config import load_session_path
 from palbot.jobs import JobUnavailable, ShellJobs, stop_shell
-from palbot.logs import event
+from palbot.logs import ToolResult, begin_tool_execution, event
 from palbot.media import DEFAULT_MEDIA_DIR
 from palbot.output import MAX_OUTPUT_CHARS, RESULT_DIR, ensure_tmp_dir, result_retention_days
 from palbot.sandbox import is_seatbelt_available, wrap_seatbelt
@@ -76,6 +76,10 @@ WebFetch = Callable[[str], dict[str, str]]
 class FileDeliveryError(Exception):
     """入口可安全返回给模型的投递失败原因。"""
 
+    def __init__(self, message: str, error_code: str = "delivery_failed") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
 
 def wait_for_message_delivery(
     confirmation: Future[_DeliveryResult], control: TurnControl | None,
@@ -99,31 +103,62 @@ def wait_for_message_delivery(
 
 def send_user_message(
     text: str, *, deliver: MessageDelivery | None, control: TurnControl | None,
-) -> str:
+) -> ToolResult:
     """只向当前回合入口发送说明，入口确认后才回报送达。"""
     if not isinstance(text, str) or not text.strip():
-        return "未送达：文本为空或不是字符串。"
+        return ToolResult(
+            "未送达：文本为空或不是字符串。", outcome="invalid", error_code="invalid_args",
+        )
     if deliver is None:
-        return "未送达：当前回合没有可用的展示入口。"
+        return ToolResult(
+            "未送达：当前回合没有可用的展示入口。", outcome="error", error_code="no_entrance",
+        )
     try:
         if control is not None:
             control.raise_if_cancelled()
+        begin_tool_execution(logger, tool=SEND_USER_MESSAGE)
         delivered = deliver(text, control)
         if control is not None:
             control.raise_if_cancelled()
     except TurnInterrupted:
-        return "未送达：回合已取消。"
-    except TimeoutError:
-        return "未送达：等待入口确认超时。"
+        return ToolResult(
+            "未送达：回合已取消。", outcome="cancelled", error_code="cancelled",
+        )
+    except TimeoutError as exc:
+        event(
+            logger, "message.delivery_failed", level=logging.WARNING, exc_info=True,
+            stack_only=True, error_code="timeout", error_type=type(exc).__name__,
+        )
+        return ToolResult(
+            "未送达：等待入口确认超时。", outcome="error", error_code="timeout",
+            error_type=type(exc).__name__, executed=True,
+        )
     except CancelledError:
-        return "未送达：发送已取消。"
-    except Exception:
-        event(logger, "message.delivery_failed", level=logging.WARNING, exc_info=True,
-              stack_only=True)
-        return "未送达：入口展示失败。"
+        return ToolResult(
+            "未送达：发送已取消。", outcome="cancelled", error_code="cancelled",
+            error_type="CancelledError",
+        )
+    except Exception as exc:
+        event(
+            logger, "message.delivery_failed", level=logging.WARNING, exc_info=True,
+            stack_only=True, error_code="delivery_failed", error_type=type(exc).__name__,
+        )
+        return ToolResult(
+            "未送达：入口展示失败。", outcome="error", error_code="delivery_failed",
+            error_type=type(exc).__name__, executed=True,
+        )
     if not delivered:
-        return "未送达：入口未确认展示。"
-    return f"{MESSAGE_DELIVERED}最终答复请勿重复这段说明。"
+        event(
+            logger, "message.delivery_failed", level=logging.WARNING,
+            error_code="unconfirmed",
+        )
+        return ToolResult(
+            "未送达：入口未确认展示。", outcome="error", error_code="unconfirmed",
+            executed=True,
+        )
+    return ToolResult(
+        f"{MESSAGE_DELIVERED}最终答复请勿重复这段说明。", executed=True,
+    )
 
 
 class ToolPermissionError(PermissionError, ValueError):
@@ -307,40 +342,94 @@ def safe_path(
 def send_user_file(
     path: str, caption: str = "", as_document: bool = False,
     *, deliver: FileDelivery | None, control: TurnControl | None,
-) -> str:
+) -> ToolResult:
     """检查现有文件的读取权限，由当前入口负责投递和确认。"""
     if not isinstance(path, str) or not path.strip() or "://" in path or "\x00" in path:
-        return "未送达：path 必须是有效的本地文件路径。"
+        return ToolResult(
+            "未送达：path 必须是有效的本地文件路径。", outcome="invalid",
+            error_code="invalid_args",
+        )
     if not isinstance(caption, str) or not isinstance(as_document, bool):
-        return "未送达：caption 必须是字符串，as_document 必须是布尔值。"
+        return ToolResult(
+            "未送达：caption 必须是字符串，as_document 必须是布尔值。",
+            outcome="invalid", error_code="invalid_args",
+        )
     try:
         if control is not None:
             control.raise_if_cancelled()
         full = safe_path(path, action="read_file")
         if not stat.S_ISREG(full.stat().st_mode):
-            return "未送达：目标不是普通文件。"
+            return ToolResult(
+                "未送达：目标不是普通文件。", outcome="invalid", error_code="not_a_file",
+            )
         if deliver is None:
-            return "当前入口不支持文件投递；未上传，文件仍在本机"
+            return ToolResult(
+                "当前入口不支持文件投递；未上传，文件仍在本机",
+                outcome="error", error_code="unsupported",
+            )
+        begin_tool_execution(logger, tool=SEND_USER_FILE)
         delivered = deliver(UserFile(full, caption, as_document), control)
         if control is not None:
             control.raise_if_cancelled()
-    except (ToolPermissionError, FileDeliveryError) as exc:
-        return f"未送达：{exc}"
+    except ToolPermissionError as exc:
+        return ToolResult(
+            f"未送达：{exc}", outcome="denied", error_code="denied",
+            error_type=type(exc).__name__,
+        )
+    except FileDeliveryError as exc:
+        event(
+            logger, "file.delivery_failed", level=logging.WARNING, exc_info=True,
+            stack_only=True, error_code=exc.error_code, error_type=type(exc).__name__,
+        )
+        return ToolResult(
+            f"未送达：{exc}", outcome="error", error_code=exc.error_code,
+            error_type=type(exc).__name__, executed=True,
+        )
     except FileNotFoundError:
-        return "未送达：文件不存在。"
+        return ToolResult("未送达：文件不存在。", outcome="error", error_code="not_found")
     except TurnInterrupted:
-        return "未送达：回合已取消。"
-    except TimeoutError:
-        return "未送达：等待文件投递确认超时。"
+        return ToolResult(
+            "未送达：回合已取消。", outcome="cancelled", error_code="cancelled",
+        )
+    except TimeoutError as exc:
+        event(
+            logger, "file.delivery_failed", level=logging.WARNING, exc_info=True,
+            stack_only=True, error_code="timeout", error_type=type(exc).__name__,
+        )
+        return ToolResult(
+            "未送达：等待文件投递确认超时。", outcome="error", error_code="timeout",
+            error_type=type(exc).__name__, executed=True,
+        )
     except CancelledError:
-        return "未送达：文件投递已取消。"
-    except OSError:
-        return "未送达：无法访问本地文件。"
-    except Exception:
-        event(logger, "file.delivery_failed", level=logging.WARNING, exc_info=True,
-              stack_only=True)
-        return "未送达：文件路径无效或入口投递失败。"
-    return MESSAGE_DELIVERED if delivered else "未送达：入口未确认文件投递。"
+        return ToolResult(
+            "未送达：文件投递已取消。", outcome="cancelled", error_code="cancelled",
+            error_type="CancelledError",
+        )
+    except OSError as exc:
+        event(
+            logger, "file.delivery_failed", level=logging.WARNING, exc_info=True,
+            stack_only=True, error_code="io_error", error_type=type(exc).__name__,
+        )
+        return ToolResult(
+            "未送达：无法访问本地文件。", outcome="error", error_code="io_error",
+            error_type=type(exc).__name__,
+        )
+    except Exception as exc:
+        event(
+            logger, "file.delivery_failed", level=logging.WARNING, exc_info=True,
+            stack_only=True, error_code="delivery_failed", error_type=type(exc).__name__,
+        )
+        return ToolResult(
+            "未送达：文件路径无效或入口投递失败。", outcome="error",
+            error_code="delivery_failed", error_type=type(exc).__name__, executed=True,
+        )
+    if delivered:
+        return ToolResult(MESSAGE_DELIVERED, executed=True)
+    event(logger, "file.delivery_failed", level=logging.WARNING, error_code="unconfirmed")
+    return ToolResult(
+        "未送达：入口未确认文件投递。", outcome="error", error_code="unconfirmed",
+        executed=True,
+    )
 
 
 SUPPORTED_IMAGE_EXTS = (
@@ -377,6 +466,7 @@ def read_file(
     path: str, offset: int = 1, limit: int = DEFAULT_READ_LINES,
 ) -> str | list[dict[str, Any]]:
     full = safe_path(path, action="read_file")
+    begin_tool_execution(logger, tool="read_file")
     if not full.is_file():
         if not full.exists() and full.parent == get_workspace().resolve() / RESULT_DIR:
             return (
@@ -487,6 +577,7 @@ def _long_line_preview(body: str, path: Path, line: int, footer: str) -> str:
 
 def write_file(path: str, content: str) -> str:
     full = safe_path(path, action="write_file")
+    begin_tool_execution(logger, tool="write_file")
     full.parent.mkdir(parents=True, exist_ok=True)
     full.write_text(content, encoding="utf-8")
     return f"已写入 {path}（{len(content)} 字符）"
@@ -496,6 +587,7 @@ def edit_file(path: str, old_text: str, new_text: str) -> str:
     if not old_text:
         raise ValueError("old_text 不能为空")
     full = safe_path(path, action="edit_file")
+    begin_tool_execution(logger, tool="edit_file")
     content = full.read_text(encoding="utf-8")
     count = content.count(old_text)
     if count == 0:
@@ -615,17 +707,17 @@ def run_shell(
     session_path: Path | None = None,
     background: bool = False,
 ) -> str:
-    call_started_at = time.monotonic()
     sandboxed = False
 
-    def finish(result: str, outcome: str, exit_code: int | None = None) -> str:
-        event(
-            logger, "tool.done", tool="run_shell", preview=command, outcome=outcome,
-            elapsed_ms=round((time.monotonic() - call_started_at) * 1000),
-            output_chars=len(result), sandboxed=sandboxed, exit_code=exit_code,
-            denied=outcome == "denied",
+    def finish(result: str, outcome: str, exit_code: int | None = None) -> ToolResult:
+        executed = outcome not in {"denied", "unavailable"}
+        error_code = {
+            "error": "exit_error", "denied": "denied", "unavailable": "unavailable",
+        }.get(outcome)
+        return ToolResult(
+            result, outcome=outcome, error_code=error_code, exit_code=exit_code,
+            sandboxed=sandboxed, executed=executed,
         )
-        return result
 
     try:
         check_command_safety(command)
@@ -658,6 +750,7 @@ def run_shell(
         cmd_args = command
     values = _shell_secret_values(dotenv_data, command_env)
     read_output = _shell_output_reader(values)
+    begin_tool_execution(logger, tool="run_shell")
     try:
         job = jobs.start(
             cmd_args, shell=not sandboxed, cwd=workdir, env=command_env,
@@ -768,20 +861,21 @@ def web_search(
     *,
     search: WebSearch | None = None,
     control: TurnControl | None = None,
-) -> str:
+) -> ToolResult:
     """执行一次基础网络搜索，并把来源摘要交给模型。"""
     try:
         normalized = _parse_search_query(query)
         count = _parse_max_results(max_results)
     except ValueError as exc:
-        return str(exc)
+        return ToolResult(str(exc), outcome="invalid", error_code="invalid_args")
     if search is None:
-        return SEARCH_UNCONFIGURED
+        return ToolResult(SEARCH_UNCONFIGURED, outcome="unconfigured", error_code="unconfigured")
     if control is not None:
         control.raise_if_cancelled()
     _require_web_search_permission(normalized)
     if control is not None:
         control.raise_if_cancelled()
+    begin_tool_execution(logger, tool=WEB_SEARCH)
     try:
         results = search(normalized, count)
     except TurnInterrupted:
@@ -790,13 +884,22 @@ def web_search(
         from palbot.tavily_search import SearchError
 
         if isinstance(exc, SearchError):
-            return str(exc)
-        return "搜索失败：第三方搜索服务出现未知错误。"
+            return ToolResult(
+                str(exc), outcome="error", error_code=getattr(exc, "error_code", "unknown"),
+                error_type=type(exc).__name__, executed=True,
+            )
+        return ToolResult(
+            "搜索失败：第三方搜索服务出现未知错误。", outcome="error", error_code="unknown",
+            error_type=type(exc).__name__, executed=True, exception=exc,
+        )
     if control is not None:
         control.raise_if_cancelled()
     if not isinstance(results, list):
-        return "搜索失败：搜索结果格式无效。"
-    return format_search_results(normalized, results)
+        return ToolResult(
+            "搜索失败：搜索结果格式无效。", outcome="error", error_code="invalid_result",
+            executed=True,
+        )
+    return ToolResult(format_search_results(normalized, results), executed=True)
 
 
 
@@ -884,19 +987,20 @@ def web_fetch(
     *,
     fetch: WebFetch | None = None,
     control: TurnControl | None = None,
-) -> str:
+) -> ToolResult:
     """读取单个公开网页的正文。"""
     try:
         normalized = parse_public_http_url(url)
     except ValueError as exc:
-        return str(exc)
+        return ToolResult(str(exc), outcome="invalid", error_code="invalid_args")
     if fetch is None:
-        return FETCH_UNCONFIGURED
+        return ToolResult(FETCH_UNCONFIGURED, outcome="unconfigured", error_code="unconfigured")
     if control is not None:
         control.raise_if_cancelled()
     _require_web_fetch_permission(normalized)
     if control is not None:
         control.raise_if_cancelled()
+    begin_tool_execution(logger, tool=WEB_FETCH)
     try:
         result = fetch(normalized)
     except TurnInterrupted:
@@ -905,18 +1009,30 @@ def web_fetch(
         from palbot.tavily_search import TavilyError
 
         if isinstance(exc, TavilyError):
-            return str(exc)
-        return "读取失败：第三方搜索服务出现未知错误。"
+            return ToolResult(
+                str(exc), outcome="error", error_code=getattr(exc, "error_code", "unknown"),
+                error_type=type(exc).__name__, executed=True,
+            )
+        return ToolResult(
+            "读取失败：第三方搜索服务出现未知错误。", outcome="error", error_code="unknown",
+            error_type=type(exc).__name__, executed=True, exception=exc,
+        )
     if control is not None:
         control.raise_if_cancelled()
     if not isinstance(result, dict):
-        return "读取失败：提取结果格式无效。"
+        return ToolResult(
+            "读取失败：提取结果格式无效。", outcome="error", error_code="invalid_result",
+            executed=True,
+        )
     content = result.get("content")
     if not isinstance(content, str) or not content.strip():
-        return "读取失败：网页没有返回可用正文。"
+        return ToolResult(
+            "读取失败：网页没有返回可用正文。", outcome="error", error_code="empty",
+            executed=True,
+        )
     source = result.get("url")
     display_url = source.strip() if isinstance(source, str) and source.strip() else normalized
-    return format_fetched_page(display_url, content.strip())
+    return ToolResult(format_fetched_page(display_url, content.strip()), executed=True)
 
 
 TOOL_HANDLERS = {

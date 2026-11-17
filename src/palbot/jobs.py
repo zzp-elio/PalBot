@@ -244,8 +244,12 @@ class ShellJobs:
         job.expiry = threading.Timer(self._ttl, self._expire, args=(job,))
         job.expiry.daemon = True
         job.expiry.start()
-        event(logger, "job.stop" if reason else "job.complete", job_id=job.id,
-              state=job.state, exit_code=code, reason=reason)
+        # elapsed_ms 是单调时钟差值，不随系统墙钟调整。
+        elapsed_ms = round((job.ended_at - job.started_at) * 1000)
+        event(
+            logger, "job.stop" if reason else "job.complete", job_id=job.id,
+            state=job.state, exit_code=code, reason=reason, elapsed_ms=elapsed_ms,
+        )
 
     def _expire(self, job: ShellJob) -> None:
         with self._lock:

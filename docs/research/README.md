@@ -25,3 +25,6 @@
 - [各开源 Agent 内置哪些 skill（决定 021）](skills-builtin.md)
 - [本地语音转写候选实测与 sherpa-onnx Qwen3-ASR（task-054）](stt-local.md)
 - [记忆系统与上下文压缩：参考备忘（尚未建卡）](agent-memory-references.md)
+- [task-067：前台秘书可交互、后台任务与子 Agent（仅调研，不表示实施获批）](task-067-foreground-secretary-and-workers.md)（含 OSS 对照、三家官方文章，以及 LangChain Deep Agents 来源账本）
+- [task-067 设计草案：前台秘书与后台 Worker（调研后方案，尚未批准实施）](palbot-secretary-and-workers-design.md)
+- [task-067：四个 OSS 完整控制流程只读笔记（Codex，尚未批准实施）](task-067-oss-control-flows.md)

@@ -25,6 +25,10 @@ EXTRACT_TIMEOUT_SECONDS = 30.0
 class TavilyError(Exception):
     """已经清洗过、可以直接返回给模型的 Tavily 调用失败说明。"""
 
+    def __init__(self, message: str, error_code: str = "unknown") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
 
 SearchError = TavilyError
 
@@ -93,24 +97,26 @@ def _map_tavily_error(exc: BaseException, *, action: str) -> TavilyError:
         return exc
     prefix = "读取失败" if action == "读取" else "搜索失败"
     if isinstance(exc, InvalidAPIKeyError):
-        return TavilyError(f"{prefix}：搜索服务认证无效，请检查 TAVILY_API_KEY。")
+        return TavilyError(f"{prefix}：搜索服务认证无效，请检查 TAVILY_API_KEY。", "auth")
     if isinstance(exc, UsageLimitExceededError):
-        return TavilyError(f"{prefix}：搜索额度或速率已用尽，请稍后再试。")
+        return TavilyError(f"{prefix}：搜索额度或速率已用尽，请稍后再试。", "quota")
     if isinstance(exc, ForbiddenError):
         target = "这次读取" if action == "读取" else "这次搜索"
-        return TavilyError(f"{prefix}：当前密钥或套餐无权完成{target}。")
+        return TavilyError(f"{prefix}：当前密钥或套餐无权完成{target}。", "forbidden")
     if isinstance(exc, (TavilyTimeoutError, requests.exceptions.Timeout)):
-        return TavilyError(f"{prefix}：搜索服务超时，请稍后重试。")
+        return TavilyError(f"{prefix}：搜索服务超时，请稍后重试。", "timeout")
     if isinstance(exc, BadRequestError):
         kind = "读取请求" if action == "读取" else "搜索请求"
-        return TavilyError(f"{prefix}：{kind}不被服务接受。")
+        return TavilyError(f"{prefix}：{kind}不被服务接受。", "bad_request")
     if isinstance(exc, MissingAPIKeyError):
         if action == "读取":
-            return TavilyError("未配置：尚未设置 TAVILY_API_KEY，无法读取网页正文。")
-        return TavilyError("未配置：尚未设置 TAVILY_API_KEY，无法使用网络搜索。")
+            return TavilyError(
+                "未配置：尚未设置 TAVILY_API_KEY，无法读取网页正文。", "unconfigured",
+            )
+        return TavilyError("未配置：尚未设置 TAVILY_API_KEY，无法使用网络搜索。", "unconfigured")
     if isinstance(exc, requests.exceptions.RequestException):
-        return TavilyError(f"{prefix}：无法连接搜索服务。")
-    return TavilyError(f"{prefix}：第三方搜索服务出现未知错误。")
+        return TavilyError(f"{prefix}：无法连接搜索服务。", "unreachable")
+    return TavilyError(f"{prefix}：第三方搜索服务出现未知错误。", "unknown")
 
 
 def _source_snippets(response: Any) -> list[dict[str, str]]:
@@ -138,7 +144,7 @@ def _source_snippets(response: Any) -> list[dict[str, str]]:
 
 def _extracted_page(response: Any) -> dict[str, str]:
     if not isinstance(response, dict):
-        raise TavilyError("读取失败：提取结果格式无效。")
+        raise TavilyError("读取失败：提取结果格式无效。", "invalid_result")
     results = response.get("results")
     if isinstance(results, list):
         for item in results:
@@ -152,8 +158,8 @@ def _extracted_page(response: Any) -> dict[str, str]:
                     "content": content.strip(),
                 }
             if isinstance(content, str):
-                raise TavilyError("读取失败：网页没有返回可用正文。")
+                raise TavilyError("读取失败：网页没有返回可用正文。", "empty")
     failed = response.get("failed_results")
     if isinstance(failed, list) and failed:
-        raise TavilyError("读取失败：未能提取该网页正文。")
-    raise TavilyError("读取失败：网页没有返回可用正文。")
+        raise TavilyError("读取失败：未能提取该网页正文。", "extract_failed")
+    raise TavilyError("读取失败：网页没有返回可用正文。", "empty")

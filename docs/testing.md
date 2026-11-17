@@ -37,7 +37,7 @@
 | **`tests/test_config.py`** | 配置加载（TOML 校验与优先级、`.env` 密钥、旧环境变量回退、默认路径） | ① 配置拼错或缺失时给不出明确提示；<br/>② 新配置覆盖规则破坏旧启动方式。 |
 | **`tests/test_smoke.py`** | 极简冒烟测试（包导入、结构完整性） | 环境损坏或模块语法错误在最早阶段被拦截。 |
 | **`tests/test_security.py`** | Shell 拆段、权限模式、底线及精确授权 | 防止只读判断或权限优先级回退。 |
-| **`tests/test_logs.py`** | 用临时目录验证 TUI/CLI 日志、脱敏、轮转和诊断事件 | 防止正文或凭证落盘，以及误判工具和推理重试结果。 |
+| **`tests/test_logs.py`** | 用临时目录验证 TUI/CLI 日志、工具实际参数、脱敏截断、真实成败和轮转 | 防止凭证或对话正文落盘，并避免把工具失败记成成功。 |
 | **`tests/test_sandbox.py`** | Seatbelt 规则生成、路径转义和规则顺序 | 避免错误规则开放本应保护的路径。 |
 | **`tests/test_sandbox_live.py`** | 在 macOS 的 sandbox-exec 中执行本地命令 | 验证实际文件访问与证书限制，需 macOS 原生沙箱。 |
 | **`tests/test_tui_approval.py`** | TUI 审批弹窗、按键和授权回调 | 防止取消、拒绝和本会话授权被误处理。 |
