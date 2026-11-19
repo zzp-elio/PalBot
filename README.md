@@ -15,6 +15,8 @@ uv run palbot                        # 启动 PalBot（默认 TUI；加 --cli �
 uv run python scripts/check_tasks.py # 检查任务卡与状态一致性
 ```
 
+在终端运行 `uv run palbot --telegram` 可单独使用 Telegram 私聊。按 `Ctrl+C`，或向 PalBot 进程发 `SIGTERM`（例如 `kill -TERM <PalBot进程PID>`），都会触发已有的退出清理。PalBot 会请求取消当前回合、关闭 Telegram 并回收受管 Shell 作业。强制终止或断电可能跳过清理，SDK 请求卡住时也可能无法立即停止。
+
 ## Skills
 
 将技能放在 `~/.palbot/skills/<name>/SKILL.md`，在文件开头的 YAML frontmatter 写入 `name` 和 `description`。PalBot 每轮刷新清单，按需读取对应的技能文件。

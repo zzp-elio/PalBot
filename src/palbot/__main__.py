@@ -1,28 +1,51 @@
 import argparse
+import signal
 import sys
-
-
-def _wait_for_interrupt() -> None:
-    from threading import Event
-
-    Event().wait()
+from contextlib import ExitStack
+from os import close, pipe, read, write
 
 
 def _run_telegram() -> None:
-    from palbot.runtime import open_runtime
-    from palbot.telegram import open_telegram
+    stopping = False
+    with ExitStack() as resources:
+        read_fd, write_fd = pipe()
+        resources.callback(close, read_fd)
+        resources.callback(close, write_fd)
 
-    with open_runtime("telegram") as runtime, open_telegram(runtime) as (telegram, notice):
-        if telegram is None:
-            raise SystemExit(notice)
-        for warning in runtime.skill_warnings:
-            print(f"技能告警：{warning}")
-        runtime.start(telegram.view)
-        telegram.start()
-        print("PalBot Telegram 已启动。按 Ctrl+C 退出。")
+        def request_stop(_signum: int, _frame: object) -> None:
+            nonlocal stopping
+            if not stopping:
+                stopping = True
+                # 管道记住提前到达的信号，也能唤醒正在等待的主线程。
+                write(write_fd, b"\0")
+
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(signum, request_stop)
+            resources.callback(signal.signal, signum, previous)
+
+        from palbot.runtime import open_runtime
+        from palbot.telegram import open_telegram
+
+        if stopping:
+            return
+        runtime = resources.enter_context(open_runtime("telegram"))
         try:
-            _wait_for_interrupt()
-        except KeyboardInterrupt:
+            if stopping:
+                return
+            telegram, notice = resources.enter_context(open_telegram(runtime))
+            if telegram is None:
+                raise SystemExit(notice)
+            for warning in runtime.skill_warnings:
+                print(f"技能告警：{warning}")
+            if stopping:
+                return
+            runtime.start(telegram.view)
+            if stopping:
+                return
+            telegram.start()
+            print("PalBot Telegram 已启动。按 Ctrl+C 退出。")
+            read(read_fd, 1)
+        finally:
             runtime.stop()
 
 

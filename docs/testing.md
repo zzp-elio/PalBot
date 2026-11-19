@@ -63,3 +63,11 @@ uv run ruff check .
 # 3. 运行任务卡与 STATE.md 强一致性检查
 uv run python scripts/check_tasks.py
 ```
+
+### Telegram 独立入口退出回归
+
+`tests/test_entrypoint_signals.py` 在临时 HOME 里用假 Runtime 和假 Telegram 启动测试子进程。测试只向自己创建的进程发送真实 `SIGTERM` 或 `SIGINT`，核对停收和取消、关闭顺序及实例锁能否重新取得。另用模拟回调覆盖启动中停止、重复信号与处理器恢复。`tests/test_telegram.py` 使用假的 Telegram 应用验证实际适配器的关闭流程。测试期间不接真实 Telegram、模型 API 或正在运行的 PalBot。真实网络收尾和 SDK 卡住时的退出耗时需要另行验证。
+
+```bash
+uv run --no-sync --offline --no-env-file pytest tests/test_entrypoint_signals.py tests/test_telegram.py tests/test_runtime.py tests/test_agent.py
+```

@@ -3,6 +3,8 @@
 import asyncio
 import json
 import logging
+import os
+import signal
 import sys
 import threading
 from pathlib import Path
@@ -460,13 +462,16 @@ def test_headless_switch_and_help(monkeypatch, tmp_path, capsys):
     fake = FakeApplication()
     install_fake_application(monkeypatch, fake)
 
-    def wait():
+    def read(fd, size):
         assert fake.polled.wait(3)
-        raise KeyboardInterrupt
+        handler = signal.getsignal(signal.SIGINT)
+        assert callable(handler)
+        handler(signal.SIGINT, None)
+        return os.read(fd, size)
 
     # 仅替换主入口的等待，不影响 Runtime 与 Telegram 的线程同步。
     from palbot import __main__
-    monkeypatch.setattr(__main__, "_wait_for_interrupt", wait)
+    monkeypatch.setattr(__main__, "read", read)
     monkeypatch.setattr(PalBotApp, "run", lambda _self: pytest.fail("headless started Textual"))
     monkeypatch.setattr(sys, "argv", ["palbot", "--telegram"])
     main()
@@ -476,6 +481,14 @@ def test_headless_switch_and_help(monkeypatch, tmp_path, capsys):
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 0 and "--telegram" in capsys.readouterr().out
+
+
+def test_headless_missing_telegram_config(monkeypatch, tmp_path):
+    fake_environment(monkeypatch, tmp_path, telegram=False)
+    monkeypatch.setattr(sys, "argv", ["palbot", "--telegram"])
+
+    with pytest.raises(SystemExit, match="Telegram 未启用"):
+        main()
 
 
 def test_startup_failure_keeps_token_out_of_diagnostics(monkeypatch, tmp_path, caplog):
