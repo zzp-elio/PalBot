@@ -125,3 +125,32 @@ CREATE TABLE worker_approvals (
     UNIQUE (old_run_id)
 );
 """
+
+WORKER_SCHEMA = """
+CREATE TABLE worker_executions (
+    run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+    nonce TEXT NOT NULL,
+    repo_key TEXT,
+    pid INTEGER,
+    stopped INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT,
+    approval_id TEXT,
+    checkpoint_id TEXT,
+    revision INTEGER NOT NULL
+);
+CREATE TABLE worker_jobs (
+    run_id TEXT NOT NULL REFERENCES worker_executions(run_id),
+    job_id TEXT NOT NULL,
+    call_id TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    output_path TEXT NOT NULL,
+    stopped INTEGER NOT NULL DEFAULT 0,
+    exit_code INTEGER,
+    summary TEXT,
+    PRIMARY KEY (run_id, job_id)
+);
+CREATE TABLE worker_report_calls (
+    report_id TEXT PRIMARY KEY NOT NULL,
+    payload TEXT NOT NULL
+);
+"""

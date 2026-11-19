@@ -25,7 +25,7 @@ from typing import Any, Literal, TypeVar
 from urllib.parse import urlparse
 
 from palbot.config import load_session_path
-from palbot.jobs import JobUnavailable, ShellJobs, stop_shell
+from palbot.jobs import JobUnavailable, ShellJobs
 from palbot.logs import ToolResult, begin_tool_execution, event
 from palbot.media import DEFAULT_MEDIA_DIR
 from palbot.output import MAX_OUTPUT_CHARS, RESULT_DIR, ensure_tmp_dir, result_retention_days
@@ -865,7 +865,7 @@ def run_shell(
             return finish(f"exit_code: {code}\n{output}", "ok" if code == 0 else "error", code)
     except BaseException:
         if not job.background:
-            stop_shell(process)
+            job.stop_process()
             job.finish_output()
         raise
     finally:

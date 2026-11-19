@@ -94,6 +94,10 @@ class RequestHistory:
     interrupted: bool = False
 
 
+class WorkerRunEnded(Exception):
+    """受控执行结束，供内部单班包装层结算。"""
+
+
 @dataclass
 class _TurnStats:
     rounds: int = 0
@@ -113,6 +117,9 @@ def _record_turn(model: str, history: RequestHistory) -> Iterator[_TurnStats]:
             yield stats
         except WorkerApprovalPending:
             stats.outcome = "pending_approval"
+            raise
+        except WorkerRunEnded as exc:
+            stats.outcome = str(exc)
             raise
         except (KeyboardInterrupt, TurnInterrupted):
             stats.outcome = "interrupted"
@@ -197,6 +204,7 @@ def run_tool(
     tasks: TaskCoordinator | None = None,
     worker: ToolContext | None = None,
     worker_hooks: WorkerToolHooks | None = None,
+    on_result: Callable[[ToolResult], None] | None = None,
 ) -> Any:
     """执行一个 function_call；任何错误都变成文本交还给模型，让它自己调整。"""
     with tool_context(getattr(item, "call_id", "")):
@@ -206,6 +214,8 @@ def run_tool(
         args: Any = {"_raw": raw_arguments}
 
         def finish(result: ToolResult, *, exc_info: bool = False) -> Any:
+            if on_result is not None:
+                on_result(result)
             log_tool_done(
                 logger, result, tool=item.name,
                 elapsed_ms=round((time.monotonic() - started) * 1000),
@@ -454,6 +464,9 @@ def agent_loop(
     tasks: TaskCoordinator | None = None,
     worker: ToolContext | None = None,
     worker_hooks: WorkerToolHooks | None = None,
+    before_request: Callable[[], None] | None = None,
+    stop_after_tool: Callable[[], bool] | None = None,
+    on_tool_result: Callable[[ToolResult], None] | None = None,
 ) -> str:
     """跑完一个回合，直接往 history 里追加；返回模型最后的文字回复。
 
@@ -497,6 +510,8 @@ def agent_loop(
             turn.phase = "request"
             if control is not None:
                 control.raise_if_cancelled()
+            if before_request is not None:
+                before_request()
             turn.rounds += 1
             create_kwargs = {
                 "model": model,
@@ -610,6 +625,16 @@ def agent_loop(
                     call_start_time = None
                     if control is not None:
                         control.raise_if_cancelled()
+                    if stop_after_tool is not None and stop_after_tool():
+                        for skipped in calls[current_idx:]:
+                            item = {
+                                "type": "function_call_output", "call_id": skipped.call_id,
+                                "output": "本班已提交正式报告，未执行此调用。",
+                            }
+                            history.append(item)
+                            on_item(item)
+                        turn.outcome = "reported"
+                        return last_text
                     if on_tool_call is not None:
                         on_tool_call(call.name, call.arguments)
                     call_start_time = time.monotonic()
@@ -624,6 +649,7 @@ def agent_loop(
                         tasks=tasks,
                         worker=worker,
                         worker_hooks=worker_hooks,
+                        on_result=on_tool_result,
                     )
                     output_item = {
                         "type": "function_call_output",
@@ -636,6 +662,9 @@ def agent_loop(
                     call_start_time = None
                     if control is not None:
                         control.raise_if_cancelled()
+                if stop_after_tool is not None and stop_after_tool():
+                    turn.outcome = "reported"
+                    return last_text
             except WorkerApprovalPending as exc:
                 for index, pending_call in enumerate(calls[current_idx:]):
                     item = {

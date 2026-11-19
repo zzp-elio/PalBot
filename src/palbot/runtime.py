@@ -8,7 +8,7 @@ import logging
 import queue
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,6 +45,7 @@ from palbot.tools import (
     set_workspace,
 )
 from palbot.turn_control import TurnControl, TurnInterrupted
+from palbot.worker_runtime import WorkerSupervisor
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,7 @@ class Runtime:
         search: WebSearch | None = None,
         fetch: WebFetch | None = None,
         tasks: TaskCoordinator | None = None,
+        workers: WorkerSupervisor | None = None,
     ) -> None:
         self.client = client
         self.model = model
@@ -105,6 +107,7 @@ class Runtime:
         self.search = search
         self.fetch = fetch
         self.tasks = tasks
+        self.workers = workers
         digest = hashlib.sha256(str(session_path).encode("utf-8")).hexdigest()
         self.cache_key = cache_key or f"palbot-{digest[:12]}"
         self.request_history = RequestHistory()
@@ -144,6 +147,8 @@ class Runtime:
 
     def stop(self) -> None:
         """立即停收并请求中断，供界面退出时调用。"""
+        if self.workers is not None:
+            self.workers.request_shutdown()
         with self._lock:
             self._closed = True
             self._wake.set()
@@ -163,6 +168,8 @@ class Runtime:
                 self._history_closed = True
             if get_approval_handler() == self._approve:
                 set_approval_handler(None)
+        if self.workers is not None:
+            self.workers.close()
 
     @property
     def busy(self) -> bool:
@@ -435,19 +442,30 @@ def open_runtime(
         client = OpenAI(api_key=config.api_key, base_url=config.base_url)
         history = load_history(config.session_path)
         data_dir = Path.home() / ".palbot"
-        with closing(TaskStore(task_db_path or data_dir / "tasks.sqlite",
-                               task_root or data_dir / "tasks")) as store:
+        store = TaskStore(
+            task_db_path or data_dir / "tasks.sqlite", task_root or data_dir / "tasks",
+        )
+        workers = None
+        try:
             service = make_tavily_search()
+            tasks = TaskCoordinator(store)
+            workers = WorkerSupervisor(tasks)
+            workers.recover()
             runtime = Runtime(
                 client, config.model, config.session_path, history,
                 dotenv_data=dotenv_data, sandbox_read_paths=config.sandbox_read_paths,
                 transcriber=transcriber, skill_warnings=skill_warnings,
                 search=service,
                 fetch=None if service is None else service.fetch,
-                tasks=TaskCoordinator(store),
+                tasks=tasks,
+                workers=workers,
             )
             with app_logging(logger, ui, config, config.session_path, len(history)):
                 try:
                     yield runtime
                 finally:
                     runtime.close()
+        finally:
+            # 超时后监督线程可能仍在交接。账本无常驻连接，不能提前封住它的写入。
+            if workers is None or workers.finished.is_set():
+                store.close()

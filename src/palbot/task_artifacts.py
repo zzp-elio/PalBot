@@ -45,6 +45,7 @@ class TaskArtifacts:
 
     def snapshot(
         self, task_id: str, run_id: str, source: Path, *, revision: int, creator: str,
+        validate_source: Callable[[Path], None] | None = None,
     ) -> dict[str, Any]:
         """冻结一个由任务提供的普通文件，先耐久写字节再登记引用。"""
         with self.store._database() as db:
@@ -71,6 +72,8 @@ class TaskArtifacts:
             or not (in_task_dir or source.is_relative_to(work_dir))
         ):
             raise TaskStoreError("成果路径不在本任务允许的目录内")
+        if validate_source is not None:
+            validate_source(source)
         artifact_id = uuid4().hex
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         sync_directory(self.root.parent)
@@ -182,7 +185,8 @@ class TaskArtifacts:
             stopping = db.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
             if kind == "stopped" and stopping[0] not in ("paused", "closed"):
                 raise TaskStoreError("本班没有已记录的停手意图")
-            if db.execute(
+            # 正式报告签收后，原班仍可在收尾时留下检查点。
+            if kind != "note" and db.execute(
                 "SELECT 1 FROM task_reports WHERE run_id=? AND kind!='note'", (run_id,),
             ).fetchone():
                 raise TaskStoreError("该班已有正式报告")
@@ -268,6 +272,12 @@ class TaskArtifacts:
                 "SELECT task_id,run_id,report_id,kind FROM task_reports"
                 " WHERE settled_at IS NULL ORDER BY rowid",
             )]
+
+    def report_receipt(self, task_id: str, report_id: str) -> dict[str, Any] | None:
+        """读取已签收报告的程序回执。"""
+        with self.store._database() as db:
+            report = self._report(db, task_id, report_id)
+            return self._report_receipt(report) if report is not None else None
 
     def unconfirmed_artifacts(self, task_id: str) -> list[dict[str, Any]]:
         """列出已冻结但还没有任何报告认领的文件，供秘书核对。"""

@@ -54,7 +54,7 @@ def test_register_and_reopen_without_starting_anything(store, tmp_path):
         assert rows(store, "SELECT generation, started_at FROM runs") == [
             ("boot-1", None), ("boot-1", None),
         ]
-        assert rows(store, "PRAGMA user_version") == [(3,)]
+        assert rows(store, "PRAGMA user_version") == [(4,)]
         assert rows(store, "PRAGMA journal_mode") == [("wal",)]
 
 

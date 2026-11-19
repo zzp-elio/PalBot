@@ -113,7 +113,7 @@ class TaskMessages:
 
     def write_history(
         self, path: Path, history_id: str, source_message_ids: tuple[str, ...], item: dict,
-    ) -> None:
+    ) -> dict:
         """先持久绑定交接目标，再同步 JSONL，最后确认并移除待交接项。"""
         if not history_id or not source_message_ids or len(set(source_message_ids)) != len(
             source_message_ids
@@ -141,7 +141,7 @@ class TaskMessages:
                 ) != (history_id, str(path), digest):
                     raise TaskStoreError("消息已有不同的会话交接目标")
             if all(row["history_written_at"] is not None for row in rows):
-                return
+                return stamped
             db.execute(
                 "INSERT OR IGNORE INTO history_handoffs VALUES (?,?,?)",
                 (history_id, str(path), payload),
@@ -161,6 +161,7 @@ class TaskMessages:
             db.executemany("DELETE FROM task_inbox WHERE message_id=?",
                            [(source,) for source in source_message_ids])
             db.execute("DELETE FROM history_handoffs WHERE history_id=?", (history_id,))
+        return stamped
 
     def recover_history_handoffs(self) -> None:
         """从账本恢复待写会话内容，只完成交接，不发起模型请求。"""

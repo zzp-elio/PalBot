@@ -15,7 +15,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from html import escape, unescape
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import BinaryIO, Literal, Protocol
 
 from palbot.logs import event
 from palbot.output import deliver_tool_output
@@ -96,6 +96,10 @@ class JobUnavailable(Exception):
     """当前会话已关闭或达到运行上限。"""
 
 
+class JobLease(Protocol):
+    def close(self) -> None: ...
+
+
 @dataclass
 class ShellJob:
     id: str
@@ -115,6 +119,14 @@ class ShellJob:
     expiry: threading.Timer | None = None
     owner: JobOwner | None = None
     call_id: str | None = None
+    lease: JobLease | None = None
+
+    def stop_process(self) -> None:
+        if self.lease is None:
+            stop_shell(self.process)
+        else:
+            self.lease.close()
+            self.process.wait(timeout=3)
 
     def summary(self) -> str:
         status = f"退出码 {self.exit_code}" if self.exit_code is not None else ""
@@ -140,6 +152,9 @@ class ShellJobs:
     def __init__(
         self, notify: Callable[[TaskNotification], None], *,
         max_running: int = MAX_RUNNING_JOBS, ttl: float = COMPLETED_JOB_TTL,
+        managed_spawner: Callable[..., tuple[subprocess.Popen, JobLease]] | None = None,
+        managed_output: Path | None = None,
+        managed_result: Callable[[ShellJob], None] | None = None,
     ) -> None:
         self._notify = notify
         self._max_running = max_running
@@ -149,6 +164,9 @@ class ShellJobs:
         self._directory: tempfile.TemporaryDirectory | None = None
         self._next_id = 0
         self._closed = False
+        self._managed_spawner = managed_spawner
+        self._managed_output = managed_output
+        self._managed_result = managed_result
 
     def __enter__(self) -> ShellJobs:
         return self
@@ -168,18 +186,25 @@ class ShellJobs:
             running = sum(job.state == "running" for job in self._entries.values())
             if running >= self._max_running:
                 raise JobUnavailable(f"已达 {self._max_running} 个任务的运行上限，请先停止或等待")
-            if self._directory is None:
+            if self._directory is None and self._managed_output is None:
                 home = Path.home() / ".palbot"
                 home.mkdir(mode=0o700, exist_ok=True)
                 self._directory = tempfile.TemporaryDirectory(prefix="shell-", dir=home)
             self._next_id += 1
             job_id = str(self._next_id)
-            output = Path(self._directory.name) / f"{job_id}.log"
+            folder = self._managed_output or Path(self._directory.name)
+            output = folder / f"{job_id}.log"
             spool = None
+            lease = None
             try:
                 fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "wb") as stream:
-                    if sandboxed:
+                    if self._managed_spawner is not None:
+                        process, lease = self._managed_spawner(
+                            args, shell=shell, cwd=cwd, env=env, stdout=stream,
+                            output=output, job_id=job_id, owner=owner, call_id=call_id,
+                        )
+                    elif sandboxed:
                         # Seatbelt 保持拒写私有目录，沙箱外的进程只把管道转存到文件。
                         read_fd, write_fd = os.pipe()
                         with os.fdopen(read_fd, "rb") as source, os.fdopen(write_fd, "wb") as sink:
@@ -197,7 +222,7 @@ class ShellJobs:
                 raise
             job = ShellJob(
                 job_id, command, process, output, cwd, read_output, time.monotonic(), spool,
-                owner=owner, call_id=call_id,
+                owner=owner, call_id=call_id, lease=lease,
             )
             self._entries[job.id] = job
         event(logger, "job.start", job_id=job.id, pid=process.pid)
@@ -217,16 +242,26 @@ class ShellJobs:
         with self._lock:
             if self._closed:
                 raise JobUnavailable("PalBot 正在退出，无法转后台")
-            threading.Thread(target=self._watch, args=(job,), daemon=True).start()
             job.background = True
+            threading.Thread(target=self._watch, args=(job,), daemon=True).start()
             event(logger, "job.background", job_id=job.id)
 
     def release_foreground(self, job: ShellJob) -> None:
         """前台命令结束或取消后释放文件与名额。"""
+        if job.lease is not None and not job.background:
+            job.lease.close()
+            if job.process.poll() is not None:
+                job.exit_code = job.process.returncode
+                self._managed_result(job)
         with self._lock:
             if not job.background:
                 self._entries.pop(job.id, None)
-                job.output_path.unlink(missing_ok=True)
+                if job.lease is None:
+                    job.output_path.unlink(missing_ok=True)
+
+    def has_pending_jobs(self) -> bool:
+        with self._lock:
+            return any(job.state == "running" for job in self._entries.values())
 
     def _watch(self, job: ShellJob) -> None:
         code = job.process.wait()
@@ -234,8 +269,15 @@ class ShellJobs:
         with self._lock:
             if self._closed or job.stopping:
                 return
+            if job.lease is not None:
+                job.lease.close()
+                job.exit_code = code
+                self._managed_result(job)
             self._finish(job, code)
-            output = job.read_output(job.output_path)
+            output = job.read_output(job.output_path) if job.lease is None else ""
+        if job.lease is not None:
+            self._notify(TaskNotification(job.summary()))
+            return
         notice = TaskNotification(deliver_tool_output(
             f"{job.summary()}\n{output}", f"job-{job.id}-complete", job.workspace,
         ))
@@ -246,9 +288,10 @@ class ShellJobs:
         job.ended_at = time.monotonic()
         job.exit_code = code
         job.reason = reason
-        job.expiry = threading.Timer(self._ttl, self._expire, args=(job,))
-        job.expiry.daemon = True
-        job.expiry.start()
+        if job.lease is None:
+            job.expiry = threading.Timer(self._ttl, self._expire, args=(job,))
+            job.expiry.daemon = True
+            job.expiry.start()
         # elapsed_ms 是单调时钟差值，不随系统墙钟调整。
         elapsed_ms = round((job.ended_at - job.started_at) * 1000)
         event(
@@ -290,10 +333,13 @@ class ShellJobs:
             if job.state != "running" or job.process.poll() is not None or job.stopping:
                 return f"{job.summary()}（进程已结束或正在停止）"
             job.stopping = True
-        stop_shell(job.process)
+        job.stop_process()
         job.finish_output()
         with self._lock:
             if not self._closed:
+                if job.lease is not None:
+                    job.exit_code = job.process.returncode
+                    self._managed_result(job)
                 self._finish(job, job.process.returncode, reason="killed")
             return f"已停止任务 #{job_id}"
 
@@ -306,6 +352,10 @@ class ShellJobs:
             jobs = list(self._entries.values())
             self._entries.clear()
             running = [job for job in jobs if job.state == "running"]
+            for job in running:
+                if job.lease is not None:
+                    job.lease.close()
+            running = [job for job in running if job.lease is None]
             for job in running:
                 _signal_group(job.process, signal.SIGTERM)
             deadline = time.monotonic() + 0.5
