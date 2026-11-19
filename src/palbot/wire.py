@@ -23,7 +23,9 @@ logger = logging.getLogger(__name__)
 # 本地专有字段：仅用于本地会话记录和控制流，绝不发给上游 API。
 # 例如 "interrupted" 记录该消息因用户按 Ctrl+C 或断流而被打断；
 # 若发给 API，OpenAI 网关会报 400 Extra inputs are not permitted。
-LOCAL_KEYS: tuple[str, ...] = ("interrupted", "input_source", "recorded_at")
+LOCAL_KEYS: tuple[str, ...] = (
+    "interrupted", "input_source", "recorded_at", "message_id", "source_message_ids",
+)
 
 
 def format_recorded_time(value: object) -> str:

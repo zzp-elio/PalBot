@@ -1,7 +1,9 @@
 """会话历史持久化：追加写 JSONL、启动时加载并修复未配对工具调用。"""
 
+import fcntl
 import json
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -51,6 +53,7 @@ def append_items(path: Path, items: list[dict]) -> None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
         for item in items:
             ts = datetime.now().astimezone().isoformat()
             entry = {
@@ -61,6 +64,61 @@ def append_items(path: Path, items: list[dict]) -> None:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
             item["recorded_at"] = ts
         f.flush()
+
+
+def sync_directory(path: Path) -> None:
+    """同步目录项，保证新写入的文件名也能在恢复时找到。"""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def append_durable_item(path: Path, item: dict) -> None:
+    """持有独占写锁修复未完成尾行、按本地 ID 去重并同步文件。"""
+    identity = item["message_id"]
+    if not isinstance(identity, str) or not identity:
+        raise ValueError("耐久会话项需要稳定的 message_id")
+    content = {key: value for key, value in item.items() if key != "recorded_at"}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    found = False
+    with path.open("a+b") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        while line := f.readline():
+            final_without_newline = not line.endswith(b"\n")
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                if final_without_newline:
+                    f.truncate(f.tell() - len(line))
+                    break
+                raise ValueError("会话包含损坏的完整行，保留现场待核对") from exc
+            if not isinstance(entry, dict):
+                raise ValueError("会话包含无法识别的完整行，保留现场待核对")
+            existing = entry.get("item") if entry.get("type") == "item" else entry
+            if isinstance(existing, dict) and existing.get("message_id") == identity:
+                existing = {key: value for key, value in existing.items() if key != "recorded_at"}
+                if existing != content or found:
+                    raise ValueError("会话中的 message_id 重复或内容冲突")
+                found = True
+                item["recorded_at"] = entry.get("ts")
+            if final_without_newline:
+                # 旧文件可能最后一条完整但没有换行，保留记录并补好分隔。
+                f.write(b"\n")
+                break
+        if not found:
+            ts = datetime.now().astimezone().isoformat()
+            entry = {"type": "item", "ts": ts, "item": content}
+            f.write((json.dumps(entry, ensure_ascii=False) + "\n").encode())
+            item["recorded_at"] = ts
+        # 重试看到同一条记录时也要同步，它可能在上次 fsync 前被进程终止。
+        f.flush()
+        os.fsync(f.fileno())
+        sync_directory(path.parent)
 
 
 def load_history(path: Path) -> list[dict]:

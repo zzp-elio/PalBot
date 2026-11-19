@@ -1,0 +1,162 @@
+"""可恢复的出站记录，发送由调用方提供的 transport 执行。"""
+
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+from uuid import uuid4
+
+from palbot.task_store import TaskStore, TaskStoreError
+
+
+@dataclass(frozen=True)
+class OutboxPart:
+    kind: str
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class SendResult:
+    status: str
+    receipt: str
+    retry_at: float | None = None
+
+
+class TaskOutbox:
+    def __init__(self, store: TaskStore) -> None:
+        self.store = store
+
+    def enqueue(
+        self, outbox_id: str, parts: tuple[OutboxPart, ...], *,
+        source_message_id: str | None = None,
+    ) -> str:
+        """同事务写出站意图和来源回执，清除已交接的待办。"""
+        if not outbox_id or not parts or any(part.kind not in ("text", "file") for part in parts):
+            raise TaskStoreError("出站意图需要稳定 ID 和有效分段")
+        serialized = [(part.kind, json.dumps(part.payload, sort_keys=True)) for part in parts]
+        digest = self.store._digest(source_message_id, *(
+            self.store._digest(kind, payload) for kind, payload in serialized
+        ))
+        with self.store._write() as db:
+            old = db.execute(
+                "SELECT * FROM task_outbox WHERE outbox_id=? OR source_message_id=?",
+                (outbox_id, source_message_id),
+            ).fetchall()
+            if old:
+                if len(old) != 1 or old[0]["params_digest"] != digest:
+                    raise TaskStoreError("出站意图与原记录冲突")
+                return old[0]["outbox_id"]
+            if source_message_id is not None:
+                source = db.execute(
+                    "SELECT target,history_id,accepted_at FROM task_messages WHERE message_id=?",
+                    (source_message_id,),
+                ).fetchone()
+                if source is None or source["target"] != "secretary" or (
+                    source["history_id"] is not None and source["accepted_at"] is None
+                ):
+                    raise TaskStoreError("仅可接收已核验的秘书待办")
+            db.execute("INSERT INTO task_outbox VALUES (?,?,?)",
+                       (outbox_id, source_message_id, digest))
+            db.executemany(
+                "INSERT INTO task_outbox_parts (outbox_id,part,kind,payload,status)"
+                " VALUES (?,?,?,?,'pending')",
+                [(outbox_id, i, kind, payload)
+                 for i, (kind, payload) in enumerate(serialized)],
+            )
+            if source_message_id is not None:
+                db.execute(
+                    "UPDATE task_messages SET accepted_at=COALESCE(accepted_at,CURRENT_TIMESTAMP)"
+                    " WHERE message_id=?", (source_message_id,),
+                )
+                db.execute("DELETE FROM task_inbox WHERE message_id=?", (source_message_id,))
+        return outbox_id
+
+    def claim_outbox(self, outbox_id: str, *, now: float) -> dict[str, Any] | None:
+        """耐久领取首个未送达分段。未知结果阻止自动发送后续分段。"""
+        with self.store._write() as db:
+            row = db.execute(
+                "SELECT * FROM task_outbox_parts WHERE outbox_id=? AND status!='sent'"
+                " ORDER BY part LIMIT 1", (outbox_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["status"] != "pending" and not (
+                row["status"] == "definite_failure" and row["retry_at"] is not None
+                and row["retry_at"] <= now
+            ):
+                return None
+            claim_id = uuid4().hex
+            db.execute(
+                "UPDATE task_outbox_parts SET status='sending',claim_id=?,"
+                " receipt=NULL,retry_at=NULL"
+                " WHERE outbox_id=? AND part=?", (claim_id, outbox_id, row["part"]),
+            )
+            return {**dict(row), "status": "sending", "claim_id": claim_id,
+                    "receipt": None, "retry_at": None, "payload": json.loads(row["payload"])}
+
+    def complete_outbox(
+        self, outbox_id: str, part: int, claim_id: str, result: SendResult,
+    ) -> None:
+        """结算本次领取，旧领取不能覆盖恢复结果或新重试。"""
+        if (
+            result.status not in ("sent", "definite_failure", "unknown")
+            or not result.receipt
+            or (result.retry_at is not None and result.status != "definite_failure")
+        ):
+            raise TaskStoreError("无效的出站结算")
+        with self.store._write() as db:
+            row = db.execute(
+                "SELECT * FROM task_outbox_parts WHERE outbox_id=? AND part=? AND claim_id=?",
+                (outbox_id, part, claim_id),
+            ).fetchone()
+            if row is None:
+                raise TaskStoreError("出站领取已失效")
+            if row["status"] != "sending":
+                if (row["status"], row["receipt"], row["retry_at"]) == (
+                    result.status, result.receipt, result.retry_at,
+                ):
+                    return
+                raise TaskStoreError("出站领取已有不同结算")
+            db.execute(
+                "UPDATE task_outbox_parts SET status=?,receipt=?,retry_at=?"
+                " WHERE outbox_id=? AND part=?",
+                (result.status, result.receipt, result.retry_at, outbox_id, part),
+            )
+
+    def recover_sending(self) -> None:
+        """在独占启动期处理上次未结算的发送，不调用发送端。"""
+        with self.store._write() as db:
+            db.execute(
+                "UPDATE task_outbox_parts SET status='unknown',receipt='发送结果待核对'"
+                " WHERE status='sending'",
+            )
+
+    def send_next(
+        self, outbox_id: str, *, now: float, transport: Callable[[OutboxPart], SendResult],
+    ) -> SendResult | None:
+        """事务提交后才调用发送端，异常保守记录为未知。"""
+        claimed = self.claim_outbox(outbox_id, now=now)
+        if claimed is None:
+            return None
+        try:
+            result = transport(OutboxPart(claimed["kind"], claimed["payload"]))
+        except Exception:
+            result = SendResult("unknown", "发送端异常，结果待核对")
+        self.complete_outbox(outbox_id, claimed["part"], claimed["claim_id"], result)
+        return result
+
+    def parts(self, outbox_id: str) -> list[dict[str, Any]]:
+        """按原始顺序返回分段状态和回执。"""
+        with self.store._database() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT part,kind,status,receipt,retry_at FROM task_outbox_parts"
+                " WHERE outbox_id=? ORDER BY part", (outbox_id,),
+            )]
+
+    def clear_sent_payloads(self, outbox_id: str) -> int:
+        """仅清已送达分段的副本，保留去重回执和任务产物。"""
+        with self.store._write() as db:
+            return db.execute(
+                "UPDATE task_outbox_parts SET payload=NULL"
+                " WHERE outbox_id=? AND status='sent' AND payload IS NOT NULL", (outbox_id,),
+            ).rowcount

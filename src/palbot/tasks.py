@@ -4,15 +4,21 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from palbot.task_artifacts import TaskArtifacts
+from palbot.task_messages import TaskMessages
+from palbot.task_outbox import TaskOutbox
 from palbot.task_store import TaskStore, TaskStoreError
 
 NOT_SCHEDULED = "已登记，本阶段尚未接通后台执行。"
 
 
 class TaskCoordinator:
-    def __init__(self, store: TaskStore) -> None:
+    def __init__(self, store: TaskStore, *, artifact_root: Path | None = None) -> None:
         self.store = store
         self.generation = uuid4().hex
+        self.messages = TaskMessages(store)
+        self.artifacts = TaskArtifacts(store, artifact_root)
+        self.outbox = TaskOutbox(store)
 
     def delegate_task(
         self, *, session_path: Path | None, call_id: str, workspace: Path,
@@ -54,4 +60,13 @@ class TaskCoordinator:
         record = self.store.get_task(task_id.strip())
         if record is None:
             raise TaskStoreError("找不到该任务")
-        return {**record, "scheduler_ready": False}
+        detail = {
+            **record, "scheduler_ready": False,
+            "deliveries": self.artifacts.deliveries(record["task_id"]),
+            "last_checkpoint": self.artifacts.latest_checkpoint(record["task_id"]),
+        }
+        unconfirmed = self.artifacts.unconfirmed_artifacts(record["task_id"])
+        if unconfirmed:
+            detail["unconfirmed_artifacts"] = unconfirmed
+            detail["unconfirmed_artifacts_message"] = "找到已登记产物，交付尚未确认。"
+        return detail

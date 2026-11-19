@@ -129,21 +129,24 @@ def input_reader(q: queue.Queue) -> None:
 class QueuedInput:
     text: str
     attachments: list[Path] = field(default_factory=list)
+    source_message_ids: list[str] = field(default_factory=list)
 
 
 def merge_queued_inputs(items: Iterable[QueuedInput | str]) -> QueuedInput:
     """把同一批输入合成一条消息，分别保留文字和附件的顺序。"""
     texts: list[str] = []
     attachments: list[Path] = []
+    source_message_ids: list[str] = []
     for item in items:
         if isinstance(item, QueuedInput):
             attachments.extend(item.attachments)
+            source_message_ids.extend(item.source_message_ids)
             text = item.text
         else:
             text = item
         if text:
             texts.append(text)
-    return QueuedInput("\n".join(texts), attachments)
+    return QueuedInput("\n".join(texts), attachments, source_message_ids)
 
 
 def drain_queue_steer(q: queue.Queue[QueuedInput | str | None]) -> tuple[list[QueuedInput], bool]:

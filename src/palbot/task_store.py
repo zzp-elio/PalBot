@@ -10,7 +10,9 @@ from threading import Lock
 from typing import Any
 from uuid import uuid4
 
-_SCHEMA_VERSION = 1
+from palbot.task_schema import HANDOFF_SCHEMA
+
+_SCHEMA_VERSION = 2
 _PAGE_SIZE = 20
 _SCHEMA = """
 CREATE TABLE tasks (
@@ -69,26 +71,34 @@ class TaskStoreError(ValueError):
 class TaskStore:
     def __init__(self, db_path: Path, task_root: Path) -> None:
         self.db_path = db_path
-        self.task_root = task_root
+        self.task_root = task_root.parent.resolve() / task_root.name
         self._write_lock = Lock()
         self._closed = False
         db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._database() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, _SCHEMA_VERSION):
+            if version not in (0, 1, _SCHEMA_VERSION):
                 raise TaskStoreError(f"不支持的任务账本版本：{version}")
             if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                 raise TaskStoreError("任务账本无法启用 WAL")
-            if version == 0:
-                # executescript 会先提交旧事务，所以在脚本中开启新事务。
-                with db:
-                    db.executescript(
-                        f"BEGIN IMMEDIATE; {_SCHEMA} PRAGMA user_version={_SCHEMA_VERSION};"
-                    )
-            else:
-                # 版本匹配却缺表时尽早报错，防止把损坏的账本当空库。
+            if version:
                 for table in ("tasks", "runs", "task_requirements", "task_intents"):
                     db.execute(f"SELECT 1 FROM {table} LIMIT 0")
+            if version < _SCHEMA_VERSION:
+                # executescript 会先提交旧事务，所以在脚本中开启新事务。
+                schema = _SCHEMA + HANDOFF_SCHEMA if version == 0 else HANDOFF_SCHEMA
+                with db:
+                    db.executescript(
+                        f"BEGIN IMMEDIATE; {schema} PRAGMA user_version={_SCHEMA_VERSION};"
+                    )
+            # 版本匹配却缺表时尽早报错，防止把损坏的账本当空库。
+            for table in (
+                "task_messages", "task_inbox", "history_handoffs",
+                "request_attempts", "request_inputs", "task_effects",
+                "task_artifacts", "task_reports", "task_deliveries", "task_outbox",
+                "task_outbox_parts",
+            ):
+                db.execute(f"SELECT 1 FROM {table} LIMIT 0")
 
     @contextmanager
     def _database(self) -> Iterator[sqlite3.Connection]:

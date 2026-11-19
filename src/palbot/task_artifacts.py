@@ -1,0 +1,329 @@
+"""将任务产物冻结到后端私有目录，旧版本按已登记的字节读取。"""
+
+import hashlib
+import json
+import os
+import sqlite3
+import stat
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Any, BinaryIO
+from uuid import uuid4
+
+from palbot.security import is_sensitive_path
+from palbot.session import sync_directory
+from palbot.task_messages import check_run, insert_message
+from palbot.task_store import TaskStore, TaskStoreError
+
+
+@contextmanager
+def _read_regular(path: Path) -> Iterator[BinaryIO]:
+    """逐层打开规范路径，避免目录在校验后被替换为符号链接。"""
+    folder_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, folder_flags)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, folder_flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path.name, flags, dir_fd=fd), "rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise TaskStoreError("成果必须是普通文件，且不能是硬链接")
+            yield file
+    finally:
+        os.close(fd)
+
+
+class TaskArtifacts:
+    def __init__(self, store: TaskStore, root: Path | None = None) -> None:
+        self.store = store
+        self.root = (root or store.db_path.parent / "task-artifacts").resolve()
+
+    def snapshot(
+        self, task_id: str, run_id: str, source: Path, *, revision: int, creator: str,
+    ) -> dict[str, Any]:
+        """冻结一个由任务提供的普通文件，先耐久写字节再登记引用。"""
+        with self.store._database() as db:
+            task = db.execute("SELECT task_dir,repo_path FROM tasks WHERE task_id=?",
+                              (task_id,)).fetchone()
+            if check_run(db, task_id, run_id)["status"] != "running":
+                raise TaskStoreError("只有正在运行的一班可以登记成果")
+        # 保留登记时的路径边界，避免任务目录后来被换成指向其他任务的链接。
+        task_dir = Path(task["task_dir"])
+        work_dir = Path(task["repo_path"]) if task["repo_path"] else task_dir
+        try:
+            source = (work_dir / source).resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise TaskStoreError("找不到可读取的成果文件") from exc
+        protected = self.store.db_path.parent.resolve() / self.store.db_path.name
+        in_task_dir = source.is_relative_to(task_dir)
+        if (
+            is_sensitive_path(source) or source.is_relative_to(self.root)
+            or (source.parent == protected.parent and source.name in (
+                protected.name, protected.name + "-wal", protected.name + "-shm",
+            ))
+            or (source.is_relative_to((Path.home() / ".palbot").resolve()) and not in_task_dir)
+            or (source.is_relative_to(self.store.task_root) and not in_task_dir)
+            or not (in_task_dir or source.is_relative_to(work_dir))
+        ):
+            raise TaskStoreError("成果路径不在本任务允许的目录内")
+        artifact_id = uuid4().hex
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sync_directory(self.root.parent)
+        dest = self.root / artifact_id
+        dest.mkdir(mode=0o700)
+        destination = dest / source.name
+        digest = hashlib.sha256()
+        temporary_path = None
+        try:
+            with _read_regular(source) as original:
+                before = os.fstat(original.fileno())
+                with NamedTemporaryFile(dir=dest, delete=False) as temporary:
+                    temporary_path = Path(temporary.name)
+                    size = 0
+                    while chunk := original.read(128 * 1024):
+                        temporary.write(chunk)
+                        digest.update(chunk)
+                        size += len(chunk)
+                    after = os.fstat(original.fileno())
+                    if (
+                        size != before.st_size or before.st_size != after.st_size
+                        or before.st_mtime_ns != after.st_mtime_ns
+                        or before.st_ctime_ns != after.st_ctime_ns
+                    ):
+                        raise TaskStoreError("成果仍在写入，请保存完成后再登记")
+                    temporary.flush()
+                    os.fsync(temporary.fileno())
+                os.replace(temporary_path, destination)
+                sync_directory(dest)
+                sync_directory(self.root)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+        artifact = {
+            "artifact_id": artifact_id, "task_id": task_id, "run_id": run_id,
+            "requirement_revision": revision, "creator": creator, "name": source.name,
+            "size": size, "sha256": digest.hexdigest(),
+        }
+        with self.store._write() as db:
+            if check_run(db, task_id, run_id)["status"] != "running":
+                raise TaskStoreError("原执行已离开，成果待核对")
+            db.execute(
+                "INSERT INTO task_artifacts (artifact_id,task_id,run_id,requirement_revision,"
+                "creator,name,size,sha256) VALUES (:artifact_id,:task_id,:run_id,"
+                ":requirement_revision,:creator,:name,:size,:sha256)",
+                artifact,
+            )
+        return artifact
+
+    def _records(
+        self, task_id: str, run_id: str, artifact_ids: list[str] | tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        if len(set(artifact_ids)) != len(artifact_ids):
+            raise TaskStoreError("同一产物引用重复")
+        with self.store._database() as db:
+            records = []
+            for artifact_id in artifact_ids:
+                row = db.execute(
+                    "SELECT * FROM task_artifacts WHERE task_id=? AND run_id=? AND artifact_id=?",
+                    (task_id, run_id, artifact_id),
+                ).fetchone()
+                if row is None:
+                    raise TaskStoreError("成果引用不属于该任务和执行")
+                records.append(dict(row))
+            return records
+
+    def _verify(self, artifact: dict[str, Any]) -> Path:
+        path = self.root / artifact["artifact_id"] / artifact["name"]
+        try:
+            if not path.is_relative_to(self.root) or path.resolve(strict=True) != path:
+                raise TaskStoreError("固定成果路径不合法")
+            with _read_regular(path) as file:
+                if os.fstat(file.fileno()).st_size != artifact["size"]:
+                    raise TaskStoreError("固定成果大小已变更")
+                if hashlib.file_digest(file, "sha256").hexdigest() != artifact["sha256"]:
+                    raise TaskStoreError("固定成果内容校验失败")
+        except (OSError, RuntimeError) as exc:
+            raise TaskStoreError("固定成果缺失或不可读") from exc
+        return path
+
+    def _report(self, db: sqlite3.Connection, task_id: str, report_id: str) -> sqlite3.Row | None:
+        row = db.execute("SELECT * FROM task_reports WHERE report_id=?", (report_id,)).fetchone()
+        if row is not None and row["task_id"] != task_id:
+            raise TaskStoreError("报告不属于该任务")
+        return row
+
+    def commit_run_report(
+        self, task_id: str, run_id: str, report_id: str, *, kind: str, text: str,
+        revision: int, artifact_ids: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        """签收报告。带成果的 note 是检查点，正式报告等待实际退出再结算。"""
+        if not report_id or kind not in ("note", "delivery", "question", "stopped"):
+            raise TaskStoreError("无效的报告")
+        if not text.strip() and not artifact_ids:
+            raise TaskStoreError("报告需要正文或有效产物")
+        digest = self.store._digest(task_id, run_id, kind, text, str(revision), *artifact_ids)
+        for record in self._records(task_id, run_id, artifact_ids):
+            if record["requirement_revision"] != revision:
+                raise TaskStoreError("成果和报告的要求版本不同")
+            self._verify(record)
+        with self.store._write() as db:
+            previous = self._report(db, task_id, report_id)
+            if previous is not None:
+                if previous["params_digest"] != digest:
+                    raise TaskStoreError("报告标识与原内容冲突")
+                return self._report_receipt(previous)
+            if check_run(db, task_id, run_id)["status"] != "running":
+                raise TaskStoreError("该班未运行或已结束")
+            stopping = db.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if kind == "stopped" and stopping[0] not in ("paused", "closed"):
+                raise TaskStoreError("本班没有已记录的停手意图")
+            if db.execute(
+                "SELECT 1 FROM task_reports WHERE run_id=? AND kind!='note'", (run_id,),
+            ).fetchone():
+                raise TaskStoreError("该班已有正式报告")
+            db.execute(
+                "INSERT INTO task_reports (report_id,task_id,run_id,kind,text,requirement_revision,"
+                "artifact_ids,params_digest,settled_at) VALUES (?,?,?,?,?,?,?, ?,"
+                " CASE WHEN ?='note' THEN CURRENT_TIMESTAMP END)",
+                (report_id, task_id, run_id, kind, text, revision, json.dumps(artifact_ids),
+                 digest, kind),
+            )
+            return self._report_receipt(self._report(db, task_id, report_id))
+
+    @staticmethod
+    def _report_receipt(report: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "report_id": report["report_id"],
+            "run_id": report["run_id"],
+            "settled": report["settled_at"] is not None,
+            "delivery_id": report["report_id"]
+            if report["kind"] == "delivery" and report["settled_at"] is not None else None,
+            "checkpoint_id": report["report_id"]
+            if report["kind"] == "note" and json.loads(report["artifact_ids"]) else None,
+        }
+
+    def reconcile_pending_report(
+        self, task_id: str, report_id: str, *, confirm_exit: Callable[[str, str], bool],
+    ) -> dict[str, Any]:
+        """核实原运行和所属作业退出后，一次性写入正式报告和秘书事件。"""
+        with self.store._database() as db:
+            report = self._report(db, task_id, report_id)
+        if report is None:
+            raise TaskStoreError("交付尚未确认")
+        if report["settled_at"] is not None:
+            return self._report_receipt(report)
+        run_id = report["run_id"]
+        if not confirm_exit(task_id, run_id):
+            raise TaskStoreError("原执行或所属作业尚未确认退出")
+        records = self._records(task_id, run_id, json.loads(report["artifact_ids"]))
+        for record in records:
+            if record["requirement_revision"] != report["requirement_revision"]:
+                raise TaskStoreError("成果和报告的要求版本不同")
+            self._verify(record)
+        with self.store._write() as db:
+            report = self._report(db, task_id, report_id)
+            if report["settled_at"] is not None:
+                return self._report_receipt(report)
+            if check_run(db, task_id, run_id)["status"] != "running":
+                raise TaskStoreError("原执行状态已改变，报告待核对")
+            kind = report["kind"]
+            outcome = {"delivery": "reported_delivery", "question": "awaiting_input",
+                       "stopped": "stopped"}[kind]
+            db.execute(
+                "UPDATE runs SET status='ended',outcome=?,ended_at=CURRENT_TIMESTAMP"
+                " WHERE run_id=?", (outcome, run_id),
+            )
+            if kind == "question":
+                db.execute(
+                    "UPDATE tasks SET status='needs_input' WHERE task_id=? AND status='open'",
+                    (task_id,),
+                )
+            if kind == "delivery":
+                db.execute(
+                    "INSERT INTO task_deliveries"
+                    " SELECT ?,?,COALESCE(MAX(version),0)+1 FROM task_deliveries WHERE task_id=?",
+                    (report_id, task_id, task_id),
+                )
+            db.execute("UPDATE task_reports SET settled_at=CURRENT_TIMESTAMP WHERE report_id=?",
+                       (report_id,))
+            event_id = uuid4().hex
+            insert_message(
+                db, task_id, event_id, target="secretary", source="worker", kind=kind,
+                text=report["text"], attachment_refs=tuple(r["artifact_id"] for r in records),
+                run_id=run_id, question_id=report_id if kind == "question" else None,
+                event_id=event_id, requirement_revision=report["requirement_revision"],
+                report_id=report_id,
+            )
+            return self._report_receipt(self._report(db, task_id, report_id))
+
+    def pending_reports(self) -> list[dict[str, Any]]:
+        """列出待核对的签收报告，供独占启动流程按执行身份核验。"""
+        with self.store._database() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT task_id,run_id,report_id,kind FROM task_reports"
+                " WHERE settled_at IS NULL ORDER BY rowid",
+            )]
+
+    def unconfirmed_artifacts(self, task_id: str) -> list[dict[str, Any]]:
+        """列出已冻结但还没有任何报告认领的文件，供秘书核对。"""
+        with self.store._database() as db, db:
+            db.execute("BEGIN")
+            artifacts = db.execute(
+                "SELECT * FROM task_artifacts WHERE task_id=? ORDER BY rowid", (task_id,),
+            ).fetchall()
+            report_refs = db.execute(
+                "SELECT artifact_ids FROM task_reports WHERE task_id=?", (task_id,),
+            ).fetchall()
+        referenced = {identity for report in report_refs for identity in json.loads(report[0])}
+        return [dict(row) for row in artifacts if row["artifact_id"] not in referenced]
+
+    def deliveries(self, task_id: str) -> list[dict[str, Any]]:
+        """查询正式交付和固定成果元数据。"""
+        with self.store._database() as db:
+            rows = db.execute(
+                "SELECT d.*,r.run_id,r.requirement_revision,r.text,r.artifact_ids"
+                " FROM task_deliveries d JOIN task_reports r ON r.report_id=d.delivery_id"
+                " WHERE d.task_id=? ORDER BY d.version", (task_id,),
+            ).fetchall()
+        result = []
+        for row in rows:
+            detail = dict(row)
+            ids = json.loads(detail.pop("artifact_ids"))
+            detail["artifacts"] = self._records(task_id, row["run_id"], ids)
+            result.append(detail)
+        return result
+
+    def latest_checkpoint(self, task_id: str) -> dict[str, Any] | None:
+        """返回最近一次留档的非终结检查点和固定成果元数据。"""
+        with self.store._database() as db:
+            row = db.execute(
+                "SELECT report_id,run_id,requirement_revision,text,artifact_ids"
+                " FROM task_reports WHERE task_id=? AND kind='note' AND artifact_ids!='[]'"
+                " ORDER BY rowid DESC LIMIT 1", (task_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        ids = json.loads(row["artifact_ids"])
+        return {
+            "checkpoint_id": row["report_id"], "run_id": row["run_id"],
+            "requirement_revision": row["requirement_revision"], "text": row["text"],
+            "artifacts": self._records(task_id, row["run_id"], ids),
+        }
+
+    def resolve_delivery_artifact(self, task_id: str, delivery_id: str, artifact_id: str) -> Path:
+        """只解析该任务的正式交付所引用的固定文件，发送方仍需查权限。"""
+        with self.store._database() as db:
+            row = db.execute(
+                "SELECT r.run_id,r.artifact_ids FROM task_deliveries d"
+                " JOIN task_reports r ON r.report_id=d.delivery_id"
+                " WHERE d.task_id=? AND d.delivery_id=?", (task_id, delivery_id),
+            ).fetchone()
+        if row is None or artifact_id not in json.loads(row["artifact_ids"]):
+            raise TaskStoreError("找不到本任务交付中的成果引用")
+        (artifact,) = self._records(task_id, row["run_id"], [artifact_id])
+        return self._verify(artifact)

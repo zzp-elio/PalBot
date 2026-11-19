@@ -1,0 +1,106 @@
+"""任务账本从 070 首版升级时使用的追加表。"""
+
+HANDOFF_SCHEMA = """
+CREATE TABLE task_messages (
+    message_id TEXT PRIMARY KEY NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    run_id TEXT REFERENCES runs(run_id),
+    sequence INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    attachment_refs TEXT NOT NULL,
+    question_id TEXT REFERENCES task_reports(report_id),
+    event_id TEXT UNIQUE,
+    report_id TEXT REFERENCES task_reports(report_id),
+    requirement_revision INTEGER,
+    target TEXT NOT NULL CHECK (target IN ('secretary', 'worker')),
+    history_path TEXT,
+    history_id TEXT,
+    history_digest TEXT,
+    history_written_at TEXT,
+    accepted_at TEXT,
+    UNIQUE (task_id, sequence)
+);
+CREATE INDEX task_messages_history ON task_messages(history_id);
+CREATE TABLE task_inbox (
+    message_id TEXT PRIMARY KEY NOT NULL REFERENCES task_messages(message_id)
+);
+CREATE TABLE history_handoffs (
+    history_id TEXT PRIMARY KEY NOT NULL,
+    path TEXT NOT NULL,
+    item TEXT NOT NULL
+);
+CREATE TABLE request_attempts (
+    attempt_id TEXT PRIMARY KEY NOT NULL,
+    status TEXT NOT NULL
+        CHECK (status IN ('started', 'finished', 'failed', 'cancelled', 'unknown')),
+    result_ref TEXT,
+    handled_at TEXT
+);
+CREATE TABLE request_inputs (
+    attempt_id TEXT NOT NULL REFERENCES request_attempts(attempt_id),
+    message_id TEXT NOT NULL REFERENCES task_messages(message_id),
+    position INTEGER NOT NULL,
+    PRIMARY KEY (attempt_id, position),
+    UNIQUE (attempt_id, message_id)
+);
+CREATE INDEX request_inputs_message ON request_inputs(message_id);
+CREATE TABLE task_effects (
+    effect_id TEXT PRIMARY KEY NOT NULL,
+    attempt_id TEXT NOT NULL REFERENCES request_attempts(attempt_id),
+    call_id TEXT NOT NULL,
+    params_digest TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('started', 'finished', 'unknown')),
+    result_ref TEXT,
+    UNIQUE (attempt_id, call_id)
+);
+CREATE TABLE task_artifacts (
+    artifact_id TEXT PRIMARY KEY NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    requirement_revision INTEGER NOT NULL,
+    creator TEXT NOT NULL,
+    name TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    FOREIGN KEY (task_id, requirement_revision) REFERENCES task_requirements(task_id, revision)
+);
+CREATE TABLE task_reports (
+    report_id TEXT PRIMARY KEY NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    kind TEXT NOT NULL CHECK (kind IN ('note', 'delivery', 'question', 'stopped')),
+    text TEXT NOT NULL,
+    requirement_revision INTEGER NOT NULL,
+    artifact_ids TEXT NOT NULL,
+    params_digest TEXT NOT NULL,
+    settled_at TEXT,
+    FOREIGN KEY (task_id, requirement_revision) REFERENCES task_requirements(task_id, revision)
+);
+CREATE UNIQUE INDEX task_terminal_report ON task_reports(run_id) WHERE kind != 'note';
+CREATE INDEX task_reports_by_task ON task_reports(task_id);
+CREATE TABLE task_deliveries (
+    delivery_id TEXT PRIMARY KEY NOT NULL REFERENCES task_reports(report_id),
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    version INTEGER NOT NULL,
+    UNIQUE (task_id, version)
+);
+CREATE TABLE task_outbox (
+    outbox_id TEXT PRIMARY KEY NOT NULL,
+    source_message_id TEXT UNIQUE REFERENCES task_messages(message_id),
+    params_digest TEXT NOT NULL
+);
+CREATE TABLE task_outbox_parts (
+    outbox_id TEXT NOT NULL REFERENCES task_outbox(outbox_id),
+    part INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('text', 'file')),
+    payload TEXT,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'sending', 'sent', 'definite_failure',
+                                          'unknown')),
+    claim_id TEXT,
+    receipt TEXT,
+    retry_at REAL,
+    PRIMARY KEY (outbox_id, part)
+);
+"""
