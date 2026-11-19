@@ -222,3 +222,27 @@ def edit(path, old, new):
 - **`declareToolChanges`**（工具集动态增减，写进 system 消息）、`prepareRequest`/`prepareNextTurn` 运行时切换模型或思考等级、并行和顺序两种工具执行模式、codemode、durable、虚拟模型：都是过度设计，PalBot 现在用不上。
 - **会话版本迁移、label/custom/context_edit 等 entry 类型、branch_summary**：等真的有了分支再考虑。
 - **TypeScript 特有的写法**：TypeBox schema、`AbortSignal` 层层传递、`void promise.then` 这类异步写法。Python 里一个 Event 加一个同步 loop 就能表达同样的语义。
+
+
+## 2026-11-19：固定轮数与退出条件复核（task-068）
+
+范围：仅核对循环退出条件，为用户 t1072「默认取消固定 50 轮」提供依据，不重新开展后台架构大调研；相关项目完整筛查仍复用 [综合调研](task-067-foreground-secretary-and-workers.md) 和 [控制流程账本](task-067-oss-control-flows.md)。静态阅读，未运行上游或 PalBot。
+
+| 来源与版本 | 本轮核实的事实 | 对 PalBot 的取舍 |
+| --- | --- | --- |
+| Pi `d57c2d21916eaad1158031526ac6ec860eae5f14` | `packages/agent/src/agent-loop.ts:172–192` 的 `runLoop` 外层 `while (true)`，内层按工具/待注入消息继续；`:254–264` 在 error/aborted 返回；`:295–326` 支持显式 end，没有后续请求才退出。此函数不以固定次数作为通用终止条件。 | 借鉴按实际结束条件而不是固定 50 轮退出；不搬回合插件、follow-up 或压缩机制。 |
+| nanobot `955b1edd9938fea1480e331178bbdce7301b75e2` | `nanobot/agent/runner.py:434–441` 的条件含 `iteration + 1 < spec.max_iterations`，也允许 follow-up/continuation 延长；`:837–862` 单独处理上限终结。 | 开源并非都无限轮。保留硬上限是另一种明确取舍，不以「最佳实践」抵消本用户选择，也不抄其额外终结请求。 |
+| Hermes `1fcc57e6`（复用既有证据，未重读实现） | [控制流程账本](task-067-oss-control-flows.md) 已保存 上游行 594–600 的配置上限权威性原始输出（具体文件见该账本对应块）。 | 不照搬其配置强制上限，不把模型自由改限额作为新需求。 |
+
+可复核核心片段：
+
+```typescript
+// Pi agent-loop.ts:188–192（省略无关行）
+while (true) {
+    let hasMoreToolCalls = true;
+    while (hasMoreToolCalls || pendingMessages.length > 0) {
+```
+
+PalBot 当前 `src/palbot/agent.py:60,440,616–619` 写死 `MAX_ROUNDS = 50` 并在达到后显示提示。一次循环允许一批工具，不等于一个工具计一次；当前 `tests/test_agent.py:340–370` 通过把常量改成 1 验证旧行为。新验收应改为有限脚本的假模型：完成至少 55 个工具回合后正常最终答复；另在超过 50 轮后发取消，仍不再开始下一请求/工具。保存调用配对、错误传播和日志，不改用户会话格式。
+
+结论是产品取舍而非安全保证：默认取消硬上限，首卡不新增配置或预算框架。以后若需可选上限必须默认 `None`、用户主动设定。现有有限错误重试、取消与权限规则保持；没有实现压缩，也不承诺无限上下文或自动恢复。决定见 [028](../decisions/028-默认不限制模型工具循环轮数.md)。

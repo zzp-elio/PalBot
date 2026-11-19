@@ -28,3 +28,4 @@
 - [task-067：前台秘书可交互、后台任务与子 Agent（仅调研，不表示实施获批）](task-067-foreground-secretary-and-workers.md)（含 OSS 对照、三家官方文章，以及 LangChain Deep Agents 来源账本）
 - [task-067 设计草案：前台秘书与后台 Worker（调研后方案，尚未批准实施）](palbot-secretary-and-workers-design.md)
 - [task-067：四个 OSS 完整控制流程只读笔记（Codex，尚未批准实施）](task-067-oss-control-flows.md)
+- [task-068 固定轮数复核](pi-agent-loop.md#2026-11-19固定轮数与退出条件复核task-068)：Pi / nanobot 与既有 Hermes 证据对照；[决定 028](../decisions/028-默认不限制模型工具循环轮数.md)。

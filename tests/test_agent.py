@@ -337,37 +337,97 @@ def test_commentary_then_tool_then_final_answer(tmp_path, monkeypatch, shell_job
     assert messages[1].get("phase") == "final_answer"
 
 
-def test_max_rounds_reached_shows_limit_notice(tmp_path, monkeypatch, shell_jobs):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(palbot.agent, "MAX_ROUNDS", 1)
-    call = ResponseFunctionToolCall(
+def read_file_call(round_number: int, path: Path) -> ResponseFunctionToolCall:
+    return ResponseFunctionToolCall(
         type="function_call",
-        call_id="call_1",
-        name="write_file",
-        arguments='{"path": "c.txt", "content": "round1"}',
+        call_id=f"call_{round_number}",
+        name="read_file",
+        arguments=json.dumps({"path": str(path)}),
     )
-    events = [item_done_event(call), completed_event()]
-    client = FakeClient(outputs=[events])
-    history = [{"role": "user", "content": "一直干活"}]
 
+
+def test_agent_completes_after_56_tool_rounds(tmp_path, shell_jobs, caplog):
+    path = tmp_path / "fixture.txt"
+    path.write_text("工具读取成功")
+    calls = [read_file_call(i, path) for i in range(1, 57)]
+    answer = ResponseOutputMessage(
+        id="msg_final",
+        type="message",
+        role="assistant",
+        status="completed",
+        phase="final_answer",
+        content=[{"type": "output_text", "text": "读完了", "annotations": []}],
+    )
+    client = FakeClient(outputs=[
+        *[[item_done_event(call), completed_event()] for call in calls],
+        [item_done_event(answer), completed_event()],
+    ])
     saved = []
     shown = []
-    deltas = []
+    caplog.set_level("INFO", logger="palbot.agent")
     reply = agent_loop(
         client,
         "fake-model",
-        history,
+        [{"role": "user", "content": "逐次读取这个文件"}],
         saved.append,
         lambda t, p: shown.append((t, p)),
-        deltas.append,
+        lambda *_: None,
         cache_key="test-key",
         drain_steer=lambda: [],
         jobs=shell_jobs,
     )
 
-    limit_text = "（已达到工具调用轮数上限，本回合停止）"
-    assert reply == limit_text
-    assert shown == [(limit_text, None)]
+    assert reply == "读完了"
+    assert shown == [("读完了", "final_answer")]
+    assert len(client.calls) == 57
+    call_ids = [call.call_id for call in calls]
+    assert [item["call_id"] for item in saved if item["type"] == "function_call"] == call_ids
+    outputs = [item for item in saved if item["type"] == "function_call_output"]
+    assert [item["call_id"] for item in outputs] == call_ids
+    assert all("工具读取成功" in item["output"] for item in outputs)
+    [turn_end] = [record.palbot_fields for record in caplog.records if record.msg == "turn.end"]
+    assert (turn_end["outcome"], turn_end["rounds"]) == ("completed", 57)
+
+
+def test_agent_cancels_after_51_tool_rounds(tmp_path, shell_jobs, caplog):
+    path = tmp_path / "fixture.txt"
+    path.write_text("工具读取成功")
+    calls = [read_file_call(i, path) for i in range(1, 53)]
+    client = FakeClient(outputs=[
+        *[[item_done_event(call), completed_event()] for call in calls[:50]],
+        [item_done_event(calls[50]), item_done_event(calls[51]), completed_event()],
+        [completed_event()],
+    ])
+    control = TurnControl()
+    user_item = {"role": "user", "content": "读取文件"}
+    history = [user_item]
+    saved = []
+    started = []
+    caplog.set_level("INFO", logger="palbot.agent")
+
+    def save_and_cancel(item):
+        saved.append(item)
+        if item["type"] == "function_call_output" and item["call_id"] == "call_51":
+            control.cancel()
+
+    with pytest.raises(TurnInterrupted):
+        agent_loop(
+            client, "fake-model", history, save_and_cancel, lambda *_: None, lambda *_: None,
+            cache_key="test-key", drain_steer=lambda: [], control=control, jobs=shell_jobs,
+            on_tool_call=lambda name, _: started.append(name),
+        )
+
+    assert len(client.calls) == 51
+    assert started == ["read_file"] * 51
+    assert history == [user_item, *saved]
+    call_ids = [call.call_id for call in calls]
+    assert [item["call_id"] for item in saved if item["type"] == "function_call"] == call_ids
+    outputs = [item for item in saved if item["type"] == "function_call_output"]
+    assert [item["call_id"] for item in outputs] == call_ids
+    assert all("工具读取成功" in item["output"] for item in outputs[:-1])
+    assert outputs[-1]["output"] == "用户中断，该工具未执行"
+    [turn_end] = [record.palbot_fields for record in caplog.records if record.msg == "turn.end"]
+    assert (turn_end["outcome"], turn_end["rounds"]) == ("interrupted", 51)
 
 
 def test_prompt_cache_key_passed_to_create(shell_jobs):

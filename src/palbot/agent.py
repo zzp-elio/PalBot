@@ -57,7 +57,6 @@ SYSTEM_PROMPT = (
     "不要仅凭消息间隔推测用户状态。它表示该条消息的记录时间，并非持续更新的当前时钟；"
     "需要精确当前时间用现有终端工具查询。"
 )
-MAX_ROUNDS = 50  # 防止模型无限调工具
 
 
 class StreamIncompleteError(Exception):
@@ -437,7 +436,7 @@ def agent_loop(
     instructions = build_system_prompt(dotenv_data)
     with _record_turn(model, requests) as turn:
         last_text = ""
-        for _ in range(MAX_ROUNDS):
+        while True:
             turn.phase = "request"
             if control is not None:
                 control.raise_if_cancelled()
@@ -612,11 +611,6 @@ def agent_loop(
                 continue
             history.append(user_msg)
             on_item(user_msg)
-
-        limit_notice = "（已达到工具调用轮数上限，本回合停止）"
-        on_text(limit_notice, None)
-        turn.outcome = "max_rounds"
-        return limit_notice
 
 
 def step(
