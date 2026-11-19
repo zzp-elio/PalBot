@@ -1,0 +1,260 @@
+"""SQLite 任务账本，仅由持有实例锁的后端写入。"""
+
+import hashlib
+import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+from threading import Lock
+from typing import Any
+from uuid import uuid4
+
+_SCHEMA_VERSION = 1
+_PAGE_SIZE = 20
+_SCHEMA = """
+CREATE TABLE tasks (
+    task_id TEXT PRIMARY KEY NOT NULL,
+    sub_id TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('open', 'needs_input', 'paused', 'closed')),
+    task_dir TEXT NOT NULL,
+    repo_path TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE runs (
+    run_id TEXT PRIMARY KEY NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    generation TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('delegate', 'continue')),
+    status TEXT NOT NULL CHECK (status IN ('queued', 'starting', 'running', 'ended')),
+    started_at TEXT,
+    ended_at TEXT,
+    outcome TEXT,
+    CHECK (status != 'queued' OR started_at IS NULL)
+);
+CREATE UNIQUE INDEX one_current_run ON runs(task_id) WHERE status != 'ended';
+CREATE INDEX runs_by_task ON runs(task_id);
+CREATE TABLE task_requirements (
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    revision INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    PRIMARY KEY (task_id, revision)
+);
+CREATE TABLE task_intents (
+    scope TEXT NOT NULL,
+    intent_id TEXT NOT NULL,
+    params_digest TEXT NOT NULL,
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    PRIMARY KEY (scope, intent_id)
+);
+"""
+_TASK_COLUMNS = """
+    t.task_id, t.sub_id, t.title, t.status, t.task_dir, t.repo_path, t.created_at,
+    r.run_id, r.status AS execution, r.outcome, req.text AS goal
+"""
+_TASK_JOINS = """
+    FROM tasks t
+    JOIN task_requirements req ON req.task_id = t.task_id AND req.revision = 1
+    JOIN runs r ON r.run_id = (
+        SELECT run_id FROM runs WHERE task_id = t.task_id ORDER BY rowid DESC LIMIT 1
+    )
+"""
+
+
+class TaskStoreError(ValueError):
+    """可直接告知秘书的任务登记或查询错误。"""
+
+
+class TaskStore:
+    def __init__(self, db_path: Path, task_root: Path) -> None:
+        self.db_path = db_path
+        self.task_root = task_root
+        self._write_lock = Lock()
+        self._closed = False
+        db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self._database() as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, _SCHEMA_VERSION):
+                raise TaskStoreError(f"不支持的任务账本版本：{version}")
+            if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                raise TaskStoreError("任务账本无法启用 WAL")
+            if version == 0:
+                # executescript 会先提交旧事务，所以在脚本中开启新事务。
+                with db:
+                    db.executescript(
+                        f"BEGIN IMMEDIATE; {_SCHEMA} PRAGMA user_version={_SCHEMA_VERSION};"
+                    )
+            else:
+                # 版本匹配却缺表时尽早报错，防止把损坏的账本当空库。
+                for table in ("tasks", "runs", "task_requirements", "task_intents"):
+                    db.execute(f"SELECT 1 FROM {table} LIMIT 0")
+
+    @contextmanager
+    def _database(self) -> Iterator[sqlite3.Connection]:
+        if self._closed:
+            raise TaskStoreError("任务账本已关闭")
+        # 每个调用使用当前线程自己的连接。
+        with closing(sqlite3.connect(self.db_path, timeout=1.0)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA synchronous=FULL")
+            yield db
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        with self._write_lock, self._database() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    def close(self) -> None:
+        """等正在提交的写入结算，并阻止后续操作。"""
+        with self._write_lock:
+            self._closed = True
+
+    @staticmethod
+    def _digest(*parts: str | None) -> str:
+        payload = json.dumps(parts, ensure_ascii=True).encode()
+        return hashlib.sha256(payload).hexdigest()
+
+    @staticmethod
+    def _replay(
+        db: sqlite3.Connection, scope: str, intent_id: str, digest: str,
+    ) -> str | None:
+        if not scope or not intent_id:
+            raise TaskStoreError("缺少受信任的操作标识")
+        row = db.execute(
+            "SELECT params_digest, run_id FROM task_intents WHERE scope=? AND intent_id=?",
+            (scope, intent_id),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["params_digest"] != digest:
+            raise TaskStoreError("同一操作标识已用于不同参数")
+        return row["run_id"]
+
+    @staticmethod
+    def _insert_run(db: sqlite3.Connection, task_id: str, generation: str, source: str) -> str:
+        run_id = uuid4().hex
+        db.execute(
+            "INSERT INTO runs (run_id, task_id, generation, source, status)"
+            " VALUES (?, ?, ?, ?, 'queued')",
+            (run_id, task_id, generation, source),
+        )
+        return run_id
+
+    @staticmethod
+    def _receipt(db: sqlite3.Connection, run_id: str) -> dict[str, Any]:
+        return dict(db.execute(
+            "SELECT t.task_id, t.sub_id, t.status, r.run_id, r.status AS execution"
+            " FROM runs r JOIN tasks t ON t.task_id=r.task_id WHERE r.run_id=?",
+            (run_id,),
+        ).fetchone())
+
+    def register_task(
+        self, *, scope: str, intent_id: str, generation: str, title: str, goal: str,
+        repo_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """原子登记目标、固定负责人和首班，并按调用身份去重。"""
+        digest = self._digest("delegate", title, goal, str(repo_path) if repo_path else None)
+        canonical_repo = None
+        if repo_path is not None:
+            # 路径解析可能访问慢文件系统，在事务之外完成。
+            try:
+                resolved = repo_path.resolve(strict=True)
+                if resolved.is_dir():
+                    canonical_repo = str(resolved)
+            except (OSError, RuntimeError):
+                pass
+
+        with self._write() as db:
+            if previous := self._replay(db, scope, intent_id, digest):
+                return self._receipt(db, previous)
+            if repo_path is not None and canonical_repo is None:
+                raise TaskStoreError("repo_path 必须是可访问的已有目录")
+            task_id, sub_id = uuid4().hex, uuid4().hex
+            db.execute(
+                "INSERT INTO tasks (task_id, sub_id, title, status, task_dir, repo_path)"
+                " VALUES (?, ?, ?, 'open', ?, ?)",
+                (task_id, sub_id, title, str(self.task_root / task_id), canonical_repo),
+            )
+            db.execute("INSERT INTO task_requirements VALUES (?, 1, ?)", (task_id, goal))
+            run_id = self._insert_run(db, task_id, generation, "delegate")
+            db.execute("INSERT INTO task_intents VALUES (?, ?, ?, ?)",
+                       (scope, intent_id, digest, run_id))
+            return self._receipt(db, run_id)
+
+    def queue_continue(
+        self, task_id: str, *, scope: str, intent_id: str, generation: str, message: str = "",
+    ) -> dict[str, Any]:
+        """记录一次由后端确认的新继续意图，本方法只排队。"""
+        if not generation:
+            raise TaskStoreError("缺少当前调度代际")
+        digest = self._digest("continue", task_id, message)
+        with self._write() as db:
+            if previous := self._replay(db, scope, intent_id, digest):
+                return self._receipt(db, previous)
+            task = db.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                raise TaskStoreError("找不到该任务")
+            if task["status"] == "needs_input":
+                raise TaskStoreError("任务在等待原问题的答复")
+            current = db.execute(
+                "SELECT run_id, status, generation, started_at FROM runs"
+                " WHERE task_id=? AND status != 'ended'", (task_id,),
+            ).fetchone()
+            if current is not None and (
+                current["status"] != "queued"
+                or not current["generation"]
+                or current["started_at"] is not None
+            ):
+                raise TaskStoreError("上一班尚未确认停止，不能安排新一班")
+            if current is not None and current["generation"] == generation:
+                run_id = current["run_id"]
+            else:
+                if current is not None:
+                    db.execute(
+                        "UPDATE runs SET status='ended', outcome='superseded_before_start',"
+                        " ended_at=CURRENT_TIMESTAMP WHERE run_id=?", (current["run_id"],),
+                    )
+                run_id = self._insert_run(db, task_id, generation, "continue")
+            if message:
+                db.execute(
+                    "INSERT INTO task_requirements (task_id, revision, text)"
+                    " SELECT ?, MAX(revision)+1, ? FROM task_requirements WHERE task_id=?",
+                    (task_id, message, task_id),
+                )
+            db.execute("UPDATE tasks SET status='open' WHERE task_id=?", (task_id,))
+            db.execute("INSERT INTO task_intents VALUES (?, ?, ?, ?)",
+                       (scope, intent_id, digest, run_id))
+            return self._receipt(db, run_id)
+
+    def list_tasks(self, query: str, *, offset: int = 0) -> dict[str, Any]:
+        """按字面搜索任务，按最近登记的顺序逐页返回简要信息。"""
+        term = query.casefold()
+        with self._database() as db:
+            db.create_function("casefold", 1, str.casefold)
+            rows = db.execute(
+                """
+                SELECT t.task_id, t.sub_id, substr(t.title,1,100) AS title, t.status,
+                       substr(req.text,1,150) AS goal_preview, r.status AS execution,
+                       t.created_at
+                """ + _TASK_JOINS + """
+                WHERE instr(casefold(t.title), ?) OR instr(casefold(req.text), ?)
+                   OR t.task_id=? OR t.sub_id=? OR ?=''
+                ORDER BY t.rowid DESC LIMIT ? OFFSET ?
+                """,
+                (term, term, term, term, term, _PAGE_SIZE + 1, offset),
+            ).fetchall()
+        return {
+            "tasks": [dict(row) for row in rows[:_PAGE_SIZE]],
+            "next_offset": offset + _PAGE_SIZE if len(rows) > _PAGE_SIZE else None,
+        }
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        """读取指定任务及最近一班记录。"""
+        with self._database() as db:
+            row = db.execute(
+                "SELECT " + _TASK_COLUMNS + _TASK_JOINS + " WHERE t.task_id=?", (task_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None

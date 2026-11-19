@@ -30,8 +30,11 @@ from palbot.output import TMP_DIR, deliver_tool_output, result_retention_days
 from palbot.skills import default_skills_dir, format_skills_catalog, load_skills
 from palbot.stream import TurnAssembler
 from palbot.stt import Transcriber
+from palbot.tasks import TaskCoordinator
 from palbot.tools import (
     JOB_TOOLS,
+    SECRETARY_TASK_TOOL_NAMES,
+    SECRETARY_TASK_TOOLS,
     SEND_USER_FILE,
     SEND_USER_MESSAGE,
     TOOL_HANDLERS,
@@ -185,6 +188,7 @@ def run_tool(
     deliver_file: FileDelivery | None = None,
     search: WebSearch | None = None,
     fetch: WebFetch | None = None,
+    tasks: TaskCoordinator | None = None,
 ) -> Any:
     """执行一个 function_call；任何错误都变成文本交还给模型，让它自己调整。"""
     with tool_context(getattr(item, "call_id", "")):
@@ -204,11 +208,15 @@ def run_tool(
                 return text
             if item.name not in ("run_shell", *JOB_TOOLS):
                 text = redact_shell_output(text, dotenv_data)
+            if task_tool:
+                # 任务查询结果无需在当前项目另外生成工具输出文件。
+                return text
             return deliver_tool_output(
                 text, getattr(item, "call_id", "") or item.name, get_workspace().resolve(),
             )
 
-        if handler is None:
+        task_tool = item.name in SECRETARY_TASK_TOOL_NAMES and tasks is not None
+        if handler is None and not task_tool:
             log_tool_call(logger, item.name, args)
             return finish(ToolResult(
                 f"错误：未知工具 {item.name}", outcome="error",
@@ -233,7 +241,18 @@ def run_tool(
         try:
             if control is not None and item.name not in (SEND_USER_MESSAGE, SEND_USER_FILE):
                 control.raise_if_cancelled()
-            if item.name == "run_shell":
+            if tasks is not None and task_tool:
+                if item.name == "delegate_task":
+                    record = tasks.delegate_task(
+                        **args, session_path=session_path, call_id=item.call_id,
+                        workspace=get_workspace(),
+                    )
+                elif item.name == "list_tasks":
+                    record = tasks.list_tasks(**args)
+                else:
+                    record = tasks.get_task(**args)
+                value = json.dumps(record, ensure_ascii=False)
+            elif item.name == "run_shell":
                 value = handler(
                     **args, control=control, dotenv_data=dotenv_data,
                     sandbox_read_paths=sandbox_read_paths, session_path=session_path, jobs=jobs,
@@ -412,6 +431,7 @@ def agent_loop(
     deliver_file: FileDelivery | None = None,
     search: WebSearch | None = None,
     fetch: WebFetch | None = None,
+    tasks: TaskCoordinator | None = None,
 ) -> str:
     """跑完一个回合，直接往 history 里追加；返回模型最后的文字回复。
 
@@ -434,6 +454,14 @@ def agent_loop(
     """
     requests = request_history if request_history is not None else RequestHistory()
     instructions = build_system_prompt(dotenv_data)
+    available_tools = TOOLS
+    if tasks is not None:
+        available_tools = [*TOOLS, *SECRETARY_TASK_TOOLS]
+        instructions += (
+            "\n用户明确委托跨天任务时可以登记。提到旧任务先查询，避免重复登记。"
+            "任务工具当前只登记和查询，queued 表示尚未开工，不能说工人正在做，"
+            "也不要为了等待开工而轮询。"
+        )
     with _record_turn(model, requests) as turn:
         last_text = ""
         while True:
@@ -445,7 +473,7 @@ def agent_loop(
                 "model": model,
                 "instructions": instructions,
                 "input": build_input(history, transcriber=transcriber),
-                "tools": TOOLS,
+                "tools": available_tools,
                 "store": False,
                 "stream": True,
                 "prompt_cache_key": cache_key,
@@ -562,6 +590,7 @@ def agent_loop(
                         deliver_file=deliver_file,
                         search=search,
                         fetch=fetch,
+                        tasks=tasks,
                     )
                     output_item = {
                         "type": "function_call_output",

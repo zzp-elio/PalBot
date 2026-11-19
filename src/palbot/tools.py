@@ -1070,6 +1070,29 @@ def _tool(
     }
 
 
+SECRETARY_TASK_TOOLS = (
+    _tool(
+        "delegate_task",
+        "登记一件新的长任务和固定负责人。当前只登记，尚未接通后台执行。",
+        {"title": "简短任务标题", "goal": "完整目标与首条要求"},
+        optional={"repo_path": {
+            "type": "string", "description": "仅在目标是修改已有项目时提供该项目的目录路径",
+        }},
+    ),
+    _tool(
+        "list_tasks",
+        "按任务标题、原目标或 ID 查找原任务。空 query 列出最近登记的任务。",
+        {},
+        optional={
+            "query": {"type": "string", "description": "字面搜索关键词，省略表示全部"},
+            "offset": {"type": "integer", "description": "下一页使用上次返回的 next_offset"},
+        },
+    ),
+    _tool("get_task", "查询已有任务、原负责人及这班的登记状态。", {"task_id": "任务 ID"}),
+)
+SECRETARY_TASK_TOOL_NAMES = frozenset(tool["name"] for tool in SECRETARY_TASK_TOOLS)
+
+
 TOOLS = [
     _tool(
         "read_file",

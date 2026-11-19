@@ -6,6 +6,8 @@
 
 ## 当前焦点
 
+- [task-070](docs/tasks/task-070.md) `done`。SQLite 任务登记、稳定 task/sub 绑定和秘书查询已实现，当前只登记不执行；Mika 独立审查通过。提交前隔离定向回归 124 项通过；上轮最终独立全量 746 项通过，但 TUI 偶发退出竞态归因未定，不能声称每次全量稳定。用户 t1094 授权本地提交，不推送，未实施 071。
+
 - [task-069](docs/tasks/task-069.md) 已完成独立 Telegram 入口的 SIGTERM 退出清理，依据 [决定 029](docs/decisions/029-Telegram独立入口的退出信号.md)。Mika 独立定向隔离回归 84 项通过，审查已通过；Codex 自报全量 734 项（未独立重跑全量）。用户 t1089 授权本地提交，不推送；未实施后台 Worker。
 
 - [task-068](docs/tasks/task-068.md) 已完成默认取消模型循环固定 50 轮上限，依据 [决定 028](docs/decisions/028-默认不限制模型工具循环轮数.md)。Mika 独立隔离回归 95 项通过；Codex 记录全量 722 项通过（未独立重跑全量）。用户 t1081 授权本地提交，不推送；后台架构未在本卡实施。
@@ -82,6 +84,7 @@
 - [task-067](docs/tasks/task-067.md) | done | 调研前台秘书可交互、后台任务与子 Agent（不实施）
 - [task-068](docs/tasks/task-068.md) | done | 默认取消模型工具循环固定轮数上限
 - [task-069](docs/tasks/task-069.md) | done | Telegram 独立入口响应 SIGTERM 并复用退出清理
+- [task-070](docs/tasks/task-070.md) | done | 持久任务登记与秘书查询
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）

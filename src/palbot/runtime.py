@@ -8,7 +8,7 @@ import logging
 import queue
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,8 @@ from palbot.output import clean_tool_results, prepare_tmp_dir
 from palbot.session import append_items, load_history
 from palbot.skills import prepare_skills
 from palbot.stt import Transcriber, prepare_transcriber
+from palbot.task_store import TaskStore
+from palbot.tasks import TaskCoordinator
 from palbot.tavily_search import make_tavily_search
 from palbot.tools import (
     ApprovalDecision,
@@ -90,6 +92,7 @@ class Runtime:
         skill_warnings: list[str] | None = None,
         search: WebSearch | None = None,
         fetch: WebFetch | None = None,
+        tasks: TaskCoordinator | None = None,
     ) -> None:
         self.client = client
         self.model = model
@@ -101,6 +104,7 @@ class Runtime:
         self.skill_warnings = skill_warnings or []
         self.search = search
         self.fetch = fetch
+        self.tasks = tasks
         digest = hashlib.sha256(str(session_path).encode("utf-8")).hexdigest()
         self.cache_key = cache_key or f"palbot-{digest[:12]}"
         self.request_history = RequestHistory()
@@ -393,6 +397,7 @@ class Runtime:
             deliver_file=view.deliver_file,
             search=self.search,
             fetch=self.fetch,
+            tasks=self.tasks,
         )
         if final_text:
             view.reply("\n\n".join(final_text))
@@ -412,7 +417,9 @@ def instance_lock() -> Iterator[None]:
 
 
 @contextmanager
-def open_runtime(ui: str) -> Iterator[Runtime]:
+def open_runtime(
+    ui: str, *, task_db_path: Path | None = None, task_root: Path | None = None,
+) -> Iterator[Runtime]:
     """所有启动方式共用配置、初始化与清理。"""
     with instance_lock():
         dotenv_data = load_environment()
@@ -427,16 +434,20 @@ def open_runtime(ui: str) -> Iterator[Runtime]:
         set_sandbox_terminal(config.sandbox_terminal)
         client = OpenAI(api_key=config.api_key, base_url=config.base_url)
         history = load_history(config.session_path)
-        service = make_tavily_search()
-        runtime = Runtime(
-            client, config.model, config.session_path, history,
-            dotenv_data=dotenv_data, sandbox_read_paths=config.sandbox_read_paths,
-            transcriber=transcriber, skill_warnings=skill_warnings,
-            search=service,
-            fetch=None if service is None else service.fetch,
-        )
-        with app_logging(logger, ui, config, config.session_path, len(history)):
-            try:
-                yield runtime
-            finally:
-                runtime.close()
+        data_dir = Path.home() / ".palbot"
+        with closing(TaskStore(task_db_path or data_dir / "tasks.sqlite",
+                               task_root or data_dir / "tasks")) as store:
+            service = make_tavily_search()
+            runtime = Runtime(
+                client, config.model, config.session_path, history,
+                dotenv_data=dotenv_data, sandbox_read_paths=config.sandbox_read_paths,
+                transcriber=transcriber, skill_warnings=skill_warnings,
+                search=service,
+                fetch=None if service is None else service.fetch,
+                tasks=TaskCoordinator(store),
+            )
+            with app_logging(logger, ui, config, config.session_path, len(history)):
+                try:
+                    yield runtime
+                finally:
+                    runtime.close()
