@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import codecs
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -18,6 +19,7 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
+from inspect import signature
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 from urllib.parse import urlparse
@@ -34,6 +36,14 @@ from palbot.security import (
     ToolPolicyEvaluator,
 )
 from palbot.skills import default_skills_dir
+from palbot.tool_context import (
+    WORKER_FILE_TOOLS,
+    ToolContext,
+    WorkerApprovalPending,
+    WorkerOperation,
+    WorkerToolHooks,
+    worker_environment,
+)
 from palbot.turn_control import TurnControl, TurnInterrupted
 
 logger = logging.getLogger(__name__)
@@ -171,12 +181,12 @@ class ApprovalRequest:
 
     tool: Literal["run_shell", "read_file", "write_file", "edit_file", "web_search", "web_fetch"]
     resource: str
+    worker_label: str | None = None
 
     @property
     def display(self) -> str:
-        if self.tool == "run_shell":
-            return self.resource
-        return f"{self.tool} {self.resource}"
+        operation = self.resource if self.tool == "run_shell" else f"{self.tool} {self.resource}"
+        return f"Worker {self.worker_label}\n{operation}" if self.worker_label else operation
 
 
 ApprovalDecision = Literal["once", "session", "reject"]
@@ -184,6 +194,8 @@ ApprovalDecision = Literal["once", "session", "reject"]
 
 def approval_session_description(request: ApprovalRequest) -> str:
     """说明此次授权在会话内的匹配范围。"""
+    if request.worker_label:
+        return "这次批准仅适用于当前请求的原操作。"
     if request.tool == "run_shell":
         return "本次会话内不再询问这条完整命令（参数有变化时按当前模式重新判断，重启后失效）。"
     if request.tool == "web_search":
@@ -258,9 +270,12 @@ def get_approval_handler() -> Callable[[ApprovalRequest], ApprovalDecision] | No
     return _APPROVAL_HANDLER
 
 
-def _log_permission(tool: str, decision: PermissionEffect, choice: str = "-") -> None:
+def _log_permission(
+    tool: str, decision: PermissionEffect, choice: str = "-", *, mode: str | None = None,
+) -> None:
     event(
-        logger, "perm.decision", tool=tool, decision=decision, choice=choice, mode=_PERMISSION_MODE,
+        logger, "perm.decision", tool=tool, decision=decision, choice=choice,
+        mode=mode or _PERMISSION_MODE,
     )
 
 
@@ -300,11 +315,23 @@ def safe_path(
     path: str,
     action: Literal["read_file", "write_file", "edit_file"] = "read_file",
     workspace_dir: Path | None = None,
+    *,
+    worker: ToolContext | None = None,
+    approved: bool = False,
 ) -> Path:
     """校验路径合法性，严格遵循双层正交架构：
     第一层：应用层 Mode（manual / default / turbo 模式匹配与人机审批，与工作区无关）；
     第二层：内核层 Sandbox（若开启沙箱，物理拦截一切跨出工作区的操作）。
     """
+    if worker is not None:
+        resolved = _worker_path(path, action, worker)
+        verdict = worker.evaluator().evaluate(action, str(resolved))
+        if approved and resolved != Path(path):
+            raise ToolPermissionError("权限拒绝：已批准的文件路径发生变化")
+        if verdict == PermissionEffect.DENY or (verdict == PermissionEffect.ASK and not approved):
+            raise ToolPermissionError("权限拒绝：文件操作未获授权")
+        return resolved
+
     workdir = (workspace_dir or get_workspace()).resolve()
     target = Path(path).expanduser()
     if not target.is_absolute():
@@ -336,6 +363,43 @@ def safe_path(
             reason = "技能目录只读" if skills_path else "禁止访问工作区外部路径"
             raise ToolPermissionError(f"沙箱拦截：物理沙箱已开启，{reason}：{resolved}")
 
+    return resolved
+
+
+def _worker_path(path: str, action: str, worker: ToolContext) -> Path:
+    target = Path(path).expanduser()
+    resolved = (worker.workspace / target).resolve()
+    home = (Path.home() / ".palbot").resolve()
+    own = resolved.is_relative_to(worker.task_dir)
+    # 即使绑定范围很宽，私有账本、其它任务和会话仍不得经文件工具打开。
+    task_root = worker.task_dir.parent
+    excluded = any(resolved.is_relative_to(p.resolve()) for p in worker.protected_paths)
+    private_media = home / "media"
+    attachment = resolved in worker.attachment_paths
+    in_skills = worker.skills_dir is not None and resolved.is_relative_to(worker.skills_dir)
+    if resolved.is_relative_to(home) and not own:
+        shared_read = (
+            (attachment and resolved.is_relative_to(private_media))
+            or (in_skills and resolved.is_relative_to(home / "skills"))
+        )
+        if action != "read_file" or not shared_read:
+            raise ToolPermissionError("权限拒绝：受保护的后端路径")
+    if excluded or resolved.is_relative_to(worker.task_dir / ".palbot") or (
+        resolved.is_relative_to(worker.workspace / ".palbot") and not attachment
+    ) or (resolved.is_relative_to(task_root) and not own):
+        raise ToolPermissionError("权限拒绝：路径不属于本任务")
+    if attachment or in_skills:
+        if action == "read_file":
+            if not resolved.is_file() or resolved.stat().st_nlink != 1:
+                raise ToolPermissionError("权限拒绝：附件与技能须为普通文件")
+            return resolved
+        raise ToolPermissionError("权限拒绝：附件与技能只读")
+    if not own and (
+        resolved.is_relative_to(home) or not resolved.is_relative_to(worker.workspace)
+    ):
+        raise ToolPermissionError("权限拒绝：路径不属于本任务")
+    if resolved.is_file() and resolved.stat().st_nlink > 1:
+        raise ToolPermissionError("权限拒绝：受控文件工具不操作硬链接")
     return resolved
 
 
@@ -464,8 +528,9 @@ def truncate(text: Any, limit: int = MAX_OUTPUT_CHARS) -> Any:
 
 def read_file(
     path: str, offset: int = 1, limit: int = DEFAULT_READ_LINES,
+    *, worker: ToolContext | None = None, approved: bool = False,
 ) -> str | list[dict[str, Any]]:
-    full = safe_path(path, action="read_file")
+    full = safe_path(path, action="read_file", worker=worker, approved=approved)
     begin_tool_execution(logger, tool="read_file")
     if not full.is_file():
         if not full.exists() and full.parent == get_workspace().resolve() / RESULT_DIR:
@@ -476,10 +541,11 @@ def read_file(
         raise FileNotFoundError(f"文件不存在: {path}")
 
     ext = full.suffix.lower()
-    if ext in SUPPORTED_IMAGE_EXTS:
+    if ext in SUPPORTED_IMAGE_EXTS or ext in SUPPORTED_AUDIO_EXTS:
         from palbot.media import MediaStore
 
-        store = MediaStore()
+        store = MediaStore(worker.media_dir) if worker is not None else MediaStore()
+    if ext in SUPPORTED_IMAGE_EXTS:
         ref = store.save_file(full)
         dim = f"{ref['width']}x{ref['height']}" if ref.get("width") else "未知尺寸"
         size_kb = ref["size_bytes"] // 1024
@@ -501,9 +567,6 @@ def read_file(
         ]
 
     if ext in SUPPORTED_AUDIO_EXTS:
-        from palbot.media import MediaStore
-
-        store = MediaStore()
         ref = store.save_file(full)
         size_kb = ref["size_bytes"] // 1024
         return [
@@ -575,18 +638,23 @@ def _long_line_preview(body: str, path: Path, line: int, footer: str) -> str:
     return f"{preview}{marker}{command} {start}-{stop}]{footer}"
 
 
-def write_file(path: str, content: str) -> str:
-    full = safe_path(path, action="write_file")
+def write_file(
+    path: str, content: str, *, worker: ToolContext | None = None, approved: bool = False,
+) -> str:
+    full = safe_path(path, action="write_file", worker=worker, approved=approved)
     begin_tool_execution(logger, tool="write_file")
     full.parent.mkdir(parents=True, exist_ok=True)
     full.write_text(content, encoding="utf-8")
     return f"已写入 {path}（{len(content)} 字符）"
 
 
-def edit_file(path: str, old_text: str, new_text: str) -> str:
+def edit_file(
+    path: str, old_text: str, new_text: str, *, worker: ToolContext | None = None,
+    approved: bool = False,
+) -> str:
     if not old_text:
         raise ValueError("old_text 不能为空")
-    full = safe_path(path, action="edit_file")
+    full = safe_path(path, action="edit_file", worker=worker, approved=approved)
     begin_tool_execution(logger, tool="edit_file")
     content = full.read_text(encoding="utf-8")
     count = content.count(old_text)
@@ -706,6 +774,9 @@ def run_shell(
     sandbox_read_paths: tuple[str, ...] = (),
     session_path: Path | None = None,
     background: bool = False,
+    worker: ToolContext | None = None,
+    call_id: str | None = None,
+    approved: bool = False,
 ) -> str:
     sandboxed = False
 
@@ -720,22 +791,33 @@ def run_shell(
         )
 
     try:
-        check_command_safety(command)
+        if worker is None:
+            check_command_safety(command)
+        else:
+            verdict = worker.evaluator().evaluate("run_shell", command)
+            if verdict == PermissionEffect.DENY or (
+                verdict == PermissionEffect.ASK and not approved
+            ):
+                raise ToolPermissionError("权限拒绝：命令未获授权或触及安全底线")
     except ToolPermissionError as e:
         return finish(redact_shell_output(str(e), dotenv_data), "denied")
 
     if control is not None:
         control.raise_if_cancelled()
 
-    workdir = get_workspace()
-    command_env = os.environ.copy()
+    workdir = get_workspace() if worker is None else worker.workspace
+    command_env = os.environ.copy() if worker is None else worker_environment(os.environ)
 
-    sandbox_requested = is_sandbox_terminal_enabled()
+    sandbox_requested = is_sandbox_terminal_enabled() if worker is None else worker.sandbox_terminal
     sandboxed = sandbox_requested and is_seatbelt_available()
+    if worker is not None and sandbox_requested and not sandboxed:
+        return finish("本班显式要求沙箱，但 Seatbelt 不可用。", "unavailable")
     if sandbox_requested and not sandboxed:
         event(logger, "sandbox.unavailable", level=logging.WARNING, tool="run_shell")
     if sandboxed:
-        actual_session = session_path or load_session_path()
+        actual_session = session_path or (
+            load_session_path() if worker is None else worker.task_dir / ".palbot" / "session.jsonl"
+        )
         try:
             tmp_dir = ensure_tmp_dir(workdir)
         except (OSError, RuntimeError):
@@ -756,6 +838,7 @@ def run_shell(
             cmd_args, shell=not sandboxed, cwd=workdir, env=command_env,
             command=truncate(_redact_shell_values(command, values), limit=200),
             read_output=read_output, sandboxed=sandboxed,
+            owner=worker.owner if worker is not None else None, call_id=call_id,
         )
     except JobUnavailable as e:
         return finish(str(e), "unavailable")
@@ -1214,3 +1297,113 @@ TOOLS = [
         {"url": "要读取的公开网页地址，必须是 http 或 https 链接。"},
     ),
 ]
+
+REPORT_TO_SECRETARY = "report_to_secretary"
+WORKER_TOOL_NAMES = WORKER_FILE_TOOLS | frozenset((
+    "run_shell", *JOB_TOOLS, REPORT_TO_SECRETARY,
+))
+WORKER_TOOLS = (
+    *(tool for tool in TOOLS if tool["name"] in WORKER_TOOL_NAMES),
+    _tool(
+        REPORT_TO_SECRETARY,
+        "向秘书提交本任务的进展、问题、交付或停手报告。",
+        {"kind": "note、question、delivery 或 stopped", "text": "报告正文"},
+        optional={"artifact_refs": {"type": "array", "items": {"type": "string"}}},
+    ),
+)
+
+
+def execute_worker_tool(
+    name: str, arguments: dict[str, Any], *, worker: ToolContext, call_id: str,
+    hooks: WorkerToolHooks, jobs: ShellJobs, control: TurnControl | None,
+    session_path: Path | None, sandbox_read_paths: tuple[str, ...],
+) -> Any:
+    """在可信身份内验证模型参数，再复用现有工具实现。"""
+    # 这些关键字只供程序注入，禁止通过模型调用伪造。
+    if name not in WORKER_TOOL_NAMES or not call_id:
+        raise ToolPermissionError("权限拒绝：当前 Worker 无权使用该工具")
+    if hooks.current_context is not None:
+        current = hooks.current_context(worker)
+        if current.owner != worker.owner or current.workspace != worker.workspace or (
+            current.task_dir != worker.task_dir
+        ):
+            raise ToolPermissionError("权限拒绝：Worker 身份或工作路径已变化")
+        worker = current
+    if name == REPORT_TO_SECRETARY:
+        kind = arguments.get("kind")
+        text = arguments.get("text")
+        refs = arguments.get("artifact_refs", [])
+        if (
+            set(arguments) - {"kind", "text", "artifact_refs"}
+            or kind not in ("note", "question", "delivery", "stopped")
+            or not isinstance(text, str) or not isinstance(refs, list)
+            or not all(isinstance(ref, str) for ref in refs)
+        ):
+            raise ValueError("报告只能提供 kind、text 和 artifact_refs")
+        if hooks.report is None:
+            raise ToolPermissionError("权限拒绝：秘书收件接口尚未接通")
+        operation = WorkerOperation.from_arguments(name, arguments)
+        if kind in ("delivery", "question") and hooks.before_effect is not None:
+            if not hooks.before_effect(worker, operation):
+                return ToolResult("有新要求待重判，未发送报告。", outcome="cancelled")
+        return json.dumps(hooks.report(worker, call_id, arguments), ensure_ascii=False)
+
+    if name in JOB_TOOLS:
+        if name == "job_list" and not arguments:
+            return jobs.list_jobs(owner=worker.owner)
+        if name != "job_list" and set(arguments) == {"job_id"} and isinstance(
+            arguments["job_id"], str
+        ):
+            return TOOL_HANDLERS[name](jobs, arguments["job_id"], owner=worker.owner)
+        raise ValueError("作业工具只接受所需的作业编号")
+
+    if name == "run_shell":
+        params = {"background": False} | arguments
+        if (
+            set(params) != {"command", "background"} or not isinstance(params["command"], str)
+            or not params["command"].strip() or type(params["background"]) is not bool
+        ):
+            raise ValueError("命令需要非空 command 和可选布尔值 background")
+        resource = params["command"]
+    else:
+        handler = TOOL_HANDLERS[name]
+        if set(arguments) & {"worker", "approved"}:
+            raise ValueError("文件工具不接受执行上下文字段")
+        bound = signature(handler).bind(**arguments)
+        bound.apply_defaults()
+        params = {key: value for key, value in bound.arguments.items()
+                  if key not in ("worker", "approved")}
+        if not isinstance(params["path"], str) or not params["path"].strip():
+            raise ValueError("文件工具需要非空 path")
+        for key, value in params.items():
+            if key in ("offset", "limit"):
+                if type(value) is not int or value < 1:
+                    raise ValueError("offset 和 limit 必须是大于 0 的整数")
+            elif not isinstance(value, str):
+                raise ValueError("文件工具的正文和路径必须是文字")
+        if name == "edit_file" and not params["old_text"]:
+            raise ValueError("old_text 不能为空")
+        resource = str(_worker_path(params["path"], name, worker))
+        params["path"] = resource
+
+    verdict = worker.evaluator().evaluate(name, resource)
+    if verdict == PermissionEffect.DENY:
+        _log_permission(name, verdict, mode=worker.permission_mode)
+        raise ToolPermissionError("权限拒绝：操作触及安全底线")
+    operation = WorkerOperation.from_arguments(name, params)
+    needs_approval = verdict == PermissionEffect.ASK
+    if needs_approval and hooks.authorize is None:
+        raise ToolPermissionError("权限拒绝：单次审批接口尚未接通")
+    if hooks.authorize is not None:
+        request_id = hooks.authorize(worker, call_id, operation, needs_approval)
+        if request_id is not None:
+            raise WorkerApprovalPending(request_id)
+    _log_permission(name, verdict, "once" if needs_approval else "-", mode=worker.permission_mode)
+    if control is not None:
+        control.raise_if_cancelled()
+    if name == "run_shell":
+        return run_shell(
+            **params, worker=worker, approved=needs_approval, call_id=call_id, jobs=jobs,
+            control=control, session_path=session_path, sandbox_read_paths=sandbox_read_paths,
+        )
+    return TOOL_HANDLERS[name](**params, worker=worker, approved=needs_approval)

@@ -104,3 +104,24 @@ CREATE TABLE task_outbox_parts (
     PRIMARY KEY (outbox_id, part)
 );
 """
+
+APPROVAL_SCHEMA = """
+CREATE TABLE worker_approvals (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    old_run_id TEXT NOT NULL REFERENCES runs(run_id),
+    successor_run_id TEXT UNIQUE REFERENCES runs(run_id),
+    call_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    params TEXT NOT NULL,
+    policy_revision TEXT NOT NULL,
+    permission_mode TEXT NOT NULL,
+    sandbox_terminal INTEGER NOT NULL,
+    expires_at REAL NOT NULL,
+    ready_at REAL,
+    decision TEXT CHECK (decision IN ('once','reject')),
+    consumed_at REAL,
+    UNIQUE (old_run_id, call_id),
+    UNIQUE (old_run_id)
+);
+"""

@@ -8,6 +8,7 @@ from palbot.task_artifacts import TaskArtifacts
 from palbot.task_messages import TaskMessages
 from palbot.task_outbox import TaskOutbox
 from palbot.task_store import TaskStore, TaskStoreError
+from palbot.worker_approvals import WorkerApprovals
 
 NOT_SCHEDULED = "已登记，本阶段尚未接通后台执行。"
 
@@ -19,6 +20,7 @@ class TaskCoordinator:
         self.messages = TaskMessages(store)
         self.artifacts = TaskArtifacts(store, artifact_root)
         self.outbox = TaskOutbox(store)
+        self.approvals = WorkerApprovals(store, self.generation)
 
     def delegate_task(
         self, *, session_path: Path | None, call_id: str, workspace: Path,

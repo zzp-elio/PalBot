@@ -19,6 +19,7 @@ from typing import BinaryIO, Literal
 
 from palbot.logs import event
 from palbot.output import deliver_tool_output
+from palbot.tool_context import JobOwner
 
 logger = logging.getLogger(__name__)
 MAX_RUNNING_JOBS = 32
@@ -112,6 +113,8 @@ class ShellJob:
     reason: str | None = None
     stopping: bool = False
     expiry: threading.Timer | None = None
+    owner: JobOwner | None = None
+    call_id: str | None = None
 
     def summary(self) -> str:
         status = f"退出码 {self.exit_code}" if self.exit_code is not None else ""
@@ -156,6 +159,7 @@ class ShellJobs:
     def start(
         self, args: str | list[str], *, shell: bool, cwd: Path, env: dict[str, str],
         command: str, read_output: Callable[[Path], str], sandboxed: bool,
+        owner: JobOwner | None = None, call_id: str | None = None,
     ) -> ShellJob:
         """启动前占用名额，保证所有前台进程都能安全转后台。"""
         with self._lock:
@@ -193,6 +197,7 @@ class ShellJobs:
                 raise
             job = ShellJob(
                 job_id, command, process, output, cwd, read_output, time.monotonic(), spool,
+                owner=owner, call_id=call_id,
             )
             self._entries[job.id] = job
         event(logger, "job.start", job_id=job.id, pid=process.pid)
@@ -256,30 +261,31 @@ class ShellJobs:
             self._entries.pop(job.id, None)
             job.output_path.unlink(missing_ok=True)
 
-    def list_jobs(self) -> str:
+    def list_jobs(self, *, owner: JobOwner | None = None) -> str:
         """列出尚未过期的后台任务。"""
         with self._lock:
             rows = [
-                f"{job.summary()} {job.command}" for job in self._entries.values() if job.background
+                f"{job.summary()} {job.command}" for job in self._entries.values()
+                if job.background and job.owner == owner
             ]
         return "\n".join(rows) or "没有后台 Shell 任务"
 
-    def output(self, job_id: str) -> str:
+    def output(self, job_id: str, *, owner: JobOwner | None = None) -> str:
         """读取指定任务当前的输出。"""
         job_id = job_id.strip().removeprefix("#")
         with self._lock:
             job = self._entries.get(job_id)
-            if job is None or not job.background:
+            if job is None or not job.background or job.owner != owner:
                 return f"未找到后台任务 #{job_id}"
             output = job.read_output(job.output_path)
             return f"{job.summary()}\n{output}"
 
-    def stop(self, job_id: str) -> str:
+    def stop(self, job_id: str, *, owner: JobOwner | None = None) -> str:
         """停止指定任务，并把结果交给主动发起停止的调用。"""
         job_id = job_id.strip().removeprefix("#")
         with self._lock:
             job = self._entries.get(job_id)
-            if job is None or not job.background:
+            if job is None or not job.background or job.owner != owner:
                 return f"未找到后台任务 #{job_id}"
             if job.state != "running" or job.process.poll() is not None or job.stopping:
                 return f"{job.summary()}（进程已结束或正在停止）"

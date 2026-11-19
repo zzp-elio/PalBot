@@ -10,9 +10,9 @@ from threading import Lock
 from typing import Any
 from uuid import uuid4
 
-from palbot.task_schema import HANDOFF_SCHEMA
+from palbot.task_schema import APPROVAL_SCHEMA, HANDOFF_SCHEMA
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _PAGE_SIZE = 20
 _SCHEMA = """
 CREATE TABLE tasks (
@@ -77,7 +77,7 @@ class TaskStore:
         db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._database() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, _SCHEMA_VERSION):
+            if version not in (0, 1, 2, _SCHEMA_VERSION):
                 raise TaskStoreError(f"不支持的任务账本版本：{version}")
             if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                 raise TaskStoreError("任务账本无法启用 WAL")
@@ -86,7 +86,9 @@ class TaskStore:
                     db.execute(f"SELECT 1 FROM {table} LIMIT 0")
             if version < _SCHEMA_VERSION:
                 # executescript 会先提交旧事务，所以在脚本中开启新事务。
-                schema = _SCHEMA + HANDOFF_SCHEMA if version == 0 else HANDOFF_SCHEMA
+                schema = (_SCHEMA if version == 0 else "")
+                schema += HANDOFF_SCHEMA if version < 2 else ""
+                schema += APPROVAL_SCHEMA
                 with db:
                     db.executescript(
                         f"BEGIN IMMEDIATE; {schema} PRAGMA user_version={_SCHEMA_VERSION};"
@@ -96,7 +98,7 @@ class TaskStore:
                 "task_messages", "task_inbox", "history_handoffs",
                 "request_attempts", "request_inputs", "task_effects",
                 "task_artifacts", "task_reports", "task_deliveries", "task_outbox",
-                "task_outbox_parts",
+                "task_outbox_parts", "worker_approvals",
             ):
                 db.execute(f"SELECT 1 FROM {table} LIMIT 0")
 

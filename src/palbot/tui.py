@@ -599,7 +599,8 @@ class ApprovalModal(ModalScreen[str]):
             )
             with Horizontal(id="approval-actions-row"):
                 yield Button(Text("允许本次 [y]"), variant="success", id="btn-allow-once")
-                yield Button(Text("本会话允许 [a]"), variant="primary", id="btn-remember")
+                if not self.request.worker_label:
+                    yield Button(Text("本会话允许 [a]"), variant="primary", id="btn-remember")
                 yield Button(Text("拒绝执行 [n]"), variant="error", id="btn-deny")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -614,7 +615,8 @@ class ApprovalModal(ModalScreen[str]):
         self.dismiss("once")
 
     def action_remember_session(self) -> None:
-        self.dismiss("session")
+        if not self.request.worker_label:
+            self.dismiss("session")
 
     def action_deny(self) -> None:
         self.dismiss("reject")

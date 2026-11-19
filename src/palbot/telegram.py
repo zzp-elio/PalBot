@@ -127,6 +127,7 @@ class _PendingApproval:
     control: TurnControl
     deadline: float
     message_id: int | None = None
+    allow_session: bool = True
 
 
 @dataclass
@@ -629,12 +630,13 @@ class TelegramEntrance:
             return "reject"
         pending = _PendingApproval(
             uuid4().hex, asyncio.get_running_loop().create_future(), control, deadline,
+            allow_session=not request.worker_label,
         )
         self._pending = pending
         self._stop_typing()
         keyboard = InlineKeyboardMarkup([[
             InlineKeyboardButton(label, callback_data=f"{pending.key}:{choice}")
-            for label, choice in _CHOICES
+            for label, choice in _CHOICES if choice != "session" or pending.allow_session
         ]])
         message = None
         try:
@@ -693,7 +695,7 @@ class TelegramEntrance:
             await query.answer("审批已失效。")
             return
         for label, action in _CHOICES:
-            if choice == action:
+            if choice == action and (action != "session" or pending.allow_session):
                 pending.result.set_result(action)
                 await query.answer(label)
                 return

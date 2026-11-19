@@ -25,12 +25,13 @@ from palbot.logs import (
     tool_was_started,
     turn_context,
 )
-from palbot.media import create_multimodal_message
+from palbot.media import MediaStore, create_multimodal_message
 from palbot.output import TMP_DIR, deliver_tool_output, result_retention_days
 from palbot.skills import default_skills_dir, format_skills_catalog, load_skills
 from palbot.stream import TurnAssembler
 from palbot.stt import Transcriber
 from palbot.tasks import TaskCoordinator
+from palbot.tool_context import ToolContext, WorkerApprovalPending, WorkerToolHooks
 from palbot.tools import (
     JOB_TOOLS,
     SECRETARY_TASK_TOOL_NAMES,
@@ -41,11 +42,13 @@ from palbot.tools import (
     TOOLS,
     WEB_FETCH,
     WEB_SEARCH,
+    WORKER_TOOLS,
     FileDelivery,
     MessageDelivery,
     ToolPermissionError,
     WebFetch,
     WebSearch,
+    execute_worker_tool,
     get_workspace,
     redact_shell_output,
 )
@@ -108,6 +111,9 @@ def _record_turn(model: str, history: RequestHistory) -> Iterator[_TurnStats]:
         event(logger, "turn.start", model=model)
         try:
             yield stats
+        except WorkerApprovalPending:
+            stats.outcome = "pending_approval"
+            raise
         except (KeyboardInterrupt, TurnInterrupted):
             stats.outcome = "interrupted"
             history.interrupted = True
@@ -189,6 +195,8 @@ def run_tool(
     search: WebSearch | None = None,
     fetch: WebFetch | None = None,
     tasks: TaskCoordinator | None = None,
+    worker: ToolContext | None = None,
+    worker_hooks: WorkerToolHooks | None = None,
 ) -> Any:
     """执行一个 function_call；任何错误都变成文本交还给模型，让它自己调整。"""
     with tool_context(getattr(item, "call_id", "")):
@@ -208,7 +216,7 @@ def run_tool(
                 return text
             if item.name not in ("run_shell", *JOB_TOOLS):
                 text = redact_shell_output(text, dotenv_data)
-            if task_tool:
+            if task_tool or worker is not None:
                 # 任务查询结果无需在当前项目另外生成工具输出文件。
                 return text
             return deliver_tool_output(
@@ -216,7 +224,7 @@ def run_tool(
             )
 
         task_tool = item.name in SECRETARY_TASK_TOOL_NAMES and tasks is not None
-        if handler is None and not task_tool:
+        if handler is None and not task_tool and worker is None:
             log_tool_call(logger, item.name, args)
             return finish(ToolResult(
                 f"错误：未知工具 {item.name}", outcome="error",
@@ -241,7 +249,13 @@ def run_tool(
         try:
             if control is not None and item.name not in (SEND_USER_MESSAGE, SEND_USER_FILE):
                 control.raise_if_cancelled()
-            if tasks is not None and task_tool:
+            if worker is not None:
+                value = execute_worker_tool(
+                        item.name, args, worker=worker, call_id=item.call_id,
+                    hooks=worker_hooks or WorkerToolHooks(), jobs=jobs, control=control,
+                    session_path=session_path, sandbox_read_paths=sandbox_read_paths,
+                )
+            elif tasks is not None and task_tool:
                 if item.name == "delegate_task":
                     record = tasks.delegate_task(
                         **args, session_path=session_path, call_id=item.call_id,
@@ -298,6 +312,12 @@ def run_tool(
             else:
                 value = handler(jobs, **args) if item.name in JOB_TOOLS else handler(**args)
             return finish(_as_tool_result(value))
+        except WorkerApprovalPending as exc:
+            log_tool_done(
+                logger, ToolResult(str(exc), outcome="pending_approval", executed=False),
+                tool=item.name, elapsed_ms=round((time.monotonic() - started) * 1000), args=args,
+            )
+            raise
         except TurnInterrupted:
             log_tool_done(
                 logger, ToolResult(
@@ -432,6 +452,8 @@ def agent_loop(
     search: WebSearch | None = None,
     fetch: WebFetch | None = None,
     tasks: TaskCoordinator | None = None,
+    worker: ToolContext | None = None,
+    worker_hooks: WorkerToolHooks | None = None,
 ) -> str:
     """跑完一个回合，直接往 history 里追加；返回模型最后的文字回复。
 
@@ -453,15 +475,22 @@ def agent_loop(
     agent.py 不必知道插话输入来自终端还是外部通道；不设默认值防止调用方漏传导致插话被忽略。
     """
     requests = request_history if request_history is not None else RequestHistory()
-    instructions = build_system_prompt(dotenv_data)
+    instructions = build_system_prompt(dotenv_data) if worker is None else ""
     available_tools = TOOLS
-    if tasks is not None:
+    if worker is not None:
+        available_tools = list(WORKER_TOOLS)
+        instructions = (
+            "你是 Worker，只通过 report_to_secretary 向秘书报告本任务。"
+            "使用已提供的工具，不能代用户批准操作。"
+        )
+    elif tasks is not None:
         available_tools = [*TOOLS, *SECRETARY_TASK_TOOLS]
         instructions += (
             "\n用户明确委托跨天任务时可以登记。提到旧任务先查询，避免重复登记。"
             "任务工具当前只登记和查询，queued 表示尚未开工，不能说工人正在做，"
             "也不要为了等待开工而轮询。"
         )
+    media_store = MediaStore(worker.media_dir) if worker is not None else None
     with _record_turn(model, requests) as turn:
         last_text = ""
         while True:
@@ -472,7 +501,9 @@ def agent_loop(
             create_kwargs = {
                 "model": model,
                 "instructions": instructions,
-                "input": build_input(history, transcriber=transcriber),
+                "input": build_input(
+                    history, transcriber=transcriber, media_store=media_store,
+                ),
                 "tools": available_tools,
                 "store": False,
                 "stream": True,
@@ -591,6 +622,8 @@ def agent_loop(
                         search=search,
                         fetch=fetch,
                         tasks=tasks,
+                        worker=worker,
+                        worker_hooks=worker_hooks,
                     )
                     output_item = {
                         "type": "function_call_output",
@@ -603,6 +636,15 @@ def agent_loop(
                     call_start_time = None
                     if control is not None:
                         control.raise_if_cancelled()
+            except WorkerApprovalPending as exc:
+                for index, pending_call in enumerate(calls[current_idx:]):
+                    item = {
+                        "type": "function_call_output", "call_id": pending_call.call_id,
+                        "output": str(exc) if index == 0 else "本班等待审批，该工具未执行。",
+                    }
+                    history.append(item)
+                    on_item(item)
+                raise
             except (KeyboardInterrupt, TurnInterrupted) as e:
                 started = (
                     e.started if isinstance(e, TurnInterrupted) else call_start_time is not None
