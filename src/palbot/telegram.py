@@ -453,15 +453,22 @@ class TelegramEntrance:
                     for r in rows
                 ) or "没有后台任务。"
             elif command == "/task" and len(args) == 1:
-                task = tasks.get_task(args[0])
+                task = tasks.get_worker_progress(task_id=args[0])
                 progress = task["progress"]
                 checkpoint = task["last_checkpoint"]
                 notice = (
                     f"{task['title']} · {task['status']} · {self._task_stage(progress)}\n"
                     f"任务 {task['task_id']} · 班次 {task['run_id']}\n"
                     f"{progress.get('label') or task.get('continuation_blocked') or ''}\n"
-                    f"上次检查点 {checkpoint['text'] if checkpoint else '尚无'}"
+                    f"最近成果记录 {checkpoint['text'] if checkpoint else '尚无'}"
                 )
+                if progress.get("live"):
+                    notice += (f"\n已发起 {progress.get('rounds', 0)} 轮，"
+                               f"待交接 {progress['pending_messages']} 条")
+                    if jobs := progress.get("running_jobs"):
+                        notice += f"，所属 Shell 作业 {len(jobs)} 个"
+                else:
+                    notice += "\n以上为账本最后记录。"
                 if issues := task.get("recovery_issues"):
                     notice += "\n恢复待核对：" + "；".join(issue["detail"] for issue in issues[-3:])
                 if last_valid := task.get("last_valid_delivery"):

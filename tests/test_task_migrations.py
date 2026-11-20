@@ -41,6 +41,7 @@ def v7(tmp_path):
         working.write_text("工作文件已改")
         with store._write() as db:
             db.execute("DROP TABLE recovery_issues")
+            db.execute("DROP TABLE worker_observations")
             db.execute("PRAGMA user_version=7")
     return path, root, record, artifact["artifact_id"]
 

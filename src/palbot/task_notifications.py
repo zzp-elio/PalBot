@@ -41,6 +41,7 @@ class TaskDispatch:
         self._schedule_lock = threading.Lock()
         self._clock = clock
         self._defer_until = 0.0
+        self._next_job_sample = 0.0
         self.model = model
         self.environment = {
             **worker_environment(environment),
@@ -126,6 +127,11 @@ class TaskDispatch:
             try:
                 self.tasks.approvals.expire_waiting()
                 self._reconcile_inactive()
+                now = self._clock()
+                if now >= self._next_job_sample:
+                    self._next_job_sample = now + 1
+                    for supervisor in self._supervisors:
+                        supervisor.sample_jobs()
                 for _ in self._supervisors:
                     if not self.schedule_one():
                         break
@@ -166,15 +172,23 @@ class TaskDispatch:
                 self._claim = None
             return True
 
-    def progress(self, task: dict[str, Any]) -> dict[str, Any]:
+    def progress(
+        self, task: dict[str, Any], *, recorded: dict[str, Any] | None = None,
+        include_recent: bool = False, include_output: bool = False,
+    ) -> dict[str, Any]:
         supervisor = self._owner(task["run_id"])
-        snapshot = supervisor.snapshot() if supervisor is not None else {}
-        if snapshot.get("run_id") == task["run_id"] and task["execution"] != "ended":
-            return snapshot
+        if supervisor is not None and task["execution"] in ("starting", "running"):
+            snapshot = supervisor.progress_view(task["run_id"], include_recent=include_recent,
+                                                include_output=include_output)
+            if (snapshot.get("task_id"), snapshot.get("sub_id")) == (
+                task["task_id"], task["sub_id"],
+            ):
+                return {**snapshot, "live": True, "freshness": "live"}
         stage = task["execution"]
         if stage in ("running", "starting"):
             stage = "unconfirmed"
-        return {"stage": stage, "awaiting_answer": task["status"] == "needs_input",
+        return {**(recorded or {}), "stage": stage, "live": False, "freshness": "last_recorded",
+                "awaiting_answer": task["status"] == "needs_input", "running_jobs": [],
                 "queue_reason": self.queue_reason(task["run_id"]) if stage == "queued" else None,
                 "outcome": task["outcome"]}
 
@@ -211,7 +225,7 @@ class TaskNotifications:
             ids = db.execute(
                 "SELECT m.message_id FROM task_messages m"
                 " WHERE m.target='secretary' AND m.kind IN ('question','delivery','stopped',"
-                "'permission','failure') AND NOT EXISTS"
+                "'permission','failure','attention') AND NOT EXISTS"
                 " (SELECT 1 FROM task_outbox o WHERE o.source_message_id=m.message_id)"
                 " ORDER BY m.rowid",
             ).fetchall()
@@ -221,7 +235,7 @@ class TaskNotifications:
         items = []
         for (event_id,) in ids:
             msg = self.tasks.messages.receipt(event_id)
-            task = self.tasks.get_task(msg["task_id"])
+            task = self.tasks.store.get_task(msg["task_id"])
             metadata = {}
             if msg["kind"] == "permission":
                 request_id = event_id.removeprefix("permission:")

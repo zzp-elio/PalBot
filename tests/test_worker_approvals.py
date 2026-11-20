@@ -233,7 +233,7 @@ def test_schema_two_migration_keeps_existing_handoff(tmp_path):
         db.executescript(_SCHEMA + HANDOFF_SCHEMA + "PRAGMA user_version=2;")
         db.execute("INSERT INTO history_handoffs VALUES ('id','/fake','{}')")
     with closing(TaskStore(path, tmp_path / "tasks")) as store, store._database() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
         assert db.execute("SELECT history_id FROM history_handoffs").fetchone()[0] == "id"
         assert db.execute("SELECT COUNT(*) FROM worker_approvals").fetchone()[0] == 0
 

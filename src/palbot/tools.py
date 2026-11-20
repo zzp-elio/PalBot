@@ -1185,7 +1185,14 @@ LIVE_TASK_TOOLS = (
         "attachment_indices": {"type": "array", "items": {"type": "integer"}},
     }),
     *SECRETARY_TASK_TOOLS[1:],
-    _tool("get_worker_progress", "读取本班现场和上次检查点。", {"task_id": "任务 ID"}),
+    _tool("get_worker_progress", "只读查询工人现场；按 Sub-ID 查询，也接受原任务 ID。",
+          {}, optional={
+              "sub_id": {"type": "string", "description": "固定工人 Sub-ID"},
+              "task_id": {"type": "string", "description": "兼容的原任务 ID"},
+              "run_id": {"type": "string", "description": "可选，核对当前班次 ID"},
+              "include_recent": {"type": "boolean", "description": "展开最近两轮公开摘要"},
+              "include_output": {"type": "boolean", "description": "展开当前所属 Shell 输出尾部"},
+          }),
     _tool("send_worker_message", "保存要求，不因空闲留言而开工。",
           {"task_id": "任务 ID", "message": "这次补充"}, optional={
               "attachment_indices": {"type": "array", "items": {"type": "integer"}},

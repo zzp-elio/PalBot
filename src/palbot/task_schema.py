@@ -204,3 +204,11 @@ CREATE TABLE recovery_issues (
 );
 CREATE INDEX recovery_issues_by_task ON recovery_issues(task_id);
 """
+
+OBSERVATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS worker_observations (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES worker_executions(run_id),
+    snapshot TEXT NOT NULL,
+    active_alert TEXT
+);
+"""

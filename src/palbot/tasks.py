@@ -1,5 +1,6 @@
 """秘书任务工具的输入校验与任务账本协调。"""
 
+import json
 import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -10,7 +11,9 @@ from palbot.task_artifacts import TaskArtifacts
 from palbot.task_messages import TaskMessages, insert_message
 from palbot.task_outbox import OutboxPart, TaskOutbox
 from palbot.task_store import TaskStore, TaskStoreError
+from palbot.tools import _shell_secret_values
 from palbot.worker_approvals import WorkerApprovals
+from palbot.worker_progress import preview
 
 if TYPE_CHECKING:
     from palbot.task_notifications import TaskDispatch
@@ -74,6 +77,107 @@ class TaskCoordinator:
             for row in result["tasks"]:
                 row["progress"] = self.dispatch.progress(row)
         return {**result, "scheduler_ready": self.dispatch is not None}
+
+    def get_worker_progress(
+        self, *, sub_id: str | None = None, task_id: str | None = None,
+        run_id: str | None = None, include_recent: bool = False, include_output: bool = False,
+    ) -> dict[str, Any]:
+        """按可信归属读当前班及少量持久事实，保留旧 task_id 调用。"""
+        identities = (sub_id, task_id, run_id)
+        if (sub_id is None and task_id is None) or any(
+            value is not None and (not isinstance(value, str) or not value.strip())
+            for value in identities
+        ) or any(type(flag) is not bool for flag in (include_recent, include_output)):
+            raise TaskStoreError("请提供有效的 Sub-ID 或任务 ID、班次及布尔选项")
+        with self.store._database() as db, db:
+            db.execute("BEGIN")
+            row = db.execute(
+                "SELECT t.task_id,t.sub_id,t.title,t.status,r.run_id,r.status AS execution,"
+                " r.outcome,r.started_at,r.ended_at,o.snapshot"
+                " FROM tasks t JOIN runs r ON r.run_id=(SELECT run_id FROM runs"
+                " WHERE task_id=t.task_id ORDER BY rowid DESC LIMIT 1)"
+                " LEFT JOIN worker_observations o ON o.run_id=r.run_id"
+                " WHERE (? IS NULL OR t.sub_id=?) AND (? IS NULL OR t.task_id=?)"
+                " AND (? IS NULL OR r.run_id=?)",
+                (sub_id, sub_id, task_id, task_id, run_id, run_id),
+            ).fetchone()
+            if row is None:
+                raise TaskStoreError("任务、工人或当前班次不匹配")
+            task = dict(row)
+            task_id, run_id = task["task_id"], task["run_id"]
+            pending = db.execute(
+                "SELECT COUNT(*) FROM task_messages m JOIN task_inbox USING(message_id)"
+                " WHERE m.task_id=? AND m.target='worker' AND (m.run_id IS NULL OR m.run_id=?)",
+                (task_id, run_id),
+            ).fetchone()[0]
+            checkpoint = db.execute(
+                "SELECT r.report_id AS checkpoint_id,r.kind AS source,r.text FROM task_reports r"
+                " WHERE r.task_id=? AND r.settled_at IS NOT NULL AND r.artifact_ids!='[]'"
+                " AND (r.kind='note' OR EXISTS (SELECT 1 FROM task_deliveries"
+                " WHERE delivery_id=r.report_id AND task_id=r.task_id))"
+                " AND NOT EXISTS (SELECT 1 FROM recovery_issues i WHERE i.task_id=r.task_id"
+                " AND ((i.kind='delivery' AND i.reference=r.report_id) OR (i.kind='artifact'"
+                " AND i.reference IN (SELECT value FROM json_each(CASE WHEN"
+                " json_valid(r.artifact_ids) THEN r.artifact_ids ELSE '[]' END)))))"
+                " ORDER BY r.rowid DESC LIMIT 1", (task_id,),
+            ).fetchone()
+            issues = db.execute(
+                "SELECT kind,detail FROM recovery_issues WHERE task_id=?"
+                " ORDER BY rowid DESC LIMIT 3",
+                (task_id,),
+            ).fetchall()
+            last_valid_delivery = db.execute(
+                "SELECT version FROM task_deliveries d WHERE task_id=?"
+                " AND EXISTS (SELECT 1 FROM recovery_issues i"
+                " WHERE i.task_id=d.task_id AND i.kind='delivery')"
+                " AND NOT EXISTS (SELECT 1 FROM recovery_issues i WHERE i.kind='delivery'"
+                " AND i.reference=d.delivery_id) ORDER BY version DESC LIMIT 1", (task_id,),
+            ).fetchone()
+            instruction = None
+            if include_recent and pending:
+                instruction = db.execute(
+                    "SELECT message_id,text FROM task_messages m JOIN task_inbox USING(message_id)"
+                    " WHERE m.task_id=? AND m.target='worker' AND m.source='secretary'"
+                    " AND (m.run_id IS NULL OR m.run_id=?) ORDER BY m.sequence DESC LIMIT 1",
+                    (task_id, run_id),
+                ).fetchone()
+        raw = task.pop("snapshot")
+        recorded = json.loads(raw) if raw else {}
+        if self.dispatch is not None:
+            progress = self.dispatch.progress(
+                task, recorded=recorded, include_recent=include_recent,
+                include_output=include_output,
+            )
+        else:
+            progress = {**recorded, "stage": task["execution"], "live": False,
+                        "freshness": "last_recorded", "running_jobs": []}
+            if task["execution"] in ("running", "starting"):
+                progress["stage"] = "unconfirmed"
+        secrets = _shell_secret_values(None, self.dispatch.environment) if self.dispatch else {}
+        progress["pending_messages"] = pending
+        progress["stop_requested"] = progress.get("stop_requested", False) or (
+            task["status"] in ("paused", "closed") and task["execution"] in ("starting", "running")
+        )
+        progress["awaiting_answer"] = task["status"] == "needs_input"
+        if not include_recent:
+            progress.pop("latest_instruction", None)
+        elif instruction is not None:
+            progress["latest_instruction"] = {
+                "message_id": instruction["message_id"], "delivery": "queued",
+                "text": preview(instruction["text"], secrets),
+            }
+        if checkpoint is not None:
+            task["last_checkpoint"] = {
+                **dict(checkpoint), "text": preview(checkpoint["text"], secrets),
+                "bytes_checked": False,
+            }
+        else:
+            task["last_checkpoint"] = None
+        if issues:
+            task["recovery_issues"] = [dict(issue) for issue in issues]
+        if last_valid_delivery:
+            task["last_valid_delivery"] = dict(last_valid_delivery)
+        return {**task, "title": preview(task["title"], secrets), "progress": progress}
 
     def get_task(self, task_id: str) -> dict[str, Any]:
         """按任务 ID 查原目标、负责人和执行记录。"""
@@ -265,7 +369,9 @@ class TaskCoordinator:
         if self.dispatch is None:
             raise TaskStoreError("任务执行入口未启用")
         if name == "get_worker_progress":
-            return self.get_task(**args)
+            if set(args) - {"sub_id", "task_id", "run_id", "include_recent", "include_output"}:
+                raise TaskStoreError("无效的进度查询参数")
+            return self.get_worker_progress(**args)
         if name == "send_task_delivery":
             if set(args) != {"task_id", "delivery_id", "artifact_id"}:
                 raise TaskStoreError("发送固定成果需要任务、交付和成果 ID")

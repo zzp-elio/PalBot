@@ -17,13 +17,14 @@ from palbot.session import sync_directory
 from palbot.task_schema import (
     APPROVAL_SCHEMA,
     HANDOFF_SCHEMA,
+    OBSERVATION_SCHEMA,
     RECOVERY_SCHEMA,
     TELEGRAM_INBOX_SCHEMA,
     TELEGRAM_TURN_SCHEMA,
     WORKER_SCHEMA,
 )
 
-_SCHEMA_VERSION = 8
+_SCHEMA_VERSION = 9
 WORKER_LIMIT = 5
 _PAGE_SIZE = 20
 _SCHEMA = """
@@ -203,9 +204,11 @@ class TaskStore:
                 WHERE status IN ('starting','running');
             """
         schema += TELEGRAM_INBOX_SCHEMA if version < 7 else ""
+        schema += RECOVERY_SCHEMA if version < 8 else ""
+        schema += OBSERVATION_SCHEMA
         # DDL、数据升级、约束校验和版本标记一起提交。失败留原库及独立备份。
         with db:
-            db.executescript(f"BEGIN IMMEDIATE; {schema}{RECOVERY_SCHEMA}")
+            db.executescript(f"BEGIN IMMEDIATE; {schema}")
             if version < 6:
                 db.executemany("UPDATE tasks SET repo_key=? WHERE repo_path=?",
                                ((key, path) for path, key in repositories.items()))
@@ -231,6 +234,7 @@ class TaskStore:
         ):
             db.execute(f"SELECT 1 FROM {table} LIMIT 0")
         db.execute("SELECT repo_key FROM tasks LIMIT 0")
+        db.execute("SELECT snapshot,active_alert FROM worker_observations LIMIT 0")
         if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
             raise TaskStoreError("任务账本引用不一致，已拒绝写入")
 

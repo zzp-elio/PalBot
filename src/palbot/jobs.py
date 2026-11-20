@@ -323,6 +323,8 @@ class ShellJobs:
         with self._lock:
             job = self._entries.get(job_id)
             if job is None or not job.background or job.owner != owner:
+                if owner is not None:
+                    raise JobUnavailable(f"未找到后台任务 #{job_id}")
                 return f"未找到后台任务 #{job_id}"
             output = job.read_output(job.output_path)
             return f"{job.summary()}\n{output}"
@@ -333,6 +335,8 @@ class ShellJobs:
         with self._lock:
             job = self._entries.get(job_id)
             if job is None or not job.background or job.owner != owner:
+                if owner is not None:
+                    raise JobUnavailable(f"未找到后台任务 #{job_id}")
                 return f"未找到后台任务 #{job_id}"
             if job.state != "running" or job.process.poll() is not None or job.stopping:
                 return f"{job.summary()}（进程已结束或正在停止）"

@@ -5,6 +5,7 @@ import logging
 import os
 import select
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -15,6 +16,7 @@ from threading import Event, Lock, Thread
 from typing import Any
 from uuid import uuid4
 
+from palbot.logs import event
 from palbot.media import MediaStore, create_multimodal_message
 from palbot.session import sync_directory
 from palbot.task_artifacts import ArtifactUnavailable, _read_regular, report_can_start
@@ -22,7 +24,8 @@ from palbot.task_messages import TurnReceipts, check_run, insert_message
 from palbot.task_store import TaskStoreError
 from palbot.tasks import TaskCoordinator
 from palbot.tool_context import ToolContext, WorkerOperation, worker_environment
-from palbot.tools import safe_path
+from palbot.tools import _shell_secret_values, safe_path
+from palbot.worker_progress import ERROR_OUTCOMES, WorkerProgress, job_tail, preview
 from palbot.worker_protocol import VERSION, receive, send
 from palbot.worker_shell import group_alive
 
@@ -40,13 +43,48 @@ class WorkerSupervisor:
         self.finished = Event()
         self.finished.set()
         self._control: socket.socket | None = None
-        self._snapshot: dict[str, Any] = {}
+        self._scene = WorkerProgress()
         self._stop = Event()
         self._context: ToolContext | None = None
 
     def snapshot(self) -> dict[str, Any]:
-        with self.lock:
-            return dict(self._snapshot)
+        return self._scene.snapshot()
+
+    def progress_view(
+        self, run_id: str, *, include_recent: bool = False, include_output: bool = False,
+    ) -> dict[str, Any]:
+        """只读，永不等待执行控制通道。"""
+        scene = self._scene.snapshot(include_recent=include_recent)
+        if scene.get("run_id") != run_id or self.finished.is_set():
+            return {}
+        jobs = scene["running_jobs"]
+        if include_output and jobs:
+            associated = next((job for job in reversed(jobs)
+                               if job["call_id"] == scene.get("call_id")), jobs[-1])
+            job_id = associated["job_id"]
+            text = job_tail(self.root / run_id / f"{job_id}.log", self._scene.secrets)
+            current = self.snapshot()
+            if current.get("run_id") != run_id or self.finished.is_set():
+                return {}
+            if text is not None and any(
+                job["job_id"] == job_id for job in current["running_jobs"]
+            ):
+                scene["job_output"] = {"job_id": job_id, "text": text}
+        return scene
+
+    def sample_jobs(self) -> None:
+        """由调度线程取文件增长证据，查询不会改变活动时间。"""
+        scene = self.snapshot()
+        if self.finished.is_set():
+            return
+        for job in scene.get("running_jobs", ()):
+            run_id, job_id = scene["run_id"], job["job_id"]
+            try:
+                with _read_regular(self.root / run_id / f"{job_id}.log") as file:
+                    size = os.fstat(file.fileno()).st_size
+            except (OSError, TaskStoreError):
+                continue
+            self._scene.job_sample(run_id, job_id, size)
 
     @property
     def assigned_run_id(self) -> str | None:
@@ -63,8 +101,83 @@ class WorkerSupervisor:
             )]
 
     def _progress(self, stage: str, label: str | None = None, **extra: Any) -> None:
-        with self.lock:
-            self._snapshot.update(stage=stage, label=label, last_activity=time.time(), **extra)
+        self._scene.stage(stage, label, **extra)
+
+    def _save_progress(
+        self, *, reset_alert: bool = False, alert: tuple[str, str] | None = None,
+    ) -> None:
+        scene = self.snapshot()
+        run_id, task_id = scene["run_id"], scene["task_id"]
+        # 只存最后一个可显示事实，实时两轮和活作业仍由内存提供。
+        scene.pop("running_jobs", None)
+        try:
+            with self.store._write() as db:
+                row = db.execute(
+                    "SELECT active_alert FROM worker_observations WHERE run_id=?", (run_id,),
+                ).fetchone()
+                active = set(json.loads(row[0])) if row and row[0] and not reset_alert else set()
+                if alert is not None and alert[0] not in active:
+                    active.add(alert[0])
+                    event_id = f"{run_id}:attention:{uuid4().hex}"
+                    insert_message(
+                        db, task_id, event_id, target="secretary", source="worker",
+                        kind="attention", text=alert[1], run_id=run_id, event_id=event_id,
+                    )
+                db.execute(
+                    "INSERT INTO worker_observations VALUES (?,?,?) ON CONFLICT(run_id)"
+                    " DO UPDATE SET snapshot=excluded.snapshot,active_alert=excluded.active_alert",
+                    (run_id, json.dumps(scene, ensure_ascii=False), json.dumps(sorted(active))),
+                )
+        except (OSError, sqlite3.Error, TaskStoreError):
+            logger.warning("班次 %s 的进度暂未保存", run_id, exc_info=True)
+
+    def _observe_tool(self, worker: ToolContext, request: dict) -> None:
+        current = self.snapshot()
+        call_id = preview(request["call_id"], self._scene.secrets, 96)
+        if current.get("call_id") != call_id or not current.get("label"):
+            return
+        tool = current["label"]
+        outcome = request["outcome"]
+        code = preview(request.get("error_code") or outcome, self._scene.secrets, 96)
+        text = preview(request.get("text") or "", self._scene.secrets)
+        elapsed = round(1000 * self._scene.elapsed("tool"))
+        exit_code = request.get("exit_code")
+        result = {"tool": tool, "call_id": current["call_id"], "outcome": outcome,
+                  "elapsed_ms": elapsed, "text": text}
+        if exit_code is not None:
+            result["exit_code"] = exit_code
+        if outcome in ERROR_OUTCOMES:
+            result["error_code"] = code
+            if error_type := request.get("error_type"):
+                result["error_type"] = preview(error_type, self._scene.secrets, 96)
+            signature = ("tool_error", tool, code, str(exit_code))
+            threshold = 3
+        elif tool == "read_file" and outcome == "ok" and request.get("result_digest"):
+            signature = ("repeat_read", tool, request["call_digest"], request["result_digest"])
+            threshold = 4
+        else:
+            signature = None
+            threshold = 0
+        count = self._scene.repeat(signature)
+        self._scene.update(last_result=result)
+        self._scene.activity("tool_result")
+        self._scene.add_exchange("tool", f"{tool} · {outcome} · {text}")
+        alert = None
+        if signature is not None and count >= threshold:
+            reason = (f"{tool} 连续 {count} 次返回同类失败（{code}）"
+                      if signature[0] == "tool_error" else
+                      f"{tool} 连续 {count} 次读取相同内容，结果未变化")
+            alert = (self.store._digest(*signature),
+                     f"班次 {worker.run_id}：{reason}，可结合当前要求核对。")
+        self._save_progress(
+            alert=alert,
+            reset_alert=outcome == "ok" and (tool == "read_file" and count == 1
+                                             or tool in ("write_file", "edit_file")),
+        )
+        event(logger, "worker.tool.done", task_id=worker.task_id, run_id=worker.run_id,
+              rounds=current["rounds"], tool=tool, outcome=outcome,
+              error_code=result.get("error_code"), error_type=result.get("error_type"),
+              exit_code=exit_code, elapsed_ms=elapsed)
 
     def start(
         self, worker: ToolContext, *, model: str, environment: Mapping[str, str],
@@ -132,9 +245,8 @@ class WorkerSupervisor:
                     (worker.run_id, nonce, repo, max(1, revision),
                      checkpoint_id),
                 )
-            self._snapshot = {"task_id": worker.task_id, "run_id": worker.run_id,
-                              "stage": "starting", "last_activity": time.time(),
-                              "last_checkpoint_id": checkpoint_id}
+            self._scene.start(worker.task_id, worker.sub_id, worker.run_id, checkpoint_id,
+                              _shell_secret_values(None, {**os.environ, **environment}))
             db_path = self.store.db_path.resolve()
             worker = replace(worker, protected_paths=(
                 *worker.protected_paths, self.root, self.tasks.artifacts.root, db_path,
@@ -197,11 +309,12 @@ class WorkerSupervisor:
     def signal_pause(self, run_id: str) -> None:
         """唤醒协作收尾，任务意图和提示由调用方先提交。"""
         with self.lock:
+            scene = self.snapshot()
             if (
-                self._snapshot.get("run_id") == run_id and not self.finished.is_set()
-                and not self._snapshot.get("stop_requested")
+                scene.get("run_id") == run_id and not self.finished.is_set()
+                and not scene.get("stop_requested")
             ):
-                self._snapshot["stop_requested"] = True
+                self._scene.update(stop_requested=True)
                 if self._control is not None:
                     self._control.setblocking(False)
                     try:
@@ -212,11 +325,13 @@ class WorkerSupervisor:
     def force_stop(self, run_id: str, *, task_id: str | None = None) -> bool:
         """班次身份和停止请求在同一个锁内核验。"""
         with self.lock:
+            scene = self.snapshot()
             if (
-                self._snapshot.get("run_id") != run_id or self.finished.is_set()
-                or (task_id is not None and task_id != self._snapshot.get("task_id"))
+                scene.get("run_id") != run_id or self.finished.is_set()
+                or (task_id is not None and task_id != scene.get("task_id"))
             ):
                 return False
+            self._scene.update(stop_requested=True)
             self._stop.set()
             self._disconnect()
             return True
@@ -253,6 +368,7 @@ class WorkerSupervisor:
         run_id = worker.run_id
         process = None
         permitted = False
+        started = time.monotonic()
         receipts = TurnReceipts(self.tasks.messages)
         try:
             if self._stop_requested():
@@ -313,8 +429,10 @@ class WorkerSupervisor:
                     permitted = True
                 self._serve(parent, worker, identity, approval_id, output_dir, session, receipts)
         except (EOFError, OSError, ValueError) as exc:
+            self._scene.update(last_exception=type(exc).__name__)
             logger.debug("Worker 通道结束（%s）", type(exc).__name__)
-        except Exception:
+        except Exception as exc:
+            self._scene.update(last_exception=type(exc).__name__)
             logger.exception("Worker 监督失败")
         finally:
             with self.lock:
@@ -355,10 +473,21 @@ class WorkerSupervisor:
                             "SELECT r.status AS execution,r.outcome,t.status FROM runs r"
                             " JOIN tasks t USING(task_id) WHERE r.run_id=?", (run_id,),
                         ).fetchone()
+                    if record["outcome"] == "interrupted":
+                        self._interrupt_progress(worker)
                     self._progress(
                         "ended" if record["execution"] == "ended" else "unconfirmed",
                         outcome=record["outcome"], task_status=record["status"],
+                        elapsed_ms=round((time.monotonic() - started) * 1000),
                     )
+                    if record["execution"] == "ended":
+                        self._save_progress(reset_alert=True)
+                    else:
+                        self._save_progress()
+                    scene = self.snapshot()
+                    event(logger, "worker.run.end", task_id=worker.task_id, run_id=run_id,
+                          outcome=record["outcome"], rounds=scene["rounds"],
+                          elapsed_ms=scene["elapsed_ms"], error_type=scene.get("last_exception"))
                 finally:
                     self.finished.set()
 
@@ -402,7 +531,28 @@ class WorkerSupervisor:
                         " ORDER BY rowid LIMIT 1", (run_id,),
                     ).fetchone()
                 label = f"Shell #{current[0]}" if current else None
-            self._progress(request["stage"], label)
+            if request["stage"] == "request":
+                current = self.snapshot()
+                self._scene.next_round(request.get("rounds", current["rounds"] + 1))
+                self._save_progress()
+                event(logger, "worker.request.started", task_id=task_id, run_id=run_id,
+                      rounds=self.snapshot()["rounds"])
+            else:
+                safe_label = preview(label, self._scene.secrets, 96) if label else None
+                call_id = preview(request.get("call_id") or "", self._scene.secrets, 96)
+                self._progress(request["stage"], safe_label, call_id=call_id)
+        elif kind == "visible_activity":
+            self._scene.activity("model_output")
+        elif kind == "visible_text":
+            self._scene.add_exchange("worker", preview(request["text"], self._scene.secrets, 1024))
+            self._scene.activity("model_output")
+        elif kind == "tool_observed":
+            self._observe_tool(worker, request)
+        elif kind == "request_error":
+            self._scene.update(last_exception=preview(request["error_type"], self._scene.secrets,
+                                                      96))
+            if self.snapshot()["stage"] == "request":
+                self._request_end(worker, request["outcome"])
         elif kind == "policy":
             with self.lock:
                 current = self._context
@@ -466,6 +616,13 @@ class WorkerSupervisor:
                 )
                 # 必须持久交接且属于本班收到的消息，才能成为新请求的输入。
                 delivered_ids.add(mid)
+                if message["source"] == "secretary":
+                    self._scene.update(latest_instruction={
+                        "message_id": mid, "delivery": "in_worker_history",
+                        "text": preview(message["text"], self._scene.secrets),
+                    })
+                    self._scene.add_exchange("secretary", preview(message["text"],
+                                                                 self._scene.secrets))
                 transferred.append({
                     "kind": message["kind"],
                     "item": recorded,
@@ -487,8 +644,16 @@ class WorkerSupervisor:
                     if message_id not in receipts.sources:
                         receipts.sources.append(message_id)
             receipts.before_request()
+            instruction = self.snapshot().get("latest_instruction")
+            if instruction and instruction["message_id"] in request["message_ids"]:
+                self._scene.update(latest_instruction={
+                    **instruction, "delivery": "in_worker_input",
+                })
+                self._scene.repeat(None)
+                self._save_progress(reset_alert=True)
         elif kind == "request_ready":
             receipts.request_ready()
+            self._request_end(worker, "completed")
         elif kind == "effect_intent":
             return receipts.before_effect(request["call_id"], request["tool"], request["args"])
         elif kind == "effect_saved":
@@ -520,6 +685,7 @@ class WorkerSupervisor:
                 db.execute("INSERT INTO worker_jobs (run_id,job_id,call_id,pid,output_path)"
                            " VALUES (?,?,?,?,?)",
                            (run_id, job_id, request["call_id"], pid, str(output)))
+            self._scene.job_started(job_id, preview(request["call_id"], self._scene.secrets, 96))
         elif kind == "job_done":
             self._job_done(task_id, run_id, output_dir, request)
         elif kind == "exit":
@@ -537,6 +703,31 @@ class WorkerSupervisor:
         else:
             raise TaskStoreError("未知 Worker 消息")
         return None
+
+    def _request_end(self, worker: ToolContext, outcome: str) -> None:
+        elapsed = round(1000 * self._scene.elapsed("request"))
+        self._scene.update(last_request={"outcome": outcome, "elapsed_ms": elapsed,
+                                         "round": self.snapshot()["rounds"]})
+        self._scene.activity("model_result")
+        self._save_progress()
+        event(logger, "worker.request.end", task_id=worker.task_id, run_id=worker.run_id,
+              rounds=self.snapshot()["rounds"], outcome=outcome, elapsed_ms=elapsed)
+
+    def _interrupt_progress(self, worker: ToolContext) -> None:
+        scene = self.snapshot()
+        if (scene["stage"] == "request"
+                and scene.get("last_request", {}).get("round") != scene["rounds"]):
+            self._request_end(worker, "interrupted")
+        elif (scene["stage"] == "tool" and scene.get("call_id")
+              and scene.get("last_result", {}).get("call_id") != scene["call_id"]):
+            elapsed = round(1000 * self._scene.elapsed("tool"))
+            self._scene.update(last_result={
+                "tool": scene["label"], "call_id": scene["call_id"],
+                "outcome": "interrupted", "elapsed_ms": elapsed,
+            })
+            event(logger, "worker.tool.done", task_id=worker.task_id, run_id=worker.run_id,
+                  rounds=scene["rounds"], tool=scene["label"], outcome="interrupted",
+                  elapsed_ms=elapsed)
 
     def _report_effect_allowed(self, task_id: str, run_id: str) -> bool:
         """放行正式问题/交付前，核对模型这一轮看到的要求。"""
@@ -606,8 +797,10 @@ class WorkerSupervisor:
                     "UPDATE worker_executions SET checkpoint_id=? WHERE run_id=?",
                     (receipt["checkpoint_id"], run_id),
                 )
-            self._progress("tool", "report_to_secretary",
-                           last_checkpoint_id=receipt["checkpoint_id"])
+            self._scene.update(last_checkpoint_id=receipt["checkpoint_id"])
+            self._scene.activity("checkpoint")
+            self._scene.repeat(None)
+            self._save_progress(reset_alert=True)
         return receipt
 
     def _job_done(self, task_id: str, run_id: str, output_dir: Path, request: dict) -> None:
@@ -634,6 +827,14 @@ class WorkerSupervisor:
                     db, task_id, f"{run_id}:job:{job_id}", target="worker", source="shell",
                     kind="job_result", text=summary, run_id=run_id,
                 )
+        if changed:
+            self._scene.job_ended(job_id)
+            exit_code = request["exit_code"]
+            self._scene.update(last_job_result={"job_id": job_id, "exit_code": exit_code,
+                                               "outcome": "ok" if exit_code == 0 else "error"})
+            self._save_progress(reset_alert=exit_code == 0)
+            event(logger, "worker.job.end", task_id=task_id, run_id=run_id, job_id=job_id,
+                  exit_code=exit_code, outcome="ok" if exit_code == 0 else "error")
 
     def _record_exit(self, run_id: str, outcome: str) -> None:
         with self.store._write() as db:
@@ -684,7 +885,7 @@ class WorkerSupervisor:
         if not _finishing:
             # 登记和发布内存快照之间仍归启动线程，不能当作未认领的旧班。
             with self.lock:
-                if not self.finished.is_set() and self._snapshot.get("run_id") == run_id:
+                if not self.finished.is_set() and self.assigned_run_id == run_id:
                     return False
         with self.store._database() as db:
             state = db.execute(

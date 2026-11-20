@@ -105,6 +105,7 @@ class _TurnStats:
     rounds: int = 0
     input_tokens: int = 0
     cached_tokens: int = 0
+    tool_failures: int = 0
     phase: str = "request"
     outcome: str = "error"
 
@@ -154,6 +155,7 @@ def _record_turn(model: str, history: RequestHistory) -> Iterator[_TurnStats]:
                 logger, "turn.end", outcome=stats.outcome, rounds=stats.rounds,
                 elapsed_ms=round((time.monotonic() - started) * 1000),
                 input_tokens=stats.input_tokens, cached_tokens=stats.cached_tokens,
+                tool_failures=stats.tool_failures,
             )
 
 
@@ -673,6 +675,8 @@ def agent_loop(
             def observe_result(result: ToolResult) -> None:
                 nonlocal requirements_changed
                 requirements_changed = result.error_code == "requirements_changed"
+                if result.outcome not in ("ok", "background", "cancelled", "pending_approval"):
+                    turn.tool_failures += 1
                 if on_tool_result is not None:
                     on_tool_result(result)
 

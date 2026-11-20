@@ -1,22 +1,26 @@
 """从可信父进程接收许可，运行一班 Worker。"""
 
+import hashlib
+import json
 import os
 import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from palbot.agent import WorkerRunEnded, agent_loop
+from palbot.agent import StreamIncompleteError, WorkerRunEnded, agent_loop
 from palbot.jobs import ShellJob, ShellJobs
 from palbot.logs import ToolResult
 from palbot.session import append_durable_item, load_history
 from palbot.tool_context import ToolContext, WorkerApprovalPending, WorkerToolHooks
-from palbot.tools import execute_worker_tool
+from palbot.tools import _shell_secret_values, execute_worker_tool
 from palbot.turn_control import TurnControl, TurnInterrupted
+from palbot.worker_progress import ERROR_OUTCOMES, PREVIEW_BYTES, preview
 from palbot.worker_protocol import VERSION, receive, send
 
 
@@ -43,6 +47,8 @@ class Worker:
         self.limit = start["max_rounds"]
         self.terminal_approval: str | None = None
         self.handoff_failed = threading.Event()
+        self._last_visible_tick = float("-inf")
+        self._preview_secrets = _shell_secret_values(None, os.environ)
 
     def rpc(self, kind: str, **data: Any) -> Any:
         with self.lock:
@@ -129,7 +135,33 @@ class Worker:
         if self.limit is not None and self.rounds >= self.limit:
             raise WorkerRunEnded("limit_reached")
         self.rounds += 1
-        self.rpc("progress", stage="request")
+        self.rpc("progress", stage="request", rounds=self.rounds)
+
+    def visible_delta(self, _text: str) -> None:
+        now = time.monotonic()
+        if now - self._last_visible_tick >= 0.5:
+            self._last_visible_tick = now
+            self.rpc("visible_activity")
+
+    def visible_text(self, text: str, _phase: str | None) -> None:
+        self.rpc("visible_text", text=preview(text, self._preview_secrets, 1024))
+
+    def tool_observed(self, call_id: str, args: str, result: ToolResult) -> None:
+        text = result.text if isinstance(result.text, str) else ""
+        raw = text.encode("utf-8", errors="replace")
+        digest = None
+        if isinstance(result.text, str) and len(raw) <= PREVIEW_BYTES:
+            digest = hashlib.sha256(raw).hexdigest()
+        try:
+            normalized = json.dumps(json.loads(args), sort_keys=True)
+        except ValueError:
+            normalized = args
+        self.rpc("tool_observed", call_id=call_id, outcome=result.outcome,
+                 error_code=result.error_code, error_type=result.error_type,
+                 exit_code=result.exit_code,
+                 text=preview(text, self._preview_secrets),
+                 call_digest=hashlib.sha256(normalized.encode(errors="replace")).hexdigest(),
+                 result_digest=digest)
 
     def run(self, start: dict, client_factory: Callable[[], Any]) -> None:
         raw = start["context"]
@@ -186,10 +218,27 @@ class Worker:
         outcome = "completed_no_report"
         cleaning_report = False
 
+        observation: ToolResult | None = None
+        tool_args = ""
+        current_call = ""
+
         def observe(result: ToolResult) -> None:
-            nonlocal outcome
-            if result.outcome in ("error", "denied", "invalid", "unavailable"):
+            nonlocal outcome, observation
+            observation = result
+            if result.outcome in ERROR_OUTCOMES:
                 outcome = "failed"
+
+        def before_tool(call_id: str, tool: str, args: str) -> bool:
+            nonlocal observation, tool_args, current_call
+            observation, tool_args, current_call = None, args, call_id
+            self.rpc("progress", stage="tool", label=tool, call_id=call_id)
+            return self.rpc("effect_intent", call_id=call_id, tool=tool, args=args)
+
+        def effect_saved(call_id: str, _item: dict) -> None:
+            self.rpc("effect_saved", call_id=call_id,
+                     result_ref=f"{worker.run_id}:item:{index}")
+            if observation is not None:
+                self.tool_observed(call_id, tool_args, observation)
 
         with ShellJobs(
             lambda _notice: self.changed.set(), managed_spawner=self.spawn_shell,
@@ -198,6 +247,8 @@ class Worker:
             try:
                 approved = self.rpc("approved_operation")
                 if approved is not None:
+                    self.rpc("progress", stage="tool", label=approved["tool"],
+                             call_id=approved["request_id"])
                     result = execute_worker_tool(
                         approved["tool"], approved["arguments"], worker=worker,
                         call_id=approved["request_id"], hooks=hooks, jobs=jobs,
@@ -207,31 +258,32 @@ class Worker:
                     item = {"role": "user", "content": f"原审批操作的执行结果：{text}"}
                     history.append(item)
                     save(item)
+                    result = result if isinstance(result, ToolResult) else ToolResult(result)
+                    observe(result)
+                    self.tool_observed(approved["request_id"], json.dumps(approved["arguments"]),
+                                       result)
                 while True:
                     inbox()
                     received = []
                     try:
                         agent_loop(
-                            client, start["model"], history, save, lambda *_: None, lambda *_: None,
+                            client, start["model"], history, save,
+                            self.visible_text, self.visible_delta,
+                            on_reasoning_delta=lambda _: None,
                             jobs=jobs, cache_key=worker.sub_id, drain_steer=steer,
                             worker=worker, worker_hooks=hooks, control=self.control,
                             session_path=session, before_request=before_request,
-                            on_tool_call=lambda name, _: self.rpc(
-                                "progress", stage="tool", label=name,
-                            ),
                             stop_after_tool=None if cleaning_report else lambda: self.reported,
                             on_tool_result=observe,
                             on_request_ready=lambda: self.rpc("request_ready"),
-                            before_effect=lambda call, tool, args: self.rpc(
-                                "effect_intent", call_id=call, tool=tool, args=args,
-                            ),
-                            on_effect_saved=lambda call, _item: self.rpc(
-                                "effect_saved", call_id=call,
-                                result_ref=f"{worker.run_id}:item:{index}",
-                            ),
+                            before_effect=before_tool,
+                            on_effect_saved=effect_saved,
                         )
                     except WorkerApprovalPending as exc:
                         self.terminal_approval = exc.request_id
+                        self.tool_observed(
+                            current_call, tool_args, ToolResult("", outcome="pending_approval"),
+                        )
                     if self.reported or self.terminal_approval or jobs.has_pending_jobs():
                         self.rpc("progress", stage="waiting_jobs")
                         while jobs.has_pending_jobs():
@@ -263,8 +315,12 @@ class Worker:
                 outcome = str(exc)
             except TurnInterrupted:
                 outcome = "interrupted"
-            except Exception:
+            except Exception as exc:
                 outcome = "failed"
+                if not self.closed.is_set():
+                    self.rpc("request_error", error_type=type(exc).__name__,
+                             outcome="stream_failed" if isinstance(exc, StreamIncompleteError)
+                             else "failed")
             if not self.closed.is_set():
                 self.rpc("exit", outcome=outcome, approval_id=self.terminal_approval,
                          result_ref=f"{worker.run_id}:item:{index}" if index else None)
