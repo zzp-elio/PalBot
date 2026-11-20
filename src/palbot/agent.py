@@ -667,6 +667,14 @@ def agent_loop(
                 if entry.get("input_source") != "recovered_unhandled_telegram"
                 for reply in entry.get("question_replies", ())
             )
+            requirements_changed = False
+
+            def observe_result(result: ToolResult) -> None:
+                nonlocal requirements_changed
+                requirements_changed = result.error_code == "requirements_changed"
+                if on_tool_result is not None:
+                    on_tool_result(result)
+
             try:
                 for i, call in enumerate(calls):
                     current_idx = i
@@ -700,7 +708,7 @@ def agent_loop(
                         tasks=tasks,
                         worker=worker,
                         worker_hooks=worker_hooks,
-                        on_result=on_tool_result,
+                        on_result=observe_result,
                         input_attachments=input_attachments() if input_attachments else (),
                         question_replies=question_replies,
                     ) if allowed else "该调用已有执行记录，未再次执行。"
@@ -715,6 +723,15 @@ def agent_loop(
                         on_effect_saved(call.call_id, output_item)
                     current_idx = i + 1
                     call_start_time = None
+                    if requirements_changed:
+                        for skipped in calls[current_idx:]:
+                            item = {
+                                "type": "function_call_output", "call_id": skipped.call_id,
+                                "output": "有新要求待重判，该调用尚未执行。",
+                            }
+                            history.append(item)
+                            on_item(item)
+                        break
                     if control is not None:
                         control.raise_if_cancelled()
                 if stop_after_tool is not None and stop_after_tool():

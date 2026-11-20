@@ -69,6 +69,7 @@ class TaskDispatch:
             self.wake.clear()
             try:
                 if self.supervisor.finished.is_set():
+                    self.tasks.approvals.expire_waiting()
                     self.schedule_one()
             except Exception:
                 logger.warning("任务调度暂未完成", exc_info=True)
@@ -114,13 +115,7 @@ class TaskDispatch:
                 "outcome": task["outcome"]}
 
     def force_stop(self, task_id: str, run_id: str) -> bool:
-        snapshot = self.supervisor.snapshot()
-        if (snapshot.get("task_id"), snapshot.get("run_id")) != (task_id, run_id):
-            return False
-        if self.supervisor.finished.is_set():
-            return False
-        self.supervisor.force_stop(run_id)
-        return True
+        return self.supervisor.force_stop(run_id, task_id=task_id)
 
 
 class TaskNotifications:

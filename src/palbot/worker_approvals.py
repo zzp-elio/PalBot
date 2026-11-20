@@ -52,6 +52,17 @@ def _clear_notice(db: sqlite3.Connection, request_id: str) -> None:
     )
 
 
+def _unused_notice(db: sqlite3.Connection, request: sqlite3.Row, reason: str) -> None:
+    event_id = f"unused-approval:{request['request_id']}"
+    if not db.execute("SELECT 1 FROM task_messages WHERE message_id=?", (event_id,)).fetchone():
+        insert_message(
+            db, request["task_id"], event_id, target="secretary", source="worker",
+            kind="failure",
+            text=f"原批准的 {request['tool']} 未执行。{reason} 如需执行，请重新审批。",
+            run_id=request["successor_run_id"] or request["old_run_id"], event_id=event_id,
+        )
+
+
 class WorkerApprovals:
     def __init__(
         self, store: TaskStore, generation: str, *, clock: Callable[[], float] = time.time,
@@ -103,9 +114,19 @@ class WorkerApprovals:
         with self.store._write() as db:
             request = _request(db, task_id, request_id)
             if request["decision"] is not None:
-                if request["decision"] != choice:
-                    raise TaskStoreError("此审批已有不同决定")
-                return request["successor_run_id"]
+                if request["decision"] == choice:
+                    return request["successor_run_id"] if choice == "once" else None
+                if choice != "reject" or request["consumed_at"] is not None:
+                    raise TaskStoreError("此审批已有不同决定或已经使用")
+                db.execute("UPDATE worker_approvals SET decision='reject' WHERE request_id=?",
+                           (request_id,))
+                db.execute(
+                    "UPDATE runs SET status='ended',outcome='approval_revoked_before_start',"
+                    " ended_at=CURRENT_TIMESTAMP WHERE run_id=? AND status='queued'",
+                    (request["successor_run_id"],),
+                )
+                _clear_notice(db, request_id)
+                return None
             if request["expires_at"] <= self.clock():
                 raise TaskStoreError("审批已过期")
             db.execute("UPDATE worker_approvals SET decision=? WHERE request_id=?",
@@ -120,6 +141,20 @@ class WorkerApprovals:
                 return False
             self._advance(db, request)
             return True
+
+    def expire_waiting(self) -> None:
+        """释放已过期的本代待审批任务，不重新询问或启动。"""
+        with self.store._database() as db:
+            expired = db.execute(
+                "SELECT a.task_id,a.request_id FROM worker_approvals a JOIN tasks t USING(task_id)"
+                " JOIN runs r ON r.run_id=a.old_run_id WHERE t.status='needs_input'"
+                " AND a.ready_at IS NOT NULL AND a.successor_run_id IS NULL AND a.expires_at<=?"
+                " AND r.generation=? AND r.rowid="
+                " (SELECT MAX(rowid) FROM runs WHERE task_id=t.task_id)",
+                (self.clock(), self.generation),
+            ).fetchall()
+        for task_id, request_id in expired:
+            self.expire(task_id, request_id)
 
     def complete_old_run(
         self, task_id: str, request_id: str, *, confirm_exit: Callable[[str, str], bool],
@@ -247,3 +282,53 @@ class WorkerApprovals:
         """供秘书端核对原操作参数及当前审批状态。"""
         with self.store._database() as db:
             return dict(_request(db, task_id, request_id))
+
+    def bind_saved_decision(
+        self, db: sqlite3.Connection, task_id: str, previous_run_id: str, run_id: str,
+    ) -> None:
+        """只从原申请班或确认未启动的后继班接回尚未消费的批准。"""
+        request = db.execute(
+            "SELECT a.*,old.generation AS approval_generation,old.status AS old_status,"
+            " prev.generation AS previous_generation,prev.status AS previous_status,"
+            " prev.outcome,prev.started_at,e.run_id AS execution_run"
+            " FROM worker_approvals a JOIN runs old ON old.run_id=a.old_run_id"
+            " JOIN runs prev ON prev.run_id=? LEFT JOIN worker_executions e ON e.run_id=prev.run_id"
+            " WHERE a.task_id=? AND a.decision='once' AND a.consumed_at IS NULL"
+            " AND a.ready_at IS NOT NULL AND (a.successor_run_id=prev.run_id"
+            " OR (a.successor_run_id IS NULL AND a.old_run_id=prev.run_id))",
+            (previous_run_id, task_id),
+        ).fetchone()
+        if request is None:
+            return
+        if request["expires_at"] <= self.clock():
+            reason = "批准已过期。"
+        elif (
+            request["approval_generation"] != self.generation
+            or request["previous_generation"] != self.generation
+        ):
+            reason = "批准来自上次运行。"
+        elif request["old_status"] != "ended" or request["previous_status"] != "ended" or (
+            request["successor_run_id"] is not None and (
+                request["outcome"] != "stopped_before_start"
+                or request["started_at"] is not None or request["execution_run"] is not None
+            )
+        ):
+            reason = "无法确认原后继班从未启动。"
+        else:
+            db.execute("UPDATE worker_approvals SET successor_run_id=? WHERE request_id=?",
+                       (run_id, request["request_id"]))
+            return
+        _unused_notice(db, request, reason)
+
+    def note_unused_successor(self, db: sqlite3.Connection, run_id: str) -> bool:
+        """已尝试启动的后继班结束时，解释为何不会自动重试原批准。"""
+        request = db.execute(
+            "SELECT * FROM worker_approvals WHERE successor_run_id=?"
+            " AND decision='once' AND consumed_at IS NULL", (run_id,),
+        ).fetchone()
+        if request is None:
+            return False
+        reason = ("批准已过期。" if request["expires_at"] <= self.clock()
+                  else "后继班已结束，原批准未通过执行前检查或未到达执行步骤。")
+        _unused_notice(db, request, reason)
+        return True

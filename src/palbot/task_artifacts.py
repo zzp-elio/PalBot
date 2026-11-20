@@ -3,12 +3,13 @@
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, mkdtemp
 from typing import Any, BinaryIO
 from uuid import uuid4
 
@@ -16,6 +17,18 @@ from palbot.security import is_sensitive_path
 from palbot.session import sync_directory
 from palbot.task_messages import check_run, insert_message
 from palbot.task_store import TaskStore, TaskStoreError
+
+
+def report_can_start(db: sqlite3.Connection, task_id: str, run_id: str) -> bool:
+    """按同一份任务账本检查正式报告是否仍可发出。"""
+    return bool(db.execute(
+        "SELECT 1 FROM tasks t JOIN runs r USING(task_id)"
+        " WHERE t.task_id=? AND r.run_id=? AND t.status='open' AND r.status='running'"
+        " AND NOT EXISTS (SELECT 1 FROM task_messages m JOIN task_inbox i USING(message_id)"
+        " WHERE m.task_id=t.task_id AND m.target='worker'"
+        " AND m.kind IN ('requirement','continue','answer','stop','note')"
+        " AND (m.run_id IS NULL OR m.run_id=r.run_id))", (task_id, run_id),
+    ).fetchone())
 
 
 @contextmanager
@@ -162,7 +175,7 @@ class TaskArtifacts:
 
     def commit_run_report(
         self, task_id: str, run_id: str, report_id: str, *, kind: str, text: str,
-        revision: int, artifact_ids: tuple[str, ...] = (),
+        revision: int, artifact_ids: tuple[str, ...] = (), recheck_input: bool = False,
     ) -> dict[str, Any]:
         """签收报告。带成果的 note 是检查点，正式报告等待实际退出再结算。"""
         if not report_id or kind not in ("note", "delivery", "question", "stopped"):
@@ -182,6 +195,9 @@ class TaskArtifacts:
                 return self._report_receipt(previous)
             if check_run(db, task_id, run_id)["status"] != "running":
                 raise TaskStoreError("该班未运行或已结束")
+            if recheck_input and kind in ("question", "delivery"):
+                if not report_can_start(db, task_id, run_id):
+                    return {"deferred": True}
             stopping = db.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
             if kind == "stopped" and stopping[0] not in ("paused", "closed"):
                 raise TaskStoreError("本班没有已记录的停手意图")
@@ -213,6 +229,7 @@ class TaskArtifacts:
 
     def reconcile_pending_report(
         self, task_id: str, report_id: str, *, confirm_exit: Callable[[str, str], bool],
+        generation: str | None = None,
     ) -> dict[str, Any]:
         """核实原运行和所属作业退出后，一次性写入正式报告和秘书事件。"""
         with self.store._database() as db:
@@ -233,7 +250,8 @@ class TaskArtifacts:
             report = self._report(db, task_id, report_id)
             if report["settled_at"] is not None:
                 return self._report_receipt(report)
-            if check_run(db, task_id, run_id)["status"] != "running":
+            run = check_run(db, task_id, run_id)
+            if run["status"] != "running":
                 raise TaskStoreError("原执行状态已改变，报告待核对")
             kind = report["kind"]
             outcome = {"delivery": "reported_delivery", "question": "awaiting_input",
@@ -243,22 +261,40 @@ class TaskArtifacts:
                 " WHERE run_id=?", (outcome, run_id),
             )
             if kind == "question":
-                db.execute(
+                opened = db.execute(
                     "UPDATE tasks SET status='needs_input' WHERE task_id=? AND status='open'",
                     (task_id,),
-                )
+                ).rowcount
+                # 先到的答案随旧班一起核对，当前代际才可据此开班。
+                answered = db.execute(
+                    "SELECT 1 FROM task_messages WHERE task_id=? AND question_id=?"
+                    " AND kind='answer'",
+                    (task_id, report_id),
+                ).fetchone()
+                if answered:
+                    if opened:
+                        db.execute("UPDATE tasks SET status='open' WHERE task_id=?", (task_id,))
+                        if generation == run["generation"]:
+                            self.store._continue_run(db, task_id, generation)
+                    db.execute("UPDATE task_reports SET settled_at=CURRENT_TIMESTAMP"
+                               " WHERE report_id=?", (report_id,))
+                    return self._report_receipt(self._report(db, task_id, report_id))
+            event_text = report["text"]
             if kind == "delivery":
                 db.execute(
                     "INSERT INTO task_deliveries"
                     " SELECT ?,?,COALESCE(MAX(version),0)+1 FROM task_deliveries WHERE task_id=?",
                     (report_id, task_id, task_id),
                 )
+                self.store._queue_pending_continue(db, task_id, run_id, generation)
+                # 创建事件时固定版本说明，兼容旧版已经写过历史的事件。
+                event_text += f"\n本版依据到第 {report['requirement_revision']} 条要求。"
             db.execute("UPDATE task_reports SET settled_at=CURRENT_TIMESTAMP WHERE report_id=?",
                        (report_id,))
             event_id = uuid4().hex
             insert_message(
                 db, task_id, event_id, target="secretary", source="worker", kind=kind,
-                text=report["text"], attachment_refs=tuple(r["artifact_id"] for r in records),
+                text=event_text, attachment_refs=tuple(r["artifact_id"] for r in records),
                 run_id=run_id, question_id=report_id if kind == "question" else None,
                 event_id=event_id, requirement_revision=report["requirement_revision"],
                 report_id=report_id,
@@ -324,6 +360,33 @@ class TaskArtifacts:
             "requirement_revision": row["requirement_revision"], "text": row["text"],
             "artifacts": self._records(task_id, row["run_id"], ids),
         }
+
+    def stage_checkpoint(
+        self, task_id: str, checkpoint_id: str, task_dir: Path,
+    ) -> tuple[Path, ...]:
+        """把已核验的固定成果暂存到任务目录，交给原任务 Worker 只读使用。"""
+        with self.store._database() as db:
+            report = self._report(db, task_id, checkpoint_id)
+        if report is None or report["kind"] != "note" or report["settled_at"] is None:
+            raise TaskStoreError("无法读取原检查点")
+        records = self._records(task_id, report["run_id"], json.loads(report["artifact_ids"]))
+        folder = Path(mkdtemp(prefix="checkpoint-", dir=task_dir))
+        try:
+            results = []
+            for record in records:
+                parent = folder / record["artifact_id"]
+                parent.mkdir(mode=0o700)
+                destination = parent / record["name"]
+                with _read_regular(self._verify(record)) as original, destination.open("xb") as f:
+                    shutil.copyfileobj(original, f)
+                with _read_regular(destination) as copied:
+                    if hashlib.file_digest(copied, "sha256").hexdigest() != record["sha256"]:
+                        raise TaskStoreError("检查点复制后字节未通过校验")
+                results.append(destination)
+            return tuple(results)
+        except BaseException:
+            shutil.rmtree(folder)
+            raise
 
     def resolve_delivery_artifact(self, task_id: str, delivery_id: str, artifact_id: str) -> Path:
         """只解析该任务的正式交付所引用的固定文件，发送方仍需查权限。"""

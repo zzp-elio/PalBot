@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from palbot.media import MediaStore, create_multimodal_message
 from palbot.session import sync_directory
+from palbot.task_artifacts import report_can_start
 from palbot.task_messages import TurnReceipts, check_run, insert_message
 from palbot.task_store import TaskStoreError
 from palbot.tasks import TaskCoordinator
@@ -103,16 +104,27 @@ class WorkerSupervisor:
                 if approval_id != expected_approval:
                     raise TaskStoreError("后继班缺少匹配的单次审批")
                 db.execute("UPDATE runs SET status='starting' WHERE run_id=?", (worker.run_id,))
-                goal = db.execute("SELECT text,revision FROM task_requirements WHERE task_id=?"
-                                  " ORDER BY revision", (worker.task_id,)).fetchall()
+                goal = db.execute(
+                    "SELECT q.text FROM task_requirements q WHERE q.task_id=?"
+                    " AND NOT EXISTS (SELECT 1 FROM task_messages m WHERE m.task_id=q.task_id"
+                    " AND m.target='worker' AND m.requirement_revision=q.revision)"
+                    " ORDER BY q.revision", (worker.task_id,),
+                ).fetchall()
+                # 待交接材料未进本班模型，启动时只计入已有会话和旧版无消息的要求。
+                (revision,) = db.execute(
+                    "SELECT COALESCE((SELECT MIN(m.requirement_revision)-1 FROM task_messages m"
+                    " WHERE m.task_id=q.task_id AND m.target='worker'"
+                    " AND m.history_written_at IS NULL), MAX(q.revision))"
+                    " FROM task_requirements q WHERE q.task_id=?", (worker.task_id,),
+                ).fetchone()
                 checkpoint = db.execute(
-                    "SELECT report_id FROM task_reports WHERE task_id=? AND kind='note'"
+                    "SELECT report_id,text FROM task_reports WHERE task_id=? AND kind='note'"
                     " AND artifact_ids!='[]' ORDER BY rowid DESC LIMIT 1", (worker.task_id,),
                 ).fetchone()
                 db.execute(
                     "INSERT INTO worker_executions (run_id,nonce,repo_key,revision,checkpoint_id)"
                     " VALUES (?,?,?,?,?)",
-                    (worker.run_id, nonce, repo, goal[-1]["revision"],
+                    (worker.run_id, nonce, repo, max(1, revision),
                      checkpoint[0] if checkpoint else None),
                 )
             self._snapshot = {"task_id": worker.task_id, "run_id": worker.run_id,
@@ -125,10 +137,14 @@ class WorkerSupervisor:
             ))
             self.finished.clear()
             self._context = worker
+            starting_goal = "\n".join(row["text"] for row in goal)
+            if checkpoint:
+                starting_goal += f"\n已保存的检查点 {checkpoint['report_id']}：{checkpoint['text']}"
             Thread(
                 target=self._supervise,
                 args=(worker, nonce, model, dict(environment), max_rounds, approval_id,
-                      entrypoint, import_path, "\n".join(row[0] for row in goal)),
+                      entrypoint, import_path, starting_goal,
+                      checkpoint[0] if checkpoint else None),
                 daemon=True,
             ).start()
 
@@ -149,11 +165,16 @@ class WorkerSupervisor:
             ).fetchone()
             if latest[0] != worker.run_id:
                 raise TaskStoreError("停止意图不能作用于旧班")
-            db.execute("UPDATE tasks SET status=? WHERE task_id=?",
-                       ("closed" if close else "paused", worker.task_id))
-            if run["status"] in ("starting", "running"):
+            status = "closed" if close else "paused"
+            changed = db.execute(
+                "UPDATE tasks SET status=? WHERE task_id=? AND status!=?"
+                " AND (?='closed' OR status!='closed')",
+                (status, worker.task_id, status, status),
+            ).rowcount
+            if changed and run["status"] in ("starting", "running"):
                 insert_message(
-                    db, worker.task_id, uuid4().hex, target="worker", source="secretary",
+                    db, worker.task_id, f"{worker.run_id}:stop:{status}",
+                    target="worker", source="secretary",
                     kind="stop",
                     text="请停止新工作，停止所属作业、保存进度并报告 stopped。" + message,
                     run_id=worker.run_id,
@@ -163,7 +184,10 @@ class WorkerSupervisor:
     def signal_pause(self, run_id: str) -> None:
         """唤醒协作收尾，任务意图和提示由调用方先提交。"""
         with self.lock:
-            if self._snapshot.get("run_id") == run_id and not self.finished.is_set():
+            if (
+                self._snapshot.get("run_id") == run_id and not self.finished.is_set()
+                and not self._snapshot.get("stop_requested")
+            ):
                 self._snapshot["stop_requested"] = True
                 if self._control is not None:
                     self._control.setblocking(False)
@@ -172,11 +196,17 @@ class WorkerSupervisor:
                     except OSError:
                         pass
 
-    def force_stop(self, run_id: str) -> None:
+    def force_stop(self, run_id: str, *, task_id: str | None = None) -> bool:
+        """班次身份和停止请求在同一个锁内核验。"""
         with self.lock:
-            if self._snapshot.get("run_id") == run_id and not self.finished.is_set():
-                self._stop.set()
-                self._disconnect()
+            if (
+                self._snapshot.get("run_id") != run_id or self.finished.is_set()
+                or (task_id is not None and task_id != self._snapshot.get("task_id"))
+            ):
+                return False
+            self._stop.set()
+            self._disconnect()
+            return True
 
     def _disconnect(self) -> None:
         if self._control is not None:
@@ -198,7 +228,7 @@ class WorkerSupervisor:
     def _supervise(
         self, worker: ToolContext, nonce: str, model: str, environment: Mapping[str, str],
         max_rounds: int | None, approval_id: str | None, entrypoint: Sequence[str],
-        import_path: str | None, goal: str,
+        import_path: str | None, goal: str, checkpoint_id: str | None,
     ) -> None:
         run_id = worker.run_id
         process = None
@@ -210,6 +240,14 @@ class WorkerSupervisor:
             worker.task_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             if worker.task_dir.resolve() != worker.task_dir:
                 raise TaskStoreError("任务目录已重定向")
+            if checkpoint_id:
+                paths = self.tasks.artifacts.stage_checkpoint(
+                    worker.task_id, checkpoint_id, worker.task_dir,
+                )
+                worker = replace(worker, attachment_paths=(*worker.attachment_paths, *paths))
+                goal += "\n检查点固定成果的只读副本：\n" + "\n".join(map(str, paths))
+            if self._stop.is_set():
+                return
             session = self.root / f"{worker.sub_id}.jsonl"
             output_dir = self.root / run_id
             output_dir.mkdir(mode=0o700, parents=True)
@@ -348,19 +386,17 @@ class WorkerSupervisor:
             if self._stop.is_set():
                 raise TaskStoreError("本班正在停止")
             operation = WorkerOperation(request["tool"], request["params"])
-            with self.lock:
-                worker = self._context
-            if request["policy_revision"] != worker.policy_revision:
-                raise TaskStoreError("权限策略刚刚变化，请重新核对")
             if operation.tool == "run_shell" and not self._can_start_shell(task_id):
                 raise TaskStoreError("正在协作收尾，不能启动新的 Shell")
-            if approval_id is not None and request["call_id"] == approval_id:
-                saved = self.tasks.approvals.get(task_id, approval_id)
-                if saved["consumed_at"] is not None:
-                    raise TaskStoreError("原审批已经消费")
-                return self.tasks.approvals.authorize(
-                    worker, request["call_id"], operation, request["ask"], approval_id=approval_id,
-                )
+            with self.lock:
+                worker = self._context
+                if request["policy_revision"] != worker.policy_revision:
+                    raise TaskStoreError("权限策略刚刚变化，请重新核对")
+                if approval_id is not None and request["call_id"] == approval_id:
+                    return self.tasks.approvals.authorize(
+                        worker, request["call_id"], operation, request["ask"],
+                        approval_id=approval_id,
+                    )
             return self.tasks.approvals.authorize(
                 worker, request["call_id"], operation, request["ask"],
             )
@@ -376,6 +412,8 @@ class WorkerSupervisor:
             transferred = []
             for message in self.tasks.messages.pending("worker", task_id=task_id):
                 if message["run_id"] not in (None, run_id):
+                    continue
+                if request.get("closing") and message["kind"] not in ("stop", "job_result"):
                     continue
                 mid = message["message_id"]
                 text = message["text"]
@@ -429,6 +467,8 @@ class WorkerSupervisor:
             return receipts.before_effect(request["call_id"], request["tool"], request["args"])
         elif kind == "effect_saved":
             receipts.effect_saved(request["call_id"], {"message_id": request["result_ref"]})
+        elif kind == "before_report_effect":
+            return self._report_effect_allowed(task_id, run_id)
         elif kind == "report":
             return self._report(worker, request)
         elif kind == "job_register":
@@ -470,6 +510,13 @@ class WorkerSupervisor:
         else:
             raise TaskStoreError("未知 Worker 消息")
         return None
+
+    def _report_effect_allowed(self, task_id: str, run_id: str) -> bool:
+        """放行正式问题/交付前，核对模型这一轮看到的要求。"""
+        if self._stop.is_set():
+            return False
+        with self.store._database() as db:
+            return report_can_start(db, task_id, run_id)
 
     def _can_start_shell(self, task_id: str) -> bool:
         with self.store._database() as db:
@@ -522,8 +569,10 @@ class WorkerSupervisor:
             refs.append(artifact["artifact_id"])
         receipt = self.tasks.artifacts.commit_run_report(
             task_id, run_id, report_id, kind=data["kind"], text=data["text"],
-            revision=revision, artifact_ids=tuple(refs),
+            revision=revision, artifact_ids=tuple(refs), recheck_input=True,
         )
+        if receipt.get("deferred"):
+            return receipt
         if receipt["checkpoint_id"]:
             with self.store._write() as db:
                 db.execute(
@@ -566,11 +615,11 @@ class WorkerSupervisor:
 
     def reconcile(self, run_id: str, *, _finishing: bool = False) -> bool:
         """只核对持久事实。身份不明时保留原占用。"""
-        if (
-            not _finishing and not self.finished.is_set()
-            and self.snapshot().get("run_id") == run_id
-        ):
-            return False
+        if not _finishing:
+            # 登记和发布内存快照之间仍归启动线程，不能当作未认领的旧班。
+            with self.lock:
+                if not self.finished.is_set() and self._snapshot.get("run_id") == run_id:
+                    return False
         with self.store._database() as db:
             state = db.execute(
                 "SELECT e.*,r.task_id,r.status,r.generation"
@@ -612,6 +661,7 @@ class WorkerSupervisor:
             if report["run_id"] == run_id:
                 self.tasks.artifacts.reconcile_pending_report(
                     task_id, report["report_id"], confirm_exit=lambda *_: True,
+                    generation=self.tasks.generation if not self._stop.is_set() else None,
                 )
                 break
         else:
@@ -626,10 +676,16 @@ class WorkerSupervisor:
             else:
                 outcome = state["outcome"] if not state["approval_id"] else None
                 with self.store._write() as db:
-                    db.execute("UPDATE runs SET status='ended',outcome=?,ended_at=CURRENT_TIMESTAMP"
-                               " WHERE run_id=? AND status!='ended'",
-                               (outcome or "interrupted", run_id))
-                    if outcome == "failed":
+                    changed = db.execute(
+                        "UPDATE runs SET status='ended',outcome=?,ended_at=CURRENT_TIMESTAMP"
+                        " WHERE run_id=? AND status!='ended'", (outcome or "interrupted", run_id),
+                    ).rowcount
+                    if changed and outcome == "completed_no_report" and not self._stop.is_set():
+                        self.store._queue_pending_continue(
+                            db, task_id, run_id, self.tasks.generation,
+                        )
+                    unused_approval = self.tasks.approvals.note_unused_successor(db, run_id)
+                    if outcome == "failed" and not unused_approval:
                         event_id = f"{run_id}:failure"
                         if not db.execute("SELECT 1 FROM task_messages WHERE message_id=?",
                                           (event_id,)).fetchone():

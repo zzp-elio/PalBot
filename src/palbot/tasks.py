@@ -84,6 +84,38 @@ class TaskCoordinator:
         if self.dispatch is not None:
             detail["progress"] = self.dispatch.progress(record)
             with self.store._database() as db:
+                stage = detail["progress"]["stage"]
+                if (
+                    record["status"] == "open" and stage in ("ended", "unconfirmed")
+                    and self.store._has_pending_continue(db, record["task_id"], record["run_id"])
+                ):
+                    detail["continuation_blocked"] = (
+                        "已保存继续请求，等待核实原班和所属作业停写。"
+                        if stage == "unconfirmed" else
+                        "已保存继续请求，未安排后继班。请核对本班结果后明确继续。"
+                    )
+                (latest_revision,) = db.execute(
+                    "SELECT MAX(revision) FROM task_requirements WHERE task_id=?",
+                    (record["task_id"],),
+                ).fetchone()
+                detail["requirement_revision"] = latest_revision
+                if detail["deliveries"]:
+                    covered = detail["deliveries"][-1]["requirement_revision"]
+                    detail["requirements_after_delivery"] = [dict(row) for row in db.execute(
+                        "SELECT revision,text FROM task_requirements WHERE task_id=?"
+                        " AND revision>? ORDER BY revision", (record["task_id"], covered),
+                    )]
+                approval = db.execute(
+                    "SELECT a.request_id,a.tool,a.decision,a.expires_at,a.consumed_at,"
+                    " m.text AS unused_reason FROM worker_approvals a LEFT JOIN task_messages m"
+                    " ON m.message_id='unused-approval:' || a.request_id"
+                    " WHERE a.task_id=? ORDER BY a.rowid DESC LIMIT 1", (record["task_id"],),
+                ).fetchone()
+                if approval:
+                    detail["approval"] = {
+                        **dict(approval),
+                        "expired": approval["expires_at"] <= self.approvals.clock(),
+                    }
                 question = db.execute(
                     "SELECT report_id AS question_id,text FROM task_reports"
                     " WHERE task_id=? AND run_id=? AND kind='question' AND settled_at IS NOT NULL",
@@ -124,8 +156,12 @@ class TaskCoordinator:
             run_id = latest["run_id"]
             stopping = action in ("pause", "close")
             active = latest["status"] in ("starting", "running")
+            desired_stop = "closed" if (
+                action == "close" or latest["task_status"] == "closed"
+            ) else "paused"
+            notify_stop = stopping and active and latest["task_status"] != desired_stop
             revision = None
-            if message and action != "answer":
+            if (message or attachments) and action != "answer":
                 revision = db.execute(
                     "SELECT MAX(revision)+1 FROM task_requirements WHERE task_id=?", (task_id,),
                 ).fetchone()[0]
@@ -133,43 +169,57 @@ class TaskCoordinator:
                            (task_id, revision, message))
             if action == "answer":
                 report = db.execute(
-                    "SELECT run_id FROM task_reports WHERE report_id=? AND task_id=?"
-                    " AND kind='question' AND settled_at IS NOT NULL", (question_id, task_id),
+                    "SELECT run_id,settled_at FROM task_reports WHERE report_id=? AND task_id=?"
+                    " AND kind='question'", (question_id, task_id),
                 ).fetchone()
                 if report is None:
                     raise TaskStoreError("答复必须定位原问题")
-                if latest["task_status"] == "needs_input" and report[0] == run_id:
+                if (
+                    latest["task_status"] == "needs_input" and report["run_id"] == run_id
+                    and report["settled_at"] is not None
+                ):
                     db.execute("UPDATE tasks SET status='open' WHERE task_id=?", (task_id,))
                     run_id = self.store._continue_run(db, task_id, self.generation)
             elif action == "continue" and not active:
                 run_id = self.store._continue_run(db, task_id, self.generation)
+                if run_id != latest["run_id"]:
+                    self.approvals.bind_saved_decision(db, task_id, latest["run_id"], run_id)
             elif stopping:
                 db.execute("UPDATE tasks SET status=? WHERE task_id=?",
-                           ("paused" if action == "pause" else "closed", task_id))
+                           (desired_stop, task_id))
                 if latest["status"] == "queued":
                     db.execute(
                         "UPDATE runs SET status='ended',outcome='stopped_before_start',"
                         " ended_at=CURRENT_TIMESTAMP WHERE run_id=?", (run_id,),
                     )
-            if message or attachments or (stopping and active) or action == "continue":
+            if message or attachments or action == "continue":
                 kind = "answer" if action == "answer" else "requirement"
+                if (
+                    action == "continue" and active and latest["task_status"] == "open"
+                    and latest["generation"] == self.generation
+                ):
+                    kind = "continue"
                 text = message
                 if action == "continue" and not text:
                     text = "请继续处理原任务。"
-                if stopping and active:
-                    kind = "stop"
-                    text = "请停下新工作、清理所属作业、保存进度并报告 stopped。\n" + message
                 insert_message(
                     db, task_id, f"task-control:{intent_id}", target="worker", source="secretary",
                     kind=kind, text=text, attachment_refs=attachments,
-                    run_id=run_id if kind == "stop" else None, question_id=question_id,
+                    question_id=question_id,
                     requirement_revision=revision,
+                )
+            if notify_stop:
+                insert_message(
+                    db, task_id, f"{run_id}:stop:{desired_stop}",
+                    target="worker", source="secretary",
+                    kind="stop", text="请停下新工作、清理所属作业、保存进度并报告 stopped。",
+                    run_id=run_id,
                 )
             db.execute("INSERT INTO task_intents VALUES (?,?,?,?)",
                        ("task-control", intent_id, digest, run_id))
             receipt = self.store._receipt(db, run_id)
         if self.dispatch is not None:
-            if stopping and active:
+            if notify_stop:
                 self.dispatch.supervisor.signal_pause(run_id)
             self.dispatch.wake.set()
         return receipt

@@ -121,7 +121,8 @@ class Worker:
         if self.reported and data["kind"] != "note":
             raise ValueError("本班的正式报告已签收，收尾时只能保存进度。")
         result = self.rpc("report", call_id=call_id, report=data)
-        self.reported = self.reported or data["kind"] != "note"
+        if not result.get("deferred"):
+            self.reported = self.reported or data["kind"] != "note"
         return result
 
     def before_request(self) -> None:
@@ -149,9 +150,9 @@ class Worker:
             index += 1
             append_durable_item(session, {**item, "message_id": f"{worker.run_id}:item:{index}"})
 
-        def inbox() -> list[str]:
+        def inbox(*, closing: bool = False) -> list[str]:
             kinds = []
-            while transferred := self.rpc("inbox"):
+            while transferred := self.rpc("inbox", closing=closing):
                 history.extend(entry["item"] for entry in transferred)
                 fresh.extend(mid for entry in transferred for mid in entry["item"][
                     "source_message_ids"
@@ -169,11 +170,13 @@ class Worker:
             self.rpc("model_input", message_ids=fresh)
             fresh.clear()
 
-        item = {"role": "user", "content": start["goal"]}
-        history.append(item)
-        save(item)
+        if start["goal"]:
+            item = {"role": "user", "content": start["goal"]}
+            history.append(item)
+            save(item)
         hooks = WorkerToolHooks(
             report=self.report,
+            before_effect=lambda _ctx, _operation: self.rpc("before_report_effect"),
             authorize=lambda ctx, call, op, ask: self.rpc(
                 "authorize", call_id=call, tool=op.tool, params=op.params, ask=ask,
                 policy_revision=ctx.policy_revision,
@@ -235,7 +238,9 @@ class Worker:
                             self.control.raise_if_cancelled()
                             self.changed.wait(0.1)
                             self.changed.clear()
-                            received.extend(inbox())
+                            received.extend(inbox(closing=bool(
+                                self.reported or self.terminal_approval
+                            )))
                             if "stop" in received:
                                 self.terminal_approval = None
                                 if self.reported:
@@ -250,7 +255,7 @@ class Worker:
                     if "stop" in received:
                         continue
                     if self.reported or self.terminal_approval:
-                        inbox()
+                        inbox(closing=True)
                         break
                     if not (received + inbox()):
                         break

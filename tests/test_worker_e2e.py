@@ -202,7 +202,9 @@ def test_secretary_keeps_chatting_during_worker_and_sends_fixed_delivery(compone
             (Path(detail["task_dir"]) / "result.txt").write_text("覆盖后的工作文件")
             await pump_until(runtime, telegram, lambda: bool(sent_files))
             assert sent_files == ["第一版".encode()]
-            assert [text for text in bot.texts if "已经交稿" in text] == ["调研 · 已经交稿"]
+            assert [text for text in bot.texts if "已经交稿" in text] == [
+                "调研 · 已经交稿\n本版依据到第 1 条要求。",
+            ]
             assert len(rounds) == 3
             (delivery,) = detail["deliveries"]
             fixed_ids.update(task_id=task_id, delivery_id=delivery["delivery_id"],

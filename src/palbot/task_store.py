@@ -263,6 +263,33 @@ class TaskStore:
         db.execute("UPDATE tasks SET status='open' WHERE task_id=?", (task_id,))
         return run_id
 
+    @staticmethod
+    def _has_pending_continue(db: sqlite3.Connection, task_id: str, run_id: str) -> bool:
+        """查找原班未交接的明确继续，普通材料没有派工授权。"""
+        return db.execute(
+            "SELECT 1 FROM task_messages m JOIN task_inbox USING(message_id)"
+            " JOIN task_intents i ON m.message_id='task-control:' || i.intent_id"
+            " WHERE m.task_id=? AND m.kind='continue' AND i.scope='task-control' AND i.run_id=?",
+            (task_id, run_id),
+        ).fetchone() is not None
+
+    def _queue_pending_continue(
+        self, db: sqlite3.Connection, task_id: str, run_id: str, generation: str | None,
+    ) -> None:
+        """在已核实停写的结算事务中，用未交接的授权排一次后继班。"""
+        if not generation:
+            return
+        eligible = db.execute(
+            "SELECT 1 FROM runs r JOIN tasks t USING(task_id)"
+            " WHERE r.run_id=? AND r.task_id=? AND r.generation=? AND t.status='open'"
+            " AND r.status='ended' AND r.outcome IN ('reported_delivery','completed_no_report')"
+            " AND NOT EXISTS (SELECT 1 FROM runs later"
+            " WHERE later.task_id=r.task_id AND later.rowid>r.rowid)",
+            (run_id, task_id, generation),
+        ).fetchone()
+        if eligible and self._has_pending_continue(db, task_id, run_id):
+            self._continue_run(db, task_id, generation)
+
     def list_tasks(self, query: str, *, offset: int = 0) -> dict[str, Any]:
         """按字面搜索任务，按最近登记的顺序逐页返回简要信息。"""
         term = query.casefold()

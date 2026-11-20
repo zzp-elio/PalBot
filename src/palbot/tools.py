@@ -1367,10 +1367,17 @@ def execute_worker_tool(
         if hooks.report is None:
             raise ToolPermissionError("权限拒绝：秘书收件接口尚未接通")
         operation = WorkerOperation.from_arguments(name, arguments)
-        if kind in ("delivery", "question") and hooks.before_effect is not None:
-            if not hooks.before_effect(worker, operation):
-                return ToolResult("有新要求待重判，未发送报告。", outcome="cancelled")
-        return json.dumps(hooks.report(worker, call_id, arguments), ensure_ascii=False)
+        ready = not (
+            kind in ("delivery", "question") and hooks.before_effect is not None
+            and not hooks.before_effect(worker, operation)
+        )
+        result = hooks.report(worker, call_id, arguments) if ready else {"deferred": True}
+        if result.get("deferred"):
+            return ToolResult(
+                "有新要求待重判，未发送报告。请按收到的材料或停手指示重新判断。",
+                outcome="cancelled", error_code="requirements_changed", executed=False,
+            )
+        return json.dumps(result, ensure_ascii=False)
 
     if name in JOB_TOOLS:
         if name == "job_list" and not arguments:

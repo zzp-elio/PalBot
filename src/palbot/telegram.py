@@ -386,13 +386,10 @@ class TelegramEntrance:
                 )
             elif command in ("/task_approve", "/task_reject") and len(args) == 2:
                 approval = tasks.approvals.get(*args)
-                if tasks.approvals.approval_for_display(*args) is None:
-                    notice = "该审批已失效或当前无需批准。"
-                else:
-                    choice = "once" if command == "/task_approve" else "reject"
-                    tasks.approvals.decide(*args, choice)
-                    dispatch.wake.set()
-                    notice = f"已记录对 {approval['tool']} 的决定。"
+                choice = "once" if command == "/task_approve" else "reject"
+                tasks.approvals.decide(*args, choice)
+                dispatch.wake.set()
+                notice = f"已记录对 {approval['tool']} 的决定。"
             else:
                 notice = "参数不完整。请用 /tasks 查任务 ID，用 /task 查班次 ID。"
         except TaskStoreError as exc:
