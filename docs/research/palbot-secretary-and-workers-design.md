@@ -313,3 +313,19 @@ Worker 的 agent loop 应复用现有工具执行、权限和日志，而不是�
 对照 [task-067-oss-control-flows.md](task-067-oss-control-flows.md) 后，主路径没有推翻，收紧的是这些容易写成「看起来异步、实际会堵或误恢复」的点：不得隐藏同步回退；追加必须指定任务且不切断当前工具；取消必须停 Run；重启不得把缺 endedAt 当成仍在跑；检查点是 PalBot 主动加上的，不是这四个项目已经保证的能力。第 10 节三项已于 t1041 拍板；整体方案仍须批准后才实施。
 
 076 阶段用同一调度器和同一账本安排最多五班。Git 工作树按共同目录串行，前一班停写待核对时可先派其他仓或资料任务。Telegram 列表和详情显示各班进度与排队原因。实际验证范围见 [076](../tasks/task-076.md)，工作状态见 [STATE](../../STATE.md)。
+
+<a id="implemented-background-workflow"></a>
+
+### 19. 已实现映射与发布验收
+
+任务进度以 [STATE](../../STATE.md) 为准。下表以 081 核对的实现为基线，具体判据见[路线证据](palbot-background-implementation-roadmap.md#081-实现与验收证据)，用法及真实 Telegram 人工验收见[后台任务指南](../guide/06-background-workflow.md)。
+
+| 设计章节 | 实际接线与边界 |
+| --- | --- |
+| §2、§6 入口与进程 | `Runtime/open_runtime` 持唯一实例锁，Telegram 在 `--telegram` 接通派工。五个单班 `WorkerSupervisor` 由一个 `TaskDispatch` 按当前 run 路由；Worker 子解释器独立使用模型客户端。交互 TUI 保留。`--history [--history-file 绝对路径]` 是独立进程的只读文件查看器。 |
+| §3、§7、§9 身份、调度与停写 | SQLite schema 9 共用账本。task/sub 固定、run 随班次变化。五席、同 Git 仓库写入串行，身份或旧作业停写不明时保留席位。明确继续才接旧任务；协作暂停保存意图，明确强停按 task/run 核对。Runtime 先停派、通知 Worker，核实后才关账本。 |
+| §4、§8 收件与处理 | Telegram 信封与游标先持久化，媒体准备后经 `Runtime.submit(..., telegram_prepared=True)` 交接。JSONL、模型请求、工具效果、处理完成各有回执。原生回复经保存的出站收据定位 question，正文由秘书决定后续动作。 |
+| §5、§11 交付与恢复 | 检查点和正式交付固定字节。获准续做时所用的内容基准按入账顺序选最近有效固定内容，执行仍需新的明确授权。按交付 ID 读取只查指定版。旧输入、未知外发及未确认停写供核对。 |
+| §10 权限与审批 | Worker 默认 Turbo、不额外启用沙箱，受控工具校验身份、路径、作业和单次审批。Shell 的 OS 权限与已有应用级边界分别解释。 |
+| §12–13 现场与通知 | `get_worker_progress` 只读查询，不扫历史或固定成果；`worker_observations` 保存最后现场与提醒指纹。普通 note 安静记录，重要事件由秘书经持久 outbox 给 owner，未知结果待核对。 |
+| §15 验收与可选范围 | 081 复用故障注入并新增正常全链。工具选择用脚本验证程序接线，真实模型对话和 Telegram 渠道另列人工核验。082 可选常驻部署、记忆/压缩与完整远程 TUI 客户端留在范围外。 |

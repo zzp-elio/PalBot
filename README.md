@@ -32,6 +32,8 @@ uv run palbot --history --history-file /absolute/path/to/session.jsonl
 
 ## Telegram 后台任务
 
+[后台任务用法、离线全链与真实 Telegram 人工验收](docs/guide/06-background-workflow.md)说明了日常交代、查证和发布前还需人工验证的项目。
+
 使用 `--telegram` 时，可以请秘书把长任务排到后台，再继续聊天。最多五班同时执行，满了就排队。秘书保留任务编号和固定负责人，只有明确要修改已有项目时才绑定仓库目录。
 
 - 「先记一下，图用第二张」保存材料。「昨天那份再补一节」让原负责人继续。「先停，图用第二张」同时保存材料和暂停，Worker 收尾期间仍可查进度。
