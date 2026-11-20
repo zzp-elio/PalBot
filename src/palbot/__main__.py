@@ -6,7 +6,7 @@ from os import close, pipe, read, write
 from pathlib import Path
 
 
-def _run_telegram() -> None:
+def _run_telegram(dotenv_path: Path | None = None) -> None:
     stopping = False
     with ExitStack() as resources:
         read_fd, write_fd = pipe()
@@ -29,7 +29,11 @@ def _run_telegram() -> None:
 
         if stopping:
             return
-        runtime = resources.enter_context(open_runtime("telegram"))
+        context = (
+            open_runtime("telegram") if dotenv_path is None
+            else open_runtime("telegram", dotenv_path=dotenv_path)
+        )
+        runtime = resources.enter_context(context)
         try:
             if stopping:
                 return
@@ -61,18 +65,25 @@ def main() -> None:
     )
     parser.add_argument("--history-file", type=Path, metavar="绝对路径",
                         help="配合 --history 读取指定 JSONL；省略时使用 HOME 中的会话配置")
+    parser.add_argument("--env-file", type=Path, metavar="绝对路径",
+                        help="仅供 --telegram 指定密钥环境文件；普通配置仍从 HOME 读取")
     args = parser.parse_args()
     if args.history_file is not None:
         if not args.history:
             parser.error("--history-file 需要与 --history 一起使用")
         if not args.history_file.is_absolute():
             parser.error("--history-file 需要绝对路径")
+    if args.env_file is not None:
+        if not args.telegram:
+            parser.error("--env-file 需要与 --telegram 一起使用")
+        if not args.env_file.is_absolute():
+            parser.error("--env-file 需要绝对路径")
     if args.history:
         from palbot.tui import run_history_viewer
 
         run_history_viewer(args.history_file)
     elif args.telegram:
-        _run_telegram()
+        _run_telegram(args.env_file)
     elif args.cli or not sys.stdin.isatty():
         from palbot.cli import main as cli_main
 

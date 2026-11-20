@@ -4,9 +4,11 @@ import logging
 import math
 import os
 import re
+import stat
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -38,10 +40,35 @@ DEFAULT_STT_HOTWORDS = (
 )
 
 def load_environment(dotenv_path: Path | str | None = None) -> dict[str, str | None]:
-    """按原有规则加载环境，并读取同一文件的原值用于输出隐藏。"""
-    path = find_dotenv() if dotenv_path is None else dotenv_path
-    load_dotenv(path)
-    return dict(dotenv_values(path, interpolate=False))
+    """加载环境，保留文件中的原值以便脱敏。显式选定的文件不可缺失。"""
+    if dotenv_path is None:
+        path = find_dotenv()
+        load_dotenv(path)
+        return dict(dotenv_values(path, interpolate=False))
+
+    path = Path(dotenv_path)
+    try:
+        # 不等待管道，也不在两次解析之间重新打开密钥文件。
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise SystemExit(f"环境文件不是普通文件：{path}")
+            with os.fdopen(fd, encoding="utf-8", closefd=False) as stream:
+                contents = stream.read()
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        raise SystemExit(f"环境文件不存在：{path}") from None
+    except PermissionError:
+        raise SystemExit(f"没有权限读取环境文件：{path}") from None
+    except (OSError, ValueError):
+        raise SystemExit(f"无法读取环境文件：{path}") from None
+
+    values = dict(dotenv_values(stream=StringIO(contents), interpolate=False))
+    if "HOME" in values:
+        raise SystemExit(f"请在启动环境中设置 HOME，不要写入显式环境文件：{path}")
+    load_dotenv(stream=StringIO(contents))
+    return values
 
 
 def available_dotenv_names(dotenv_data: Mapping[str, str | None]) -> tuple[str, ...]:

@@ -110,8 +110,10 @@ def test_load_environment_preserves_existing_values_and_dotenv_metadata(monkeypa
         client.close()
 
 
-def test_load_environment_missing_file_is_empty(tmp_path):
-    assert load_environment(tmp_path / "missing.env") == {}
+def test_load_environment_without_a_discovered_file_is_empty(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("palbot.config.find_dotenv", lambda: "")
+    assert load_environment() == {}
 
 
 def test_all_settings_from_toml_with_only_key_in_dotenv(tmp_path):

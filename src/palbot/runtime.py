@@ -537,10 +537,11 @@ def instance_lock() -> Iterator[None]:
 @contextmanager
 def open_runtime(
     ui: str, *, task_db_path: Path | None = None, task_root: Path | None = None,
+    dotenv_path: Path | str | None = None,
 ) -> Iterator[Runtime]:
     """所有启动方式共用配置、初始化与清理。"""
     with instance_lock():
-        dotenv_data = load_environment()
+        dotenv_data = load_environment() if dotenv_path is None else load_environment(dotenv_path)
         config = load_config()
         setup_logging(dotenv_data, level=config.log_level)
         skill_warnings = prepare_skills(config.builtin_skills)

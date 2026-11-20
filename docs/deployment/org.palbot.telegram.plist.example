@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.palbot.telegram</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/ABSOLUTE/PATH/TO/PalBot/.venv/bin/python</string>
+        <string>/ABSOLUTE/PATH/TO/PalBot/src/palbot/__main__.py</string>
+        <string>--telegram</string>
+        <string>--env-file</string>
+        <string>/ABSOLUTE/PATH/TO/private/palbot.env</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/ABSOLUTE/PATH/TO/PalBot</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/ABSOLUTE/PATH/TO/user-home</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
