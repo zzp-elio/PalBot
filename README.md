@@ -17,6 +17,19 @@ uv run python scripts/check_tasks.py # 检查任务卡与状态一致性
 
 在终端运行 `uv run palbot --telegram` 可单独使用 Telegram 私聊。按 `Ctrl+C`，或向 PalBot 进程发 `SIGTERM`（例如 `kill -TERM <PalBot进程PID>`），都会触发已有的退出清理。PalBot 会请求取消当前回合、关闭 Telegram 并回收受管 Shell 作业。强制终止或断电可能跳过清理，SDK 请求卡住时也可能无法立即停止。
 
+## 只读查看会话历史
+
+Telegram 后端运行时，可在另一个终端打开历史查看器。
+
+```sh
+uv run palbot --history
+uv run palbot --history --history-file /absolute/path/to/session.jsonl
+```
+
+省略文件路径时，查看器使用当前 HOME 的 `~/.palbot/config.toml` 中的 `session_path`，默认是 `~/.palbot/main.jsonl`。若后端通过环境变量设置了会话路径，或在不同目录中使用相对路径，请显式指定实际 JSONL 的绝对路径。
+
+按 Ctrl+R 或点「刷新」查看新记录。退出历史窗口只关闭查看器。需要发消息和处理审批时，使用 Telegram，或在可以独占 Runtime 时启动原交互 TUI。查看器能显示已写进共同历史的记录，Telegram 专有的帮助或审批气泡可能不在其中。
+
 ## Telegram 后台任务
 
 使用 `--telegram` 时，可以请秘书把长任务排到后台，再继续聊天。最多五班同时执行，满了就排队。秘书保留任务编号和固定负责人，只有明确要修改已有项目时才绑定仓库目录。

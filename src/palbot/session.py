@@ -4,6 +4,8 @@ import fcntl
 import json
 import logging
 import os
+import stat
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -121,6 +123,81 @@ def append_durable_item(path: Path, item: dict) -> None:
         sync_directory(path.parent)
 
 
+def _history_item(entry: object) -> dict | None:
+    """识别带信封和旧版直接写入的会话项。"""
+    if not isinstance(entry, dict):
+        return None
+    entry_type = entry.get("type")
+    if entry_type == "item":
+        item = entry.get("item")
+        ts = entry.get("ts")
+    elif "role" in entry or entry_type in (
+        "message", "input_audio", "audio", "reasoning", "reasoning_stale",
+        "function_call", "function_call_output",
+    ):
+        item, ts = entry, None
+    else:
+        return None
+    if not isinstance(item, dict):
+        return None
+    item.pop("recorded_at", None)
+    if parse_recorded_at(ts) is not None:
+        item["recorded_at"] = ts
+    return item
+
+
+@dataclass(frozen=True)
+class ReadonlyHistory:
+    """只读视图的记录与可见诊断。"""
+
+    items: tuple[dict, ...] = ()
+    bad_lines: int = 0
+    partial_tail: bool = False
+    missing: bool = False
+    error: str | None = None
+
+
+def read_history_readonly(path: Path) -> ReadonlyHistory:
+    """只看打开时已有且以换行结束的记录，不抢写锁或改动文件。"""
+    history = []
+    bad_lines = 0
+    partial_tail = False
+    try:
+        # 路径误指向 FIFO 时也不等待写端。允许配置指向正常的会话文件链接。
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return ReadonlyHistory(missing=True)
+    except (OSError, ValueError) as exc:
+        return ReadonlyHistory(error=f"无法读取历史：{exc}")
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return ReadonlyHistory(error="无法读取历史：需要普通 JSONL 文件")
+            remaining = info.st_size
+            while remaining and (raw := stream.readline(remaining)):
+                remaining -= len(raw)
+                if not raw.endswith(b"\n"):
+                    partial_tail = True
+                    break
+                if not raw.strip():
+                    continue
+                try:
+                    item = _history_item(json.loads(raw.decode("utf-8")))
+                except (ValueError, RecursionError):
+                    item = None
+                if item is None or (item.get("input_source") == "task_notification"
+                                    and not isinstance(item.get("content"), str)):
+                    bad_lines += 1
+                else:
+                    history.append(item)
+    except OSError as exc:
+        return ReadonlyHistory(error=f"无法读取历史：{exc}")
+    finally:
+        os.close(fd)
+    return ReadonlyHistory(tuple(history), bad_lines, partial_tail)
+
+
 def load_history(path: Path) -> list[dict]:
     """从 JSONL 读入新旧历史项，恢复记录时间并修复未配对工具调用。"""
     if not path.exists():
@@ -132,26 +209,10 @@ def load_history(path: Path) -> list[dict]:
         if not line:
             continue
         try:
-            entry = json.loads(line)
+            item = _history_item(json.loads(line))
         except json.JSONDecodeError:
             continue
-        if not isinstance(entry, dict):
-            continue
-        entry_type = entry.get("type")
-        if entry_type == "item":
-            item = entry.get("item")
-            ts = entry.get("ts")
-        elif "role" in entry or entry_type in (
-            "message", "input_audio", "audio", "reasoning", "reasoning_stale",
-            "function_call", "function_call_output",
-        ):
-            item, ts = entry, None
-        else:
-            continue
-        if isinstance(item, dict):
-            item.pop("recorded_at", None)
-            if parse_recorded_at(ts) is not None:
-                item["recorded_at"] = ts
+        if item is not None:
             history.append(item)
     repaired = repair_unpaired_calls(history)
     if repaired:

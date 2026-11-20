@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ import shlex
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,14 +39,16 @@ from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import Button, Input, Label, Static
 
-from palbot.config import available_dotenv_names
+from palbot.config import available_dotenv_names, load_history_path
 from palbot.jobs import TaskNotification
 from palbot.logs import event as log_event
+from palbot.logs import redact_log_text
 from palbot.media import (
     SUPPORTED_AUDIO_EXTS,
     SUPPORTED_MEDIA_EXTS,
 )
 from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView, open_runtime
+from palbot.session import read_history_readonly
 from palbot.stream import REFUSAL_PREFIX
 from palbot.stt import Transcriber
 from palbot.tools import (
@@ -283,12 +286,15 @@ def extract_text_content(content: Any) -> str:
                 p_type = part.get("type")
                 if p_type == "input_image":
                     fname = part.get("file_name", "图片")
-                    dim = f" | {part['width']}x{part['height']}" if part.get("width") else ""
-                    size = f" | {part['size_bytes'] // 1024}KB" if part.get("size_bytes") else ""
+                    width, height = part.get("width"), part.get("height")
+                    dim = f" | {width}x{height}" if width and height else ""
+                    size_bytes = part.get("size_bytes")
+                    size = f" | {size_bytes // 1024}KB" if type(size_bytes) is int else ""
                     parts.append(f"[bold #f59e0b]🖼️ [图片: {fname}{dim}{size}][/bold #f59e0b]\n")
                 elif p_type == "input_audio":
                     fname = part.get("file_name", "音频")
-                    size = f" | {part['size_bytes'] // 1024}KB" if part.get("size_bytes") else ""
+                    size_bytes = part.get("size_bytes")
+                    size = f" | {size_bytes // 1024}KB" if type(size_bytes) is int else ""
                     parts.append(f"[bold #10b981]🎵 [音频: {fname}{size}][/bold #10b981]\n")
                 elif p_type == "refusal":
                     refusal = part.get("refusal")
@@ -636,6 +642,73 @@ def _user_message_text(arguments: object) -> str:
     return text if isinstance(text, str) and text.strip() else ""
 
 
+def _completed_message(text: str) -> AssistantMessageCard:
+    card = AssistantMessageCard()
+    card.mark_completed(text)
+    return card
+
+
+async def _mount_history_cards(
+    scroll: VerticalScroll, history: Sequence[dict], *,
+    on_user_text: Callable[[str], None] | None = None,
+    redact_delivery: Callable[[str], str] = redact_log_text,
+) -> None:
+    """以相同的消息和工具卡片重现已落盘历史。"""
+    message_calls: dict[str, object] = {}
+    shown_messages: set[str] = set()
+    for raw_entry in history:
+        item = raw_entry.get("item", raw_entry) if isinstance(raw_entry, dict) else {}
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        item_type = item.get("type")
+
+        if item.get("input_source") == "task_notification":
+            await scroll.mount(SystemNoticeCard(TaskNotification.from_history(item).text))
+        elif role == "user":
+            user_text = extract_text_content(content)
+            if user_text:
+                await scroll.mount(UserMessageCard(user_text))
+                if on_user_text is not None:
+                    on_user_text(user_text)
+        elif role == "assistant":
+            bot_text = extract_text_content(content)
+            if bot_text.strip():
+                card = AssistantMessageCard()
+                await scroll.mount(card)
+                card.mark_completed(bot_text)
+        elif item_type == "reasoning":
+            summary = item.get("summary", [])
+            reasoning_text = extract_text_content(summary)
+            if reasoning_text:
+                rcard = ReasoningCard(reasoning_text)
+                await scroll.mount(rcard)
+                rcard.mark_completed()
+        elif item_type == "function_call":
+            name = item.get("name", "unknown")
+            args = item.get("arguments", "{}")
+            if name == SEND_USER_MESSAGE:
+                call_id = item.get("call_id")
+                if isinstance(call_id, str):
+                    message_calls[call_id] = args
+                continue
+            await scroll.mount(ToolCallCard(name, args))
+        elif item_type == "function_call_output":
+            output = item.get("output", "")
+            call_id = item.get("call_id")
+            if isinstance(call_id, str) and call_id in message_calls:
+                if (
+                    call_id not in shown_messages and isinstance(output, str)
+                    and output.startswith(MESSAGE_DELIVERED)
+                    and (text := _user_message_text(message_calls[call_id]))
+                ):
+                    shown_messages.add(call_id)
+                    await scroll.mount(_completed_message(redact_delivery(text)))
+                continue
+            await scroll.mount(ToolCallCard("结果回传", "", output))
+
+
 class TurnUpdate(Message):
     """将本入口的展示回调排进 Textual 消息队列。"""
 
@@ -929,59 +1002,10 @@ class PalBotApp(App):
             warnings = "\n".join(self.runtime.skill_warnings)
             await scroll.mount(SystemNoticeCard(f"技能告警：\n{warnings}"))
 
-        message_calls: dict[str, object] = {}
-        shown_messages: set[str] = set()
-        for raw_entry in history:
-            item = raw_entry.get("item", raw_entry) if isinstance(raw_entry, dict) else {}
-            if not isinstance(item, dict):
-                continue
-            role = item.get("role")
-            content = item.get("content")
-            item_type = item.get("type")
-
-            if item.get("input_source") == "task_notification":
-                await scroll.mount(SystemNoticeCard(TaskNotification.from_history(item).text))
-            elif role == "user":
-                user_text = extract_text_content(content)
-                if user_text:
-                    await scroll.mount(UserMessageCard(user_text))
-                    if restore_input:
-                        inp.record_history(user_text)
-            elif role == "assistant":
-                bot_text = extract_text_content(content)
-                if bot_text.strip():
-                    card = AssistantMessageCard()
-                    await scroll.mount(card)
-                    card.mark_completed(bot_text)
-            elif item_type == "reasoning":
-                summary = item.get("summary", [])
-                reasoning_text = extract_text_content(summary)
-                if reasoning_text:
-                    rcard = ReasoningCard(reasoning_text)
-                    await scroll.mount(rcard)
-                    rcard.mark_completed()
-            elif item_type == "function_call":
-                name = item.get("name", "unknown")
-                args = item.get("arguments", "{}")
-                if name == SEND_USER_MESSAGE:
-                    call_id = item.get("call_id")
-                    if isinstance(call_id, str):
-                        message_calls[call_id] = args
-                    continue
-                await scroll.mount(ToolCallCard(name, args))
-            elif item_type == "function_call_output":
-                output = item.get("output", "")
-                call_id = item.get("call_id")
-                if isinstance(call_id, str) and call_id in message_calls:
-                    if (
-                        call_id not in shown_messages and isinstance(output, str)
-                        and output.startswith(MESSAGE_DELIVERED)
-                        and (text := _user_message_text(message_calls[call_id]))
-                    ):
-                        shown_messages.add(call_id)
-                        await scroll.mount(self._completed_user_message(text))
-                    continue
-                await scroll.mount(ToolCallCard("结果回传", "", output))
+        await _mount_history_cards(
+            scroll, history, on_user_text=inp.record_history if restore_input else None,
+            redact_delivery=lambda text: redact_shell_output(text, self.runtime.dotenv_data),
+        )
 
         scroll.scroll_end(animate=False)
 
@@ -1288,9 +1312,7 @@ class PalBotApp(App):
             self._mount_tool_result(item.get("output", ""))
 
     def _completed_user_message(self, text: str) -> AssistantMessageCard:
-        card = AssistantMessageCard()
-        card.mark_completed(redact_shell_output(text, self.runtime.dotenv_data))
-        return card
+        return _completed_message(redact_shell_output(text, self.runtime.dotenv_data))
 
     def _deliver_user_message(self, text: str, control: TurnControl | None) -> bool:
         confirmation: Future[bool] = Future()
@@ -1463,6 +1485,78 @@ class PalBotApp(App):
             watchdog.start()
 
 
+class HistoryViewerApp(App):
+    """独立只读窗口，生命周期仅属于本地界面。"""
+
+    CSS = TUI_CSS + """
+    #history-controls { height: 3; align: left middle; }
+    #history-readonly { width: 1fr; }
+    #history-status { height: auto; padding: 0 1; color: #a1a1aa; }
+    """
+    TITLE = "PalBot · 只读历史"
+    BINDINGS = [
+        Binding("ctrl+r", "refresh_history", "刷新", show=False),
+        Binding("ctrl+c", "quit", "退出", show=False),
+        Binding("ctrl+q", "quit", "退出", show=False),
+    ]
+
+    def __init__(self, session_path: Path) -> None:
+        super().__init__()
+        self.session_path = session_path
+        self._shown: tuple[dict, ...] | None = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="header-bar"):
+            yield Label(Text(self.TITLE), id="header-title")
+            yield Label(Text(str(self.session_path)), id="header-meta")
+        yield VerticalScroll(id="chat-scroll")
+        with Vertical(id="composer-container"):
+            with Horizontal(id="history-controls"):
+                yield Label("只读，不能发送指令 · Ctrl+R 刷新 · Ctrl+Q 退出", id="history-readonly")
+                yield Button("刷新", id="history-refresh")
+            yield Static(id="history-status", markup=False)
+
+    async def on_mount(self) -> None:
+        await self.action_refresh_history()
+        self.query_one("#chat-scroll", VerticalScroll).focus()
+
+    @on(Button.Pressed, "#history-refresh")
+    async def refresh_button(self) -> None:
+        await self.action_refresh_history()
+
+    async def action_refresh_history(self) -> None:
+        result = await asyncio.to_thread(read_history_readonly, self.session_path)
+        status = self.query_one("#history-status", Static)
+        if result.error:
+            previous = " · 仍显示上次读取的历史" if self._shown else ""
+            status.update(Text(result.error + previous))
+            return
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        if result.items != self._shown:
+            reading_offset = scroll.scroll_y
+            follow = self._shown is None or reading_offset >= scroll.max_scroll_y - 2
+            await scroll.remove_children()
+            await _mount_history_cards(scroll, result.items)
+            self._shown = result.items
+            if follow:
+                scroll.scroll_end(animate=False)
+            else:
+                scroll.scroll_to(y=reading_offset, animate=False)
+
+        notes = [f"已读取 {len(result.items)} 条历史" if result.items else "没有历史"]
+        if result.bad_lines:
+            notes.append(f"跳过 {result.bad_lines} 条损坏记录")
+        if result.partial_tail:
+            notes.append("末行尚未写完整，稍后刷新")
+        status.update(Text(" · ".join(notes)))
+
+
+def run_history_viewer(session_path: Path | None = None) -> None:
+    """读取所选会话并运行只读 TUI。"""
+    path = session_path if session_path is not None else load_history_path()
+    HistoryViewerApp(path).run()
+
+
 def main() -> None:
     """在一个 Runtime 内运行 TUI 和已配置的 Telegram 长轮询。"""
     from palbot.telegram import open_telegram
@@ -1477,6 +1571,7 @@ def main() -> None:
                 start_telegram=telegram.start if telegram is not None else None,
             )
             app.run()
+
 
 if __name__ == "__main__":
     main()

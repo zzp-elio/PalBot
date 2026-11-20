@@ -12,6 +12,7 @@ from typing import Any
 
 from dotenv import dotenv_values, find_dotenv, load_dotenv
 
+_DEFAULT_SESSION_PATH = "~/.palbot/main.jsonl"
 _PERMISSION_MODES = ("manual", "default", "turbo")
 _LOG_LEVELS = frozenset(logging.getLevelNamesMapping())
 _SETTING_TYPES = (
@@ -65,16 +66,18 @@ class Config:
     stt_timeout_s: float = 30.0
 
 
-def _read_settings() -> dict[str, Any]:
-    path = Path.home() / ".palbot" / "config.toml"
+def _read_toml(path: Path) -> dict[str, Any]:
     try:
         with path.open("rb") as stream:
-            settings = tomllib.load(stream)
+            return tomllib.load(stream)
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as exc:
         raise SystemExit(f"{path}：无法读取 TOML：{exc}") from None
 
+def _read_settings() -> dict[str, Any]:
+    path = Path.home() / ".palbot" / "config.toml"
+    settings = _read_toml(path)
     types = dict(_SETTING_TYPES)
     for key, value in settings.items():
         name = key.upper()
@@ -120,9 +123,21 @@ def _read_settings() -> dict[str, Any]:
 
 
 def _session_path(settings: Mapping[str, Any]) -> Path:
-    fallback = os.environ.get("PALBOT_SESSION_PATH", "~/.palbot/main.jsonl")
+    fallback = os.environ.get("PALBOT_SESSION_PATH", _DEFAULT_SESSION_PATH)
     value = settings.get("session_path", fallback)
     return Path(value).expanduser()
+
+
+def load_history_path() -> Path:
+    """只用普通配置定位历史，无需读取环境中的后端会话覆盖或密钥。"""
+    config_path = Path.home() / ".palbot" / "config.toml"
+    value = _read_toml(config_path).get("session_path", _DEFAULT_SESSION_PATH)
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise SystemExit(f"{config_path}：session_path 应为非空路径")
+    try:
+        return Path(value).expanduser()
+    except RuntimeError as exc:
+        raise SystemExit(f"{config_path}：无法展开 session_path：{exc}") from None
 
 
 def load_session_path() -> Path:

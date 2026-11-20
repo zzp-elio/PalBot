@@ -3,6 +3,7 @@ import signal
 import sys
 from contextlib import ExitStack
 from os import close, pipe, read, write
+from pathlib import Path
 
 
 def _run_telegram() -> None:
@@ -50,13 +51,27 @@ def _run_telegram() -> None:
 
 
 def main() -> None:
-    """默认打开 TUI，也可只运行 Telegram 或兼容 CLI。"""
+    """保留原交互入口，另提供可与后端并行的只读历史。"""
     parser = argparse.ArgumentParser(prog="palbot")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--telegram", action="store_true", help="只运行 Telegram 私聊，不启动 TUI")
     modes.add_argument("--cli", action="store_true", help="启动兼容 CLI")
+    modes.add_argument(
+        "--history", action="store_true", help="只读查看会话，可与另一 Telegram 进程并行",
+    )
+    parser.add_argument("--history-file", type=Path, metavar="绝对路径",
+                        help="配合 --history 读取指定 JSONL；省略时使用 HOME 中的会话配置")
     args = parser.parse_args()
-    if args.telegram:
+    if args.history_file is not None:
+        if not args.history:
+            parser.error("--history-file 需要与 --history 一起使用")
+        if not args.history_file.is_absolute():
+            parser.error("--history-file 需要绝对路径")
+    if args.history:
+        from palbot.tui import run_history_viewer
+
+        run_history_viewer(args.history_file)
+    elif args.telegram:
         _run_telegram()
     elif args.cli or not sys.stdin.isatty():
         from palbot.cli import main as cli_main
