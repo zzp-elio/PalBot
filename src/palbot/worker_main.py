@@ -142,6 +142,7 @@ class Worker:
         client = client_factory()
         history = load_history(session)
         index = 0
+        fresh: list[str] = []
 
         def save(item: dict) -> None:
             nonlocal index
@@ -152,6 +153,9 @@ class Worker:
             kinds = []
             while transferred := self.rpc("inbox"):
                 history.extend(entry["item"] for entry in transferred)
+                fresh.extend(mid for entry in transferred for mid in entry["item"][
+                    "source_message_ids"
+                ])
                 kinds.extend(entry["kind"] for entry in transferred)
             return kinds
 
@@ -159,18 +163,11 @@ class Worker:
             inbox()
             return []
 
-        supplied = set()
-
         def before_request() -> None:
             self.before_request()
             inbox()
-            message_ids = [
-                mid for item in history for mid in item.get("source_message_ids", ())
-                if mid not in supplied
-            ]
-            if message_ids:
-                self.rpc("model_input", message_ids=message_ids)
-                supplied.update(message_ids)
+            self.rpc("model_input", message_ids=fresh)
+            fresh.clear()
 
         item = {"role": "user", "content": start["goal"]}
         history.append(item)
@@ -221,6 +218,14 @@ class Worker:
                             ),
                             stop_after_tool=None if cleaning_report else lambda: self.reported,
                             on_tool_result=observe,
+                            on_request_ready=lambda: self.rpc("request_ready"),
+                            before_effect=lambda call, tool, args: self.rpc(
+                                "effect_intent", call_id=call, tool=tool, args=args,
+                            ),
+                            on_effect_saved=lambda call, _item: self.rpc(
+                                "effect_saved", call_id=call,
+                                result_ref=f"{worker.run_id}:item:{index}",
+                            ),
                         )
                     except WorkerApprovalPending as exc:
                         self.terminal_approval = exc.request_id
@@ -256,7 +261,8 @@ class Worker:
             except Exception:
                 outcome = "failed"
             if not self.closed.is_set():
-                self.rpc("exit", outcome=outcome, approval_id=self.terminal_approval)
+                self.rpc("exit", outcome=outcome, approval_id=self.terminal_approval,
+                         result_ref=f"{worker.run_id}:item:{index}" if index else None)
 
 
 def main(

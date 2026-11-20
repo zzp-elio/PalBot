@@ -4,6 +4,7 @@ import json
 import sqlite3
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from palbot.session import append_durable_item
 from palbot.task_store import TaskStore, TaskStoreError
@@ -172,8 +173,70 @@ class TaskMessages:
             self.write_history(
                 Path(row["path"]), row["history_id"], tuple(item["source_message_ids"]), item,
             )
+        with self.store._database() as db:
+            telegram = db.execute(
+                "SELECT DISTINCT history_path,history_id,item FROM telegram_inputs"
+                " WHERE history_id IS NOT NULL AND history_written_at IS NULL",
+            ).fetchall()
+        for path, identity, raw in telegram:
+            item = json.loads(raw)
+            self.write_telegram_history(
+                Path(path), identity, tuple(item["source_message_ids"]), item,
+            )
 
-    def start_request(self, attempt_id: str, source_message_ids: tuple[str, ...]) -> bool:
+    def accept_telegram(self, ids: tuple[str, ...]) -> bool:
+        """登记即将交给秘书的输入，不下载或重放旧更新。"""
+        if not ids or len(set(ids)) != len(ids):
+            return False
+        with self.store._write() as db:
+            if any(db.execute("SELECT 1 FROM telegram_inputs WHERE message_id=?", (mid,)).fetchone()
+                   for mid in ids):
+                return False
+            db.executemany("INSERT INTO telegram_inputs (message_id) VALUES (?)",
+                           [(mid,) for mid in ids])
+        return True
+
+    def unhandled_telegram_ids(self) -> set[str]:
+        """启动时只给这些旧输入留查阅线索，不再把原正文交给模型处理。"""
+        with self.store._database() as db:
+            return {row[0] for row in db.execute(
+                "SELECT t.message_id FROM telegram_inputs t"
+                " WHERE t.history_written_at IS NOT NULL AND NOT EXISTS ("
+                " SELECT 1 FROM request_telegram_inputs i JOIN request_attempts a USING(attempt_id)"
+                " WHERE i.message_id=t.message_id AND a.handled_at IS NOT NULL)",
+            )}
+
+    def write_telegram_history(
+        self, path: Path, identity: str, ids: tuple[str, ...], item: dict,
+    ) -> dict:
+        """先记录待写内容，JSONL 同步后才标记已写入。"""
+        path = path.resolve()
+        stamped = {**item, "message_id": identity, "source_message_ids": list(ids)}
+        stamped.pop("recorded_at", None)
+        raw = json.dumps(stamped, ensure_ascii=False, sort_keys=True)
+        with self.store._write() as db:
+            for mid in ids:
+                row = db.execute(
+                    "SELECT * FROM telegram_inputs WHERE message_id=?", (mid,),
+                ).fetchone()
+                if row is None or (row["history_id"] is not None and (
+                    row["history_id"], row["history_path"], row["item"],
+                ) != (identity, str(path), raw)):
+                    raise TaskStoreError("Telegram 输入与原会话交接不符")
+                db.execute("UPDATE telegram_inputs SET history_id=?, history_path=?, item=?"
+                           " WHERE message_id=?", (identity, str(path), raw, mid))
+        append_durable_item(path, stamped)
+        with self.store._write() as db:
+            db.executemany(
+                "UPDATE telegram_inputs SET history_written_at=COALESCE("
+                " history_written_at,CURRENT_TIMESTAMP) WHERE message_id=?",
+                [(mid,) for mid in ids],
+            )
+        return stamped
+
+    def start_request(
+        self, attempt_id: str, source_message_ids: tuple[str, ...], *, telegram: bool = False,
+    ) -> bool:
         """先写请求意图，只有新意图返回 True，允许调用方首次发请求。"""
         if not attempt_id or not source_message_ids or len(set(source_message_ids)) != len(
             source_message_ids
@@ -184,7 +247,7 @@ class TaskMessages:
                 "SELECT 1 FROM request_attempts WHERE attempt_id=?", (attempt_id,),
             ).fetchone()
             previous = db.execute(
-                "SELECT message_id FROM request_inputs WHERE attempt_id=? ORDER BY position",
+                "SELECT message_id FROM all_request_inputs WHERE attempt_id=? ORDER BY position",
                 (attempt_id,),
             ).fetchall()
             if existing is not None:
@@ -193,12 +256,15 @@ class TaskMessages:
                 return False
             recipients = set()
             for source in source_message_ids:
-                message = _message(db, source)
-                if message["history_written_at"] is None:
+                message = db.execute(
+                    "SELECT *, 'secretary' AS target FROM telegram_inputs WHERE message_id=?",
+                    (source,),
+                ).fetchone() if telegram else _message(db, source)
+                if message is None or message["history_written_at"] is None:
                     raise TaskStoreError("输入尚未写入会话")
                 recipients.add((message["target"], message["history_path"]))
                 blocked = db.execute(
-                    "SELECT 1 FROM request_inputs JOIN request_attempts USING(attempt_id)"
+                    "SELECT 1 FROM all_request_inputs JOIN request_attempts USING(attempt_id)"
                     " WHERE message_id=? AND (status IN ('started','unknown')"
                     " OR handled_at IS NOT NULL OR EXISTS (SELECT 1 FROM task_effects e"
                     " WHERE e.attempt_id=request_attempts.attempt_id AND e.status!='finished'))",
@@ -210,8 +276,9 @@ class TaskMessages:
                 raise TaskStoreError("请求不能混入其他会话的消息")
             db.execute("INSERT INTO request_attempts (attempt_id,status) VALUES (?,'started')",
                        (attempt_id,))
+            table = "request_telegram_inputs" if telegram else "request_inputs"
             db.executemany(
-                "INSERT INTO request_inputs VALUES (?,?,?)",
+                f"INSERT INTO {table} VALUES (?,?,?)",
                 [(attempt_id, source, pos) for pos, source in enumerate(source_message_ids)],
             )
         return True
@@ -238,7 +305,8 @@ class TaskMessages:
                 """
                 SELECT DISTINCT e.params_digest FROM task_effects e
                 WHERE e.call_id=? AND (e.attempt_id=? OR EXISTS (
-                    SELECT 1 FROM request_inputs own JOIN request_inputs other USING(message_id)
+                    SELECT 1 FROM all_request_inputs own
+                    JOIN all_request_inputs other USING(message_id)
                     WHERE own.attempt_id=? AND other.attempt_id=e.attempt_id
                 ))
                 """, (call_id, attempt_id, attempt_id),
@@ -285,7 +353,8 @@ class TaskMessages:
                 ).fetchone():
                     raise TaskStoreError("必要出站意图尚未保存")
             unresolved = db.execute(
-                "SELECT 1 FROM request_inputs own JOIN request_inputs other USING(message_id)"
+                "SELECT 1 FROM all_request_inputs own"
+                " JOIN all_request_inputs other USING(message_id)"
                 " JOIN task_effects e ON e.attempt_id=other.attempt_id"
                 " WHERE own.attempt_id=? AND e.status!='finished'", (attempt_id,),
             ).fetchone()
@@ -313,13 +382,13 @@ class TaskMessages:
             db.execute("BEGIN")
             result = _message(db, message_id)
             attempts = db.execute(
-                "SELECT a.* FROM request_attempts a JOIN request_inputs i USING(attempt_id)"
+                "SELECT a.* FROM request_attempts a JOIN all_request_inputs i USING(attempt_id)"
                 " WHERE i.message_id=? ORDER BY a.rowid", (message_id,),
             ).fetchall()
             result["attempts"] = [
                 {**dict(a), "source_message_ids": [
                     row[0] for row in db.execute(
-                        "SELECT message_id FROM request_inputs"
+                        "SELECT message_id FROM all_request_inputs"
                         " WHERE attempt_id=? ORDER BY position",
                         (a["attempt_id"],),
                     )
@@ -332,3 +401,60 @@ class TaskMessages:
             ]
             result["handled"] = any(a["handled_at"] is not None for a in attempts)
             return result
+
+
+class TurnReceipts:
+    """把一个活动回合的模型和工具边界连到 071 的处理回执。"""
+
+    def __init__(self, messages: TaskMessages, *, telegram: bool = False) -> None:
+        self.messages = messages
+        self.telegram = telegram
+        self.identity = uuid4().hex
+        self.sources: list[str] = []
+        self.attempts: list[str] = []
+        self.active: str | None = None
+        self.effects: dict[str, str] = {}
+        self.result_ref: str | None = None
+        self.completed = False
+
+    def before_request(self) -> None:
+        if not self.sources:
+            return
+        attempt = f"{self.identity}:request:{len(self.attempts)}"
+        if not self.messages.start_request(attempt, tuple(self.sources), telegram=self.telegram):
+            raise TaskStoreError("已发起的请求不能重放")
+        self.active = attempt
+        self.attempts.append(attempt)
+
+    def request_ready(self) -> None:
+        if self.active:
+            self.messages.finish_request(self.active)
+            self.active = None
+
+    def before_effect(self, call_id: str, tool: str, args: str) -> bool:
+        if not self.attempts:
+            return True
+        digest = self.messages.store._digest(tool, args)
+        effect = self.messages.begin_effect(self.attempts[-1], call_id, digest)
+        if effect is None:
+            return False
+        self.effects[call_id] = effect
+        return True
+
+    def effect_saved(self, call_id: str, item: dict) -> None:
+        effect = self.effects.pop(call_id, None)
+        if effect is not None:
+            self.messages.finish_effect(effect, item["message_id"])
+
+    def finish(self, *, status: str, handle: bool = True) -> None:
+        if self.active:
+            self.messages.finish_request(self.active, status=status)
+            self.active = None
+        self.completed = status == "finished"
+        if handle:
+            self.mark_handled()
+
+    def mark_handled(self) -> None:
+        if self.completed and self.result_ref and not self.effects:
+            for attempt in self.attempts:
+                self.messages.mark_handled(attempt, self.result_ref)

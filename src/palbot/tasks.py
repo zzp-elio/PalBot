@@ -1,14 +1,18 @@
 """秘书任务工具的输入校验与任务账本协调。"""
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from palbot.input import QuestionReply
 from palbot.task_artifacts import TaskArtifacts
-from palbot.task_messages import TaskMessages
-from palbot.task_outbox import TaskOutbox
+from palbot.task_messages import TaskMessages, insert_message
+from palbot.task_outbox import OutboxPart, TaskOutbox
 from palbot.task_store import TaskStore, TaskStoreError
 from palbot.worker_approvals import WorkerApprovals
+
+if TYPE_CHECKING:
+    from palbot.task_notifications import TaskDispatch
 
 NOT_SCHEDULED = "已登记，本阶段尚未接通后台执行。"
 
@@ -21,10 +25,11 @@ class TaskCoordinator:
         self.artifacts = TaskArtifacts(store, artifact_root)
         self.outbox = TaskOutbox(store)
         self.approvals = WorkerApprovals(store, self.generation)
+        self.dispatch: TaskDispatch | None = None
 
     def delegate_task(
         self, *, session_path: Path | None, call_id: str, workspace: Path,
-        title: str, goal: str, repo_path: str | None = None,
+        title: str, goal: str, repo_path: str | None = None, attachments: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """为秘书登记一件新任务，保留固定负责人。"""
         if session_path is None or not call_id:
@@ -43,9 +48,13 @@ class TaskCoordinator:
                 raise TaskStoreError("无法解析 repo_path") from exc
         receipt = self.store.register_task(
             scope=str(session_path.resolve()), intent_id=call_id, generation=self.generation,
-            title=title.strip(), goal=goal.strip(), repo_path=repo,
+            title=title.strip(), goal=goal.strip(), repo_path=repo, attachment_refs=attachments,
+            record_initial=self.dispatch is not None,
         )
-        return {**receipt, "scheduler_ready": False, "message": NOT_SCHEDULED}
+        if self.dispatch is not None:
+            self.dispatch.wake.set()
+        return {**receipt, "scheduler_ready": self.dispatch is not None,
+                "message": "已受理，请查询实际执行状态。" if self.dispatch else NOT_SCHEDULED}
 
     def list_tasks(self, query: str = "", offset: int = 0) -> dict[str, Any]:
         """搜索已有任务，空查询列出最近登记的任务。"""
@@ -53,7 +62,8 @@ class TaskCoordinator:
             raise TaskStoreError("query 必须是文字")
         if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
             raise TaskStoreError("offset 必须是有效的非负整数")
-        return {**self.store.list_tasks(query.strip(), offset=offset), "scheduler_ready": False}
+        return {**self.store.list_tasks(query.strip(), offset=offset),
+                "scheduler_ready": self.dispatch is not None}
 
     def get_task(self, task_id: str) -> dict[str, Any]:
         """按任务 ID 查原目标、负责人和执行记录。"""
@@ -63,7 +73,7 @@ class TaskCoordinator:
         if record is None:
             raise TaskStoreError("找不到该任务")
         detail = {
-            **record, "scheduler_ready": False,
+            **record, "scheduler_ready": self.dispatch is not None,
             "deliveries": self.artifacts.deliveries(record["task_id"]),
             "last_checkpoint": self.artifacts.latest_checkpoint(record["task_id"]),
         }
@@ -71,4 +81,161 @@ class TaskCoordinator:
         if unconfirmed:
             detail["unconfirmed_artifacts"] = unconfirmed
             detail["unconfirmed_artifacts_message"] = "找到已登记产物，交付尚未确认。"
+        if self.dispatch is not None:
+            detail["progress"] = self.dispatch.progress(record)
+            with self.store._database() as db:
+                question = db.execute(
+                    "SELECT report_id AS question_id,text FROM task_reports"
+                    " WHERE task_id=? AND run_id=? AND kind='question' AND settled_at IS NOT NULL",
+                    (record["task_id"], record["run_id"]),
+                ).fetchone()
+                detail["question"] = dict(question) if question else None
+                detail["notifications"] = [dict(row) for row in db.execute(
+                    "SELECT m.event_id,p.part,p.status FROM task_outbox_parts p"
+                    " JOIN task_outbox o USING(outbox_id) JOIN task_messages m"
+                    " ON m.message_id=o.source_message_id WHERE m.task_id=?"
+                    " ORDER BY o.rowid DESC,p.part LIMIT 20", (record["task_id"],),
+                )]
         return detail
+
+    def control_task(
+        self, task_id: str, action: str, *, intent_id: str, message: str = "",
+        attachments: tuple[str, ...] = (), question_id: str | None = None,
+    ) -> dict[str, Any]:
+        """同事务处理材料和明确的任务意图。"""
+        if action not in ("message", "continue", "pause", "close", "answer"):
+            raise TaskStoreError("无效的任务操作")
+        if not isinstance(message, str) or not intent_id or (
+            action in ("message", "answer") and not (message.strip() or attachments)
+        ) or (question_id is not None and action != "answer"):
+            raise TaskStoreError("缺少消息或可信意图标识")
+        if action == "continue" and self.dispatch is not None:
+            self.dispatch.reconcile_task(task_id)
+        digest = self.store._digest(action, task_id, message, question_id, *attachments)
+        with self.store._write() as db:
+            if previous := self.store._replay(db, "task-control", intent_id, digest):
+                return self.store._receipt(db, previous)
+            latest = db.execute(
+                "SELECT r.*,t.status AS task_status FROM runs r JOIN tasks t USING(task_id)"
+                " WHERE task_id=? ORDER BY r.rowid DESC LIMIT 1", (task_id,),
+            ).fetchone()
+            if latest is None:
+                raise TaskStoreError("找不到该任务")
+            run_id = latest["run_id"]
+            stopping = action in ("pause", "close")
+            active = latest["status"] in ("starting", "running")
+            revision = None
+            if message and action != "answer":
+                revision = db.execute(
+                    "SELECT MAX(revision)+1 FROM task_requirements WHERE task_id=?", (task_id,),
+                ).fetchone()[0]
+                db.execute("INSERT INTO task_requirements VALUES (?,?,?)",
+                           (task_id, revision, message))
+            if action == "answer":
+                report = db.execute(
+                    "SELECT run_id FROM task_reports WHERE report_id=? AND task_id=?"
+                    " AND kind='question' AND settled_at IS NOT NULL", (question_id, task_id),
+                ).fetchone()
+                if report is None:
+                    raise TaskStoreError("答复必须定位原问题")
+                if latest["task_status"] == "needs_input" and report[0] == run_id:
+                    db.execute("UPDATE tasks SET status='open' WHERE task_id=?", (task_id,))
+                    run_id = self.store._continue_run(db, task_id, self.generation)
+            elif action == "continue" and not active:
+                run_id = self.store._continue_run(db, task_id, self.generation)
+            elif stopping:
+                db.execute("UPDATE tasks SET status=? WHERE task_id=?",
+                           ("paused" if action == "pause" else "closed", task_id))
+                if latest["status"] == "queued":
+                    db.execute(
+                        "UPDATE runs SET status='ended',outcome='stopped_before_start',"
+                        " ended_at=CURRENT_TIMESTAMP WHERE run_id=?", (run_id,),
+                    )
+            if message or attachments or (stopping and active) or action == "continue":
+                kind = "answer" if action == "answer" else "requirement"
+                text = message
+                if action == "continue" and not text:
+                    text = "请继续处理原任务。"
+                if stopping and active:
+                    kind = "stop"
+                    text = "请停下新工作、清理所属作业、保存进度并报告 stopped。\n" + message
+                insert_message(
+                    db, task_id, f"task-control:{intent_id}", target="worker", source="secretary",
+                    kind=kind, text=text, attachment_refs=attachments,
+                    run_id=run_id if kind == "stop" else None, question_id=question_id,
+                    requirement_revision=revision,
+                )
+            db.execute("INSERT INTO task_intents VALUES (?,?,?,?)",
+                       ("task-control", intent_id, digest, run_id))
+            receipt = self.store._receipt(db, run_id)
+        if self.dispatch is not None:
+            if stopping and active:
+                self.dispatch.supervisor.signal_pause(run_id)
+            self.dispatch.wake.set()
+        return receipt
+
+    def question_for_reply(self, owner: int, message_id: int) -> tuple[str, str] | None:
+        """原消息回执与已结算的普通问题绑定。"""
+        with self.store._database() as db:
+            row = db.execute(
+                "SELECT m.task_id,m.question_id FROM task_outbox_parts p"
+                " JOIN task_outbox o USING(outbox_id)"
+                " JOIN task_messages m ON m.message_id=o.source_message_id"
+                " WHERE p.status='sent' AND p.kind='text' AND p.receipt=?"
+                " AND m.kind='question'", (f"tg:{owner}:{message_id}",),
+            ).fetchone()
+            return tuple(row) if row else None
+
+    def run_live_tool(
+        self, name: str, args: dict, *, intent_id: str, attachments: tuple[str, ...],
+        question_replies: tuple[QuestionReply, ...] = (),
+    ) -> dict:
+        """模型只能从当前输入选择附件，不能提供任意文件路径。"""
+        if self.dispatch is None:
+            raise TaskStoreError("任务执行入口未启用")
+        if name == "get_worker_progress":
+            return self.get_task(**args)
+        if name == "send_task_delivery":
+            if set(args) != {"task_id", "delivery_id", "artifact_id"}:
+                raise TaskStoreError("发送固定成果需要任务、交付和成果 ID")
+            self.artifacts.resolve_delivery_artifact(**args)
+            outbox_id = self.outbox.enqueue(
+                f"task-file:{intent_id}", (OutboxPart("file", args),),
+            )
+            return {"outbox_id": outbox_id, "message": "已安排发送固定成果，等待 Telegram 回执。"}
+        params = dict(args)
+        refs = self.select_attachments(params.pop("attachment_indices", None), attachments)
+        if set(params) - {
+            "task_id", "action", "message", "question_id",
+        }:
+            raise TaskStoreError("无效的任务参数或重复附件")
+        if name == "send_worker_message":
+            params["action"] = "message"
+        action = params.get("action")
+        if action in ("pause", "close"):
+            # 引用可以帮助定位任务，停手请求无需作为原问题的答复登记。
+            params.pop("question_id", None)
+        if action == "answer" and question_replies:
+            matched = {reply.question_id for reply in question_replies
+                       if reply.task_id == params.get("task_id")}
+            if not matched:
+                raise TaskStoreError("答复任务与当前 Telegram 引用不符")
+            if params.get("question_id") is None and len(matched) == 1:
+                params["question_id"] = next(iter(matched))
+            elif params.get("question_id") not in matched:
+                raise TaskStoreError("请使用当前 Telegram 引用的原问题 ID")
+        return self.control_task(
+            **params, intent_id=intent_id, attachments=refs,
+        )
+
+    @staticmethod
+    def select_attachments(
+        indices: list[int] | None, attachments: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        if indices is None:
+            return attachments
+        if not isinstance(indices, list) or any(
+            type(index) is not int or not 1 <= index <= len(attachments) for index in indices
+        ) or len(set(indices)) != len(indices):
+            raise TaskStoreError("附件编号须唯一且指向当前输入")
+        return tuple(attachments[i-1] for i in sorted(indices))

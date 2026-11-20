@@ -1174,6 +1174,30 @@ SECRETARY_TASK_TOOLS = (
     _tool("get_task", "查询已有任务、原负责人及这班的登记状态。", {"task_id": "任务 ID"}),
 )
 SECRETARY_TASK_TOOL_NAMES = frozenset(tool["name"] for tool in SECRETARY_TASK_TOOLS)
+LIVE_TASK_TOOLS = (
+    _tool("delegate_task", "登记新长任务并排队，握手后才能说正在做。", {
+        "title": "简短任务标题", "goal": "完整目标与首条要求",
+    }, optional={
+        "repo_path": {"type": "string", "description": "仅修改已有项目时提供目录"},
+        "attachment_indices": {"type": "array", "items": {"type": "integer"}},
+    }),
+    *SECRETARY_TASK_TOOLS[1:],
+    _tool("get_worker_progress", "读取本班现场和上次检查点。", {"task_id": "任务 ID"}),
+    _tool("send_worker_message", "保存要求，不因空闲留言而开工。",
+          {"task_id": "任务 ID", "message": "这次补充"}, optional={
+              "attachment_indices": {"type": "array", "items": {"type": "integer"}},
+          }),
+    _tool("control_task", "继续、协作暂停、收起或回答原问题。", {
+        "task_id": "任务 ID", "action": "continue、pause、close 或 answer",
+    }, optional={
+        "message": {"type": "string"}, "question_id": {"type": "string"},
+        "attachment_indices": {"type": "array", "items": {"type": "integer"}},
+    }),
+    _tool("send_task_delivery", "安排发送已交付的固定版本成果。", {
+        "task_id": "任务 ID", "delivery_id": "固定交付 ID", "artifact_id": "该版成果 ID",
+    }),
+)
+LIVE_TASK_TOOL_NAMES = frozenset(tool["name"] for tool in LIVE_TASK_TOOLS)
 
 
 TOOLS = [

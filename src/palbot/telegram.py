@@ -31,13 +31,17 @@ from telegram.error import (
     Forbidden,
     InvalidToken,
     NetworkError,
+    RetryAfter,
     TelegramError,
     TimedOut,
 )
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
+from palbot.input import QuestionReply
 from palbot.logs import event
 from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView
+from palbot.task_outbox import OutboxPart, SendResult
+from palbot.task_store import TaskStoreError
 from palbot.telegram_format import MESSAGE_LIMIT, format_short_message
 from palbot.telegram_media import MediaRejected, receive_attachments
 from palbot.tools import (
@@ -47,6 +51,7 @@ from palbot.tools import (
     UserFile,
     approval_session_description,
     redact_shell_output,
+    safe_path,
     wait_for_message_delivery,
 )
 from palbot.turn_control import TurnControl
@@ -71,6 +76,13 @@ _COMMANDS = (
     ("cancel", "取消当前回合"),
     ("start", "了解这个入口"),
     ("help", "查看可用命令"),
+)
+_TASK_COMMANDS = (
+    ("tasks", "列出后台任务"),
+    ("task", "查看任务，参数为任务 ID"),
+    ("task_stop", "强停，参数为任务 ID 和当前班 ID"),
+    ("task_approve", "批准一次，参数为任务 ID 和请求 ID"),
+    ("task_reject", "拒绝审批，参数为任务 ID 和请求 ID"),
 )
 _HELP = "这里连接的是和终端里同一个 PalBot。可以发送文字、图片、语音或音频。\n\n" + "\n".join(
     f"/{name} · {description}" for name, description in _COMMANDS
@@ -252,6 +264,8 @@ class TelegramEntrance:
                 bootstrap_retries=0, error_callback=self._on_poll_error,
             )
             self._track(self._register_commands(app))
+            if self.runtime.task_dispatch is not None:
+                self._track(self._task_delivery_loop())
             await asyncio.Future()
         finally:
             self._end_turn()
@@ -273,7 +287,8 @@ class TelegramEntrance:
 
     async def _register_commands(self, app: Application) -> None:
         try:
-            await app.bot.set_my_commands([BotCommand(*entry) for entry in _COMMANDS])
+            commands = _COMMANDS + (_TASK_COMMANDS if self.runtime.task_dispatch else ())
+            await app.bot.set_my_commands([BotCommand(*entry) for entry in commands])
         except Exception as exc:
             logger.warning("Telegram 命令菜单登记失败（%s）。", _failure_reason(exc))
 
@@ -302,7 +317,7 @@ class TelegramEntrance:
         if text and self._handle_command(text):
             return
         if text and self._receiver is None:
-            self._submit(text)
+            self._submit(text, messages=[message])
         elif text or message.media_group_id or any((
             message.photo, message.voice, message.audio, message.document,
             message.video, message.video_note, message.animation,
@@ -311,9 +326,12 @@ class TelegramEntrance:
 
     def _handle_command(self, text: str) -> bool:
         command = text.split(maxsplit=1)[0].partition("@")[0]
+        if self.runtime.task_dispatch is not None and self._task_command(command, text.split()[1:]):
+            return True
         if command in ("/start", "/help"):
             self.runtime.mark_spoke(self.view)
-            self.post(_HELP)
+            extra = "\n".join(f"/{name} · {text}" for name, text in _TASK_COMMANDS)
+            self.post(_HELP + ("\n" + extra if self.runtime.task_dispatch else ""))
         elif text in ("/exit", "/quit"):
             self.runtime.mark_spoke(self.view)
             self.post("请在运行 PalBot 的终端里退出。")
@@ -333,8 +351,72 @@ class TelegramEntrance:
             return False
         return True
 
-    def _submit(self, text: str, attachments: list[Path] | None = None) -> None:
+    def _task_command(self, command: str, args: list[str]) -> bool:
+        dispatch = self.runtime.task_dispatch
+        if command[1:] not in dict(_TASK_COMMANDS):
+            return False
+        tasks = dispatch.tasks
+        try:
+            if command == "/tasks" and not args:
+                rows = tasks.list_tasks()["tasks"]
+                notice = "\n".join(f"{r['title']} · {r['execution']} · {r['task_id']}"
+                                   for r in rows) or "没有后台任务。"
+            elif command == "/task" and len(args) == 1:
+                task = tasks.get_task(args[0])
+                progress = task["progress"]
+                checkpoint = task["last_checkpoint"]
+                stage = {
+                    "queued": "排队中", "starting": "等握手", "request": "等待模型",
+                    "tool": "正在执行工具", "waiting_jobs": "等待所属作业",
+                    "unconfirmed": "停写待核对", "ended": "这班已结束",
+                }.get(progress["stage"], progress["stage"])
+                if progress.get("awaiting_answer"):
+                    stage = "这班已结束，等你答复"
+                if progress.get("stop_requested"):
+                    stage += "，正在协作收尾"
+                notice = (
+                    f"{task['title']} · {task['status']} · {stage}\n"
+                    f"班次 {task['run_id']}\n{progress.get('label') or ''}\n"
+                    f"上次检查点 {checkpoint['text'] if checkpoint else '尚无'}"
+                )
+            elif command == "/task_stop" and len(args) == 2:
+                notice = (
+                    "已请求强停，等待停写核对。" if dispatch.force_stop(*args)
+                    else "该班已经结束或与当前班不符。"
+                )
+            elif command in ("/task_approve", "/task_reject") and len(args) == 2:
+                approval = tasks.approvals.get(*args)
+                if tasks.approvals.approval_for_display(*args) is None:
+                    notice = "该审批已失效或当前无需批准。"
+                else:
+                    choice = "once" if command == "/task_approve" else "reject"
+                    tasks.approvals.decide(*args, choice)
+                    dispatch.wake.set()
+                    notice = f"已记录对 {approval['tool']} 的决定。"
+            else:
+                notice = "参数不完整。请用 /tasks 查任务 ID，用 /task 查班次 ID。"
+        except TaskStoreError as exc:
+            notice = str(exc)
+        self.post(notice)
+        return True
+
+    def _submit(
+        self, text: str, attachments: list[Path] | None = None,
+        *, messages: list[Message] | None = None,
+    ) -> None:
         if self._closing.is_set():
+            return
+        dispatch = self.runtime.task_dispatch
+        if dispatch is not None and messages:
+            ids = tuple(f"tg:{self.config.owner_id}:{msg.message_id}" for msg in messages)
+            origin = next((msg.reply_to_message for msg in messages if msg.reply_to_message), None)
+            question = dispatch.tasks.question_for_reply(
+                self.config.owner_id, origin.message_id,
+            ) if origin else None
+            reply = QuestionReply(*question, text) if question else None
+            self.runtime.submit(
+                text, self.view, attachments, source_ids=ids, question_reply=reply,
+            )
             return
         if attachments:
             self.runtime.submit(text, self.view, attachments)
@@ -370,7 +452,7 @@ class TelegramEntrance:
                 self._incoming.popleft()
                 messages = sorted(batch.messages, key=lambda message: message.message_id)
                 if messages[0].text:
-                    self._submit(messages[0].text.strip())
+                    self._submit(messages[0].text.strip(), messages=messages)
                 else:
                     await self._receive_media(messages)
         finally:
@@ -394,7 +476,72 @@ class TelegramEntrance:
         else:
             caption = "\n".join(message.caption.strip() for message in messages
                                 if message.caption and message.caption.strip())
-            self._submit(caption, attachments)
+            self._submit(caption, attachments, messages=messages)
+
+    async def _task_delivery_loop(self) -> None:
+        while not self._closing.is_set():
+            try:
+                self.runtime.wake_task_notifications()
+                await self._deliver_task_outbox_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._error("后台任务交接暂缓", exc)
+            await asyncio.sleep(0.25)
+
+    async def _deliver_task_outbox_once(self) -> None:
+        dispatch = self.runtime.task_dispatch
+        if dispatch is None or self._app is None or self._closing.is_set():
+            return
+        outbox = dispatch.tasks.outbox
+        for outbox_id in outbox.ready(now=time.time()):
+            part = outbox.claim_outbox(outbox_id, now=time.time())
+            if part is None:
+                continue
+            try:
+                item = OutboxPart(part["kind"], part["payload"])
+                result = await self._send_task_part(item)
+            except asyncio.CancelledError:
+                outbox.complete_outbox(outbox_id, part["part"], part["claim_id"],
+                                       SendResult("unknown", "关闭中，结果待核对"))
+                raise
+            outbox.complete_outbox(outbox_id, part["part"], part["claim_id"], result)
+
+    async def _send_task_part(self, part: OutboxPart) -> SendResult:
+        if self._app is None or self._closing.is_set():
+            return SendResult("definite_failure", "入口未开始发送", time.time() + 3)
+        try:
+            file = None
+            tasks = self.runtime.task_dispatch.tasks
+            if request_id := part.payload.get("request_id"):
+                active = tasks.approvals.approval_for_display(
+                    part.payload["approval_task"], request_id,
+                )
+                if active is None:
+                    return SendResult("definite_failure", "审批已失效")
+            if part.kind == "file":
+                resolved = tasks.artifacts.resolve_delivery_artifact(**part.payload)
+                # 沿用 send_user_file 的路径权限，验证固定交付解析出的路径。
+                file = UserFile(await asyncio.to_thread(safe_path, str(resolved)), "", True)
+            async with self._sending:
+                bot = self._app.bot
+                if file:
+                    response = await self._upload_user_file(bot, file, None)
+                else:
+                    response = await bot.send_message(
+                        chat_id=self.config.owner_id, text=self._redact(part.payload["text"]),
+                        link_preview_options=_NO_PREVIEW,
+                    )
+            return SendResult("sent", f"tg:{self.config.owner_id}:{response.message_id}")
+        except RetryAfter as exc:
+            wait = exc.retry_after
+            seconds = wait.total_seconds() if hasattr(wait, "total_seconds") else float(wait)
+            return SendResult("definite_failure", "Telegram 限流", time.time() + seconds)
+        except (BadRequest, Forbidden, InvalidToken, TaskStoreError, PermissionError,
+                FileDeliveryError) as exc:
+            return SendResult("definite_failure", f"未发送：{type(exc).__name__}")
+        except Exception:
+            return SendResult("unknown", "Telegram 未返回可验证的送达回执")
 
     def post(self, text: str) -> None:
         """在 Telegram loop 排队发送一段明文，保留已落盘的记录。"""

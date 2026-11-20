@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 # 若发给 API，OpenAI 网关会报 400 Extra inputs are not permitted。
 LOCAL_KEYS: tuple[str, ...] = (
     "interrupted", "input_source", "recorded_at", "message_id", "source_message_ids",
+    "question_replies",
 )
 
 

@@ -6,6 +6,8 @@
 
 ## 当前焦点
 
+- [task-074](docs/tasks/task-074.md) `done`。单Worker Telegram闭环及两处返修经Mika独立复审通过：暂停后继续实际同人再交付，原生引用先交秘书判断。隔离全量841项（837仓内+4项073独立回归）、新增074独立夹具3项、仓内专项17项及静态检查通过。真实模型/TG未实测；保留070偶发TUI竞态未归因限制。按t1095仅本地提交、不推送，未实施075。
+
 - [task-073](docs/tasks/task-073.md) `done`。内部单班Worker、受管Shell和报告恢复经Mika独立复审通过：启动/停服竞态与父端成果保护两处修复已实测。专项4项、全量824项（820仓内用例+4临时夹具）、ruff/任务检查通过。按t1095仅本地提交、不推送；生产派工及074尚未实施，保留070的TUI偶发退出竞态未归因记录，不称每次全量稳定。
 
 - [task-072](docs/tasks/task-072.md) `done`。Worker 默认 Turbo、不加沙箱；受控工具、最小环境及单次审批接口经 Mika 独立审查通过。本轮隔离全量 791 项通过，加强子进程隔离后含 8 项临时夹具的 799 项通过，补充后台 Shell 交接后专项 9 项通过；ruff/任务检查通过。生产 Worker/审批路由未接入，073未实施；070 的 TUI 偶发退出竞态仍未归因，不称每次全量稳定。按 t1095 仅本地提交、不推送。
@@ -94,6 +96,7 @@
 - [task-071](docs/tasks/task-071.md) | done | 可靠任务交接与版本化成果存储
 - [task-072](docs/tasks/task-072.md) | done | Worker受控工具与任务权限边界
 - [task-073](docs/tasks/task-073.md) | done | 单班Worker受控执行与Shell归属
+- [task-074](docs/tasks/task-074.md) | done | Telegram秘书与单Worker正常派工闭环
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）

@@ -10,9 +10,9 @@ from threading import Lock
 from typing import Any
 from uuid import uuid4
 
-from palbot.task_schema import APPROVAL_SCHEMA, HANDOFF_SCHEMA, WORKER_SCHEMA
+from palbot.task_schema import APPROVAL_SCHEMA, HANDOFF_SCHEMA, TELEGRAM_TURN_SCHEMA, WORKER_SCHEMA
 
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 _PAGE_SIZE = 20
 _SCHEMA = """
 CREATE TABLE tasks (
@@ -77,7 +77,7 @@ class TaskStore:
         db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._database() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, _SCHEMA_VERSION):
+            if version not in (0, 1, 2, 3, 4, _SCHEMA_VERSION):
                 raise TaskStoreError(f"不支持的任务账本版本：{version}")
             if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                 raise TaskStoreError("任务账本无法启用 WAL")
@@ -89,7 +89,8 @@ class TaskStore:
                 schema = (_SCHEMA if version == 0 else "")
                 schema += HANDOFF_SCHEMA if version < 2 else ""
                 schema += APPROVAL_SCHEMA if version < 3 else ""
-                schema += WORKER_SCHEMA
+                schema += WORKER_SCHEMA if version < 4 else ""
+                schema += TELEGRAM_TURN_SCHEMA
                 with db:
                     db.executescript(
                         f"BEGIN IMMEDIATE; {schema} PRAGMA user_version={_SCHEMA_VERSION};"
@@ -100,7 +101,7 @@ class TaskStore:
                 "request_attempts", "request_inputs", "task_effects",
                 "task_artifacts", "task_reports", "task_deliveries", "task_outbox",
                 "task_outbox_parts", "worker_approvals", "worker_executions", "worker_jobs",
-                "worker_report_calls",
+                "worker_report_calls", "telegram_inputs", "all_request_inputs",
             ):
                 db.execute(f"SELECT 1 FROM {table} LIMIT 0")
 
@@ -167,10 +168,13 @@ class TaskStore:
 
     def register_task(
         self, *, scope: str, intent_id: str, generation: str, title: str, goal: str,
-        repo_path: Path | None = None,
+        repo_path: Path | None = None, attachment_refs: tuple[str, ...] = (),
+        record_initial: bool = False,
     ) -> dict[str, Any]:
         """原子登记目标、固定负责人和首班，并按调用身份去重。"""
-        digest = self._digest("delegate", title, goal, str(repo_path) if repo_path else None)
+        digest = self._digest(
+            "delegate", title, goal, str(repo_path) if repo_path else None, *attachment_refs,
+        )
         canonical_repo = None
         if repo_path is not None:
             # 路径解析可能访问慢文件系统，在事务之外完成。
@@ -196,6 +200,14 @@ class TaskStore:
             run_id = self._insert_run(db, task_id, generation, "delegate")
             db.execute("INSERT INTO task_intents VALUES (?, ?, ?, ?)",
                        (scope, intent_id, digest, run_id))
+            if attachment_refs or record_initial:
+                from palbot.task_messages import insert_message
+
+                insert_message(
+                    db, task_id, f"{run_id}:initial-material", target="worker", source="secretary",
+                    kind="requirement", text=goal, attachment_refs=attachment_refs,
+                    requirement_revision=1,
+                )
             return self._receipt(db, run_id)
 
     def queue_continue(
@@ -208,40 +220,48 @@ class TaskStore:
         with self._write() as db:
             if previous := self._replay(db, scope, intent_id, digest):
                 return self._receipt(db, previous)
-            task = db.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-            if task is None:
-                raise TaskStoreError("找不到该任务")
-            if task["status"] == "needs_input":
-                raise TaskStoreError("任务在等待原问题的答复")
-            current = db.execute(
-                "SELECT run_id, status, generation, started_at FROM runs"
-                " WHERE task_id=? AND status != 'ended'", (task_id,),
-            ).fetchone()
-            if current is not None and (
-                current["status"] != "queued"
-                or not current["generation"]
-                or current["started_at"] is not None
-            ):
-                raise TaskStoreError("上一班尚未确认停止，不能安排新一班")
-            if current is not None and current["generation"] == generation:
-                run_id = current["run_id"]
-            else:
-                if current is not None:
-                    db.execute(
-                        "UPDATE runs SET status='ended', outcome='superseded_before_start',"
-                        " ended_at=CURRENT_TIMESTAMP WHERE run_id=?", (current["run_id"],),
-                    )
-                run_id = self._insert_run(db, task_id, generation, "continue")
+            run_id = self._continue_run(db, task_id, generation)
             if message:
                 db.execute(
                     "INSERT INTO task_requirements (task_id, revision, text)"
                     " SELECT ?, MAX(revision)+1, ? FROM task_requirements WHERE task_id=?",
                     (task_id, message, task_id),
                 )
-            db.execute("UPDATE tasks SET status='open' WHERE task_id=?", (task_id,))
             db.execute("INSERT INTO task_intents VALUES (?, ?, ?, ?)",
                        (scope, intent_id, digest, run_id))
             return self._receipt(db, run_id)
+
+    def _continue_run(
+        self, db: sqlite3.Connection, task_id: str, generation: str,
+    ) -> str:
+        """在同一写事务中重用未启动班或创建后继班。"""
+        task = db.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if task is None:
+            raise TaskStoreError("找不到该任务")
+        if task["status"] == "needs_input":
+            raise TaskStoreError("任务在等待原问题的答复")
+        current = db.execute(
+            "SELECT run_id, status, generation, started_at FROM runs"
+            " WHERE task_id=? AND status != 'ended'", (task_id,),
+        ).fetchone()
+        if current is not None and (
+            current["status"] != "queued"
+            or not current["generation"]
+            or current["started_at"] is not None
+        ):
+            raise TaskStoreError("上一班尚未确认停止，不能安排新一班")
+        if current is not None and current["generation"] == generation:
+            run_id = current["run_id"]
+        else:
+            if current is not None:
+                db.execute(
+                    "UPDATE runs SET status='ended', outcome='superseded_before_start',"
+                    " ended_at=CURRENT_TIMESTAMP WHERE run_id=?", (current["run_id"],),
+                )
+            run_id = self._insert_run(db, task_id, generation, "continue")
+        # 调度同时检查班次和任务，继续应在同一个事务里恢复可调度状态。
+        db.execute("UPDATE tasks SET status='open' WHERE task_id=?", (task_id,))
+        return run_id
 
     def list_tasks(self, query: str, *, offset: int = 0) -> dict[str, Any]:
         """按字面搜索任务，按最近登记的顺序逐页返回简要信息。"""

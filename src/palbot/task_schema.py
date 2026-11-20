@@ -154,3 +154,22 @@ CREATE TABLE worker_report_calls (
     payload TEXT NOT NULL
 );
 """
+
+TELEGRAM_TURN_SCHEMA = """
+CREATE TABLE telegram_inputs (
+    message_id TEXT PRIMARY KEY NOT NULL,
+    history_id TEXT,
+    history_path TEXT,
+    item TEXT,
+    history_written_at TEXT
+);
+CREATE TABLE request_telegram_inputs (
+    attempt_id TEXT NOT NULL REFERENCES request_attempts(attempt_id),
+    message_id TEXT NOT NULL REFERENCES telegram_inputs(message_id),
+    position INTEGER NOT NULL,
+    PRIMARY KEY (attempt_id, position),
+    UNIQUE (attempt_id, message_id)
+);
+CREATE VIEW all_request_inputs AS
+    SELECT * FROM request_inputs UNION ALL SELECT * FROM request_telegram_inputs;
+"""

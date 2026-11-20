@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import logging
+import os
 import queue
 import threading
 from collections.abc import Callable, Iterator
@@ -17,14 +18,16 @@ from openai import OpenAI
 
 from palbot.agent import RequestHistory, StreamIncompleteError, agent_loop
 from palbot.config import load_config, load_environment
-from palbot.input import QueuedInput, merge_queued_inputs
+from palbot.input import QuestionReply, QueuedInput, merge_queued_inputs
 from palbot.jobs import ShellJobs, TaskInbox, TaskNotification
 from palbot.logs import app_logging, event, setup_logging
 from palbot.media import DEFAULT_MEDIA_DIR, create_multimodal_message
 from palbot.output import clean_tool_results, prepare_tmp_dir
-from palbot.session import append_items, load_history
+from palbot.session import append_durable_item, append_items, load_history
 from palbot.skills import prepare_skills
 from palbot.stt import Transcriber, prepare_transcriber
+from palbot.task_messages import TurnReceipts
+from palbot.task_notifications import TaskDispatch, TaskNotifications
 from palbot.task_store import TaskStore
 from palbot.tasks import TaskCoordinator
 from palbot.tavily_search import make_tavily_search
@@ -95,6 +98,7 @@ class Runtime:
         fetch: WebFetch | None = None,
         tasks: TaskCoordinator | None = None,
         workers: WorkerSupervisor | None = None,
+        task_dispatch: TaskDispatch | None = None,
     ) -> None:
         self.client = client
         self.model = model
@@ -108,6 +112,13 @@ class Runtime:
         self.fetch = fetch
         self.tasks = tasks
         self.workers = workers
+        self.task_dispatch = task_dispatch
+        self.task_notifications = (
+            TaskNotifications(task_dispatch.tasks, session_path) if task_dispatch else None
+        )
+        self._turn_receipts: TurnReceipts | None = None
+        self._turn_item_index = 0
+        self._task_attachments: list[str] = []
         digest = hashlib.sha256(str(session_path).encode("utf-8")).hexdigest()
         self.cache_key = cache_key or f"palbot-{digest[:12]}"
         self.request_history = RequestHistory()
@@ -132,6 +143,9 @@ class Runtime:
         self._latest_view = view
         set_approval_handler(self._approve)
         self._thread.start()
+        if self.task_dispatch is not None:
+            self.task_dispatch.start()
+            self._wake.set()
 
     def finish_then(self, callback: Callable[[], None]) -> None:
         """完成当前回合后通知本地入口退出，停止接受后续输入。"""
@@ -149,6 +163,8 @@ class Runtime:
         """立即停收并请求中断，供界面退出时调用。"""
         if self.workers is not None:
             self.workers.request_shutdown()
+        if self.task_dispatch is not None:
+            self.task_dispatch.stop()
         with self._lock:
             self._closed = True
             self._wake.set()
@@ -170,6 +186,8 @@ class Runtime:
                 set_approval_handler(None)
         if self.workers is not None:
             self.workers.close()
+        if self.task_dispatch is not None:
+            self.task_dispatch.close()
 
     @property
     def busy(self) -> bool:
@@ -186,17 +204,37 @@ class Runtime:
         with self._snapshot_lock:
             return self.history[:self._saved_count]
 
-    def submit(self, text: str, view: TurnView, attachments: list[Path] | None = None) -> bool:
+    def submit(
+        self, text: str, view: TurnView, attachments: list[Path] | None = None,
+        *, source_ids: tuple[str, ...] = (), question_reply: QuestionReply | None = None,
+    ) -> bool:
         """提交用户输入，返回它是否在忙碌时作为插话排队。"""
         with self._lock:
             if self._closed or self._after_turn is not None:
                 return False
+            if self.task_dispatch is not None and source_ids:
+                if not self.task_dispatch.tasks.messages.accept_telegram(source_ids):
+                    return False
             queued = self._control is not None or not self._input.empty()
             self._latest_view = view
             self._inbox.user_spoke()
-            self._input.put((QueuedInput(text.strip(), attachments or []), view))
+            if self.task_notifications is not None:
+                self.task_notifications.user_spoke.set()
+            item = QueuedInput(text.strip(), attachments or [], list(source_ids),
+                               [question_reply] if question_reply else [])
+            self._input.put((item, view))
             self._wake.set()
             return queued
+
+    def wake_task_notifications(self) -> None:
+        if self.task_notifications is not None and not self._closed:
+            self._wake.set()
+
+    @property
+    def task_handlers_stopped(self) -> bool:
+        return self.task_dispatch is None or (
+            self.task_dispatch.finished and not self._thread.is_alive()
+        )
 
     def cancel(self) -> bool:
         """请求中止当前回合，保留队列中的插话。"""
@@ -291,7 +329,11 @@ class Runtime:
         with self._lock:
             if self._closed:
                 return []
-            return [msg for msg, _view in self._drain_inputs()]
+            inputs = [msg for msg, _view in self._drain_inputs()]
+            self._task_attachments.extend(
+                str(path.resolve()) for msg in inputs for path in msg.attachments
+            )
+            return inputs
 
     def _save(self, item: dict) -> None:
         with self._snapshot_lock:
@@ -299,7 +341,23 @@ class Runtime:
                 raise TurnInterrupted()
             # Agent 先往内存追加，再要求写盘。失败时移除尚未写成的尾项。
             try:
-                append_items(self.session_path, [item])
+                receipts = self._turn_receipts
+                if receipts is not None:
+                    self._turn_item_index += 1
+                    identity = f"{receipts.identity}:item:{self._turn_item_index}"
+                    if mids := item.get("source_message_ids"):
+                        item.update(receipts.messages.write_telegram_history(
+                            self.session_path, identity, tuple(mids), item,
+                        ))
+                        receipts.sources.extend(mid for mid in mids if mid not in receipts.sources)
+                    elif receipts.sources:
+                        item["message_id"] = identity
+                        append_durable_item(self.session_path, item)
+                        receipts.result_ref = identity
+                    else:
+                        append_items(self.session_path, [item])
+                else:
+                    append_items(self.session_path, [item])
             except OSError:
                 del self.history[self._saved_count:]
                 raise
@@ -328,6 +386,18 @@ class Runtime:
                 self._control, self._active_view = control, view
 
             try:
+                self._turn_receipts = (
+                    TurnReceipts(self.task_dispatch.tasks.messages, telegram=True)
+                    if batch and self.task_dispatch is not None else None
+                )
+                self._turn_item_index = 0
+                self._task_attachments.clear()
+                if not batch and self.task_notifications is not None:
+                    for item in self.task_notifications.stage():
+                        if not any(i.get("message_id") == item["message_id"] for i in self.history):
+                            with self._snapshot_lock:
+                                self.history.append(item)
+                                self._saved_count = len(self.history)
                 for notice in notices:
                     self._append(notice.history_item())
                 if control is not None:
@@ -342,6 +412,7 @@ class Runtime:
                 message = redact_shell_output(str(exc), self.dotenv_data)
                 view.notice(f"请求异常：{type(exc).__name__}: {message}")
             finally:
+                self._turn_receipts = None
                 with self._lock:
                     self._control = self._active_view = None
                     after_turn, self._after_turn = self._after_turn, None
@@ -355,6 +426,7 @@ class Runtime:
 
     def _accept(self, batch: list[tuple[QueuedInput, TurnView]], view: TurnView) -> bool:
         combined = merge_queued_inputs(msg for msg, _view in batch)
+        self._task_attachments.extend(str(p.resolve()) for p in combined.attachments)
         try:
             item = create_multimodal_message(combined.text, attachments=combined.attachments)
         except ValueError as exc:
@@ -368,6 +440,7 @@ class Runtime:
                 view.notice("媒体读取失败。")
                 return False
             item = {"role": "user", "content": combined.text}
+        combined.add_metadata(item)
         self._append(item)
         view.user_item(item)
         return True
@@ -392,20 +465,39 @@ class Runtime:
             if phase != "commentary":
                 final_text.append(text)
 
-        agent_loop(
-            self.client, self.model, self.history, save, on_text, view.delta,
-            jobs=self.jobs, cache_key=self.cache_key, drain_steer=self._steer,
-            on_reasoning_delta=view.reasoning_delta, on_reasoning_done=view.reasoning_done,
-            on_usage=view.usage, on_tool_call=view.tool_call, control=control,
-            dotenv_data=self.dotenv_data, sandbox_read_paths=self.sandbox_read_paths,
-            session_path=self.session_path, request_history=self.request_history,
-            transcriber=self.transcriber, drain_notifications=self._inbox.drain,
-            deliver_message=view.deliver_message,
-            deliver_file=view.deliver_file,
-            search=self.search,
-            fetch=self.fetch,
-            tasks=self.tasks,
-        )
+        receipts = self._turn_receipts
+        try:
+            agent_loop(
+                self.client, self.model, self.history, save, on_text, view.delta,
+                jobs=self.jobs, cache_key=self.cache_key, drain_steer=self._steer,
+                on_reasoning_delta=view.reasoning_delta, on_reasoning_done=view.reasoning_done,
+                on_usage=view.usage, on_tool_call=view.tool_call, control=control,
+                dotenv_data=self.dotenv_data, sandbox_read_paths=self.sandbox_read_paths,
+                session_path=self.session_path, request_history=self.request_history,
+                transcriber=self.transcriber, drain_notifications=self._inbox.drain,
+                deliver_message=view.deliver_message,
+                deliver_file=view.deliver_file,
+                search=self.search,
+                fetch=self.fetch,
+                tasks=self.tasks,
+                before_request=receipts.before_request if receipts else None,
+                on_request_ready=receipts.request_ready if receipts else None,
+                before_effect=receipts.before_effect if receipts else None,
+                on_effect_saved=receipts.effect_saved if receipts else None,
+                input_attachments=lambda: tuple(self._task_attachments),
+                include_latest_question_replies=receipts is not None,
+            )
+        except TurnInterrupted:
+            if receipts:
+                receipts.finish(status="cancelled")
+            raise
+        except Exception:
+            if receipts:
+                receipts.finish(status="failed")
+            raise
+        else:
+            if receipts:
+                receipts.finish(status="finished")
         if final_text:
             view.reply("\n\n".join(final_text))
 
@@ -440,17 +532,33 @@ def open_runtime(
         set_permission_mode(config.permission_mode)
         set_sandbox_terminal(config.sandbox_terminal)
         client = OpenAI(api_key=config.api_key, base_url=config.base_url)
-        history = load_history(config.session_path)
         data_dir = Path.home() / ".palbot"
         store = TaskStore(
             task_db_path or data_dir / "tasks.sqlite", task_root or data_dir / "tasks",
         )
         workers = None
+        runtime = None
         try:
             service = make_tavily_search()
             tasks = TaskCoordinator(store)
             workers = WorkerSupervisor(tasks)
             workers.recover()
+            task_dispatch = None
+            if ui == "telegram":
+                tasks.messages.recover_interrupted()
+                tasks.messages.recover_history_handoffs()
+                tasks.outbox.recover_sending()
+                task_dispatch = TaskDispatch(
+                    tasks, workers, model=config.model, api_key=config.api_key,
+                    base_url=config.base_url, environment=os.environ,
+                    protected_paths=(config.session_path.resolve(),),
+                )
+            history = load_history(config.session_path)
+            if task_dispatch is not None:
+                unhandled = tasks.messages.unhandled_telegram_ids()
+                for item in history:
+                    if unhandled.intersection(item.get("source_message_ids", ())):
+                        item["input_source"] = "recovered_unhandled_telegram"
             runtime = Runtime(
                 client, config.model, config.session_path, history,
                 dotenv_data=dotenv_data, sandbox_read_paths=config.sandbox_read_paths,
@@ -459,6 +567,7 @@ def open_runtime(
                 fetch=None if service is None else service.fetch,
                 tasks=tasks,
                 workers=workers,
+                task_dispatch=task_dispatch,
             )
             with app_logging(logger, ui, config, config.session_path, len(history)):
                 try:
@@ -467,5 +576,7 @@ def open_runtime(
                     runtime.close()
         finally:
             # 超时后监督线程可能仍在交接。账本无常驻连接，不能提前封住它的写入。
-            if workers is None or workers.finished.is_set():
+            if (workers is None or workers.finished.is_set()) and (
+                runtime is None or runtime.task_handlers_stopped
+            ):
                 store.close()

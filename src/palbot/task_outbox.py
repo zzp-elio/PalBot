@@ -153,6 +153,17 @@ class TaskOutbox:
                 " WHERE outbox_id=? ORDER BY part", (outbox_id,),
             )]
 
+    def ready(self, *, now: float) -> list[str]:
+        """仅返回首个未结算分段现在可以发送的出站项。"""
+        with self.store._database() as db:
+            return [row[0] for row in db.execute(
+                "SELECT p.outbox_id FROM task_outbox_parts p JOIN task_outbox o USING(outbox_id)"
+                " WHERE (p.status='pending' OR (p.status='definite_failure' AND p.retry_at<=?))"
+                " AND NOT EXISTS (SELECT 1 FROM task_outbox_parts earlier"
+                " WHERE earlier.outbox_id=p.outbox_id AND earlier.part<p.part"
+                " AND earlier.status!='sent') ORDER BY o.rowid", (now,),
+            )]
+
     def clear_sent_payloads(self, outbox_id: str) -> int:
         """仅清已送达分段的副本，保留去重回执和任务产物。"""
         with self.store._write() as db:

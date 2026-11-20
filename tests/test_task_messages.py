@@ -50,7 +50,7 @@ def test_v1_upgrade_preserves_original_binding_and_receipt(tmp_path):
         )
         assert TaskCoordinator(upgraded).messages.pending("secretary") == []
         with upgraded._database() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 5
             assert db.execute("SELECT run_id FROM task_intents WHERE intent_id='call'").fetchone()[
                 0
             ] == "one"

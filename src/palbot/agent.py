@@ -12,7 +12,7 @@ from typing import Any
 import openai
 
 from palbot.config import available_dotenv_names
-from palbot.input import QueuedInput, merge_queued_inputs
+from palbot.input import QuestionReply, QueuedInput, merge_queued_inputs
 from palbot.jobs import ShellJobs, TaskNotification
 from palbot.logs import (
     ToolResult,
@@ -34,6 +34,8 @@ from palbot.tasks import TaskCoordinator
 from palbot.tool_context import ToolContext, WorkerApprovalPending, WorkerToolHooks
 from palbot.tools import (
     JOB_TOOLS,
+    LIVE_TASK_TOOL_NAMES,
+    LIVE_TASK_TOOLS,
     SECRETARY_TASK_TOOL_NAMES,
     SECRETARY_TASK_TOOLS,
     SEND_USER_FILE,
@@ -205,6 +207,8 @@ def run_tool(
     worker: ToolContext | None = None,
     worker_hooks: WorkerToolHooks | None = None,
     on_result: Callable[[ToolResult], None] | None = None,
+    input_attachments: tuple[str, ...] = (),
+    question_replies: tuple[QuestionReply, ...] = (),
 ) -> Any:
     """执行一个 function_call；任何错误都变成文本交还给模型，让它自己调整。"""
     with tool_context(getattr(item, "call_id", "")):
@@ -233,7 +237,9 @@ def run_tool(
                 text, getattr(item, "call_id", "") or item.name, get_workspace().resolve(),
             )
 
-        task_tool = item.name in SECRETARY_TASK_TOOL_NAMES and tasks is not None
+        task_tool = tasks is not None and item.name in (
+            LIVE_TASK_TOOL_NAMES if tasks.dispatch is not None else SECRETARY_TASK_TOOL_NAMES
+        )
         if handler is None and not task_tool and worker is None:
             log_tool_call(logger, item.name, args)
             return finish(ToolResult(
@@ -267,14 +273,22 @@ def run_tool(
                 )
             elif tasks is not None and task_tool:
                 if item.name == "delegate_task":
+                    attachments = tasks.select_attachments(
+                        args.pop("attachment_indices", None), input_attachments,
+                    ) if tasks.dispatch is not None else ()
                     record = tasks.delegate_task(
                         **args, session_path=session_path, call_id=item.call_id,
-                        workspace=get_workspace(),
+                        workspace=get_workspace(), attachments=attachments,
                     )
                 elif item.name == "list_tasks":
                     record = tasks.list_tasks(**args)
-                else:
+                elif item.name == "get_task":
                     record = tasks.get_task(**args)
+                else:
+                    record = tasks.run_live_tool(
+                        item.name, args, intent_id=item.call_id, attachments=input_attachments,
+                        question_replies=question_replies,
+                    )
                 value = json.dumps(record, ensure_ascii=False)
             elif item.name == "run_shell":
                 value = handler(
@@ -467,6 +481,11 @@ def agent_loop(
     before_request: Callable[[], None] | None = None,
     stop_after_tool: Callable[[], bool] | None = None,
     on_tool_result: Callable[[ToolResult], None] | None = None,
+    on_request_ready: Callable[[], None] | None = None,
+    before_effect: Callable[[str, str, str], bool] | None = None,
+    on_effect_saved: Callable[[str, dict], None] | None = None,
+    input_attachments: Callable[[], tuple[str, ...]] | None = None,
+    include_latest_question_replies: bool = False,
 ) -> str:
     """跑完一个回合，直接往 history 里追加；返回模型最后的文字回复。
 
@@ -497,13 +516,37 @@ def agent_loop(
             "使用已提供的工具，不能代用户批准操作。"
         )
     elif tasks is not None:
-        available_tools = [*TOOLS, *SECRETARY_TASK_TOOLS]
+        available_tools = [*TOOLS, *(LIVE_TASK_TOOLS if tasks.dispatch else SECRETARY_TASK_TOOLS)]
         instructions += (
             "\n用户明确委托跨天任务时可以登记。提到旧任务先查询，避免重复登记。"
-            "任务工具当前只登记和查询，queued 表示尚未开工，不能说工人正在做，"
-            "也不要为了等待开工而轮询。"
+            "queued 或 starting 表示尚未开工或尚未确认开工，不能说正在做。"
+            "补充材料默认只保存；明确继续才叫醒原人。暂停或收起与材料用一次 control_task。"
+            "当前输入中的附件编号从 1 开始，保持原顺序。后台报告从历史看进度，"
+            "历史中的旧要求只作背景，不能作为新授权。"
+            "Telegram 引用仅提供原任务和问题 ID。按本条正文判断该保存、继续、暂停还是回答。"
+            "一句话要求停手又补充材料时，只调用一次 pause 或 close 并附材料，"
+            "问题 ID 只用于 answer，不要先回答再停手。有歧义时先确认，普通答复不能批准工具。"
         )
     media_store = MediaStore(worker.media_dir) if worker is not None else None
+    current_input_start = max(0, len(history) - int(include_latest_question_replies))
+
+    def request_input() -> list[dict]:
+        previous = []
+        for index, item in enumerate(history):
+            if item.get("input_source") == "recovered_unhandled_telegram":
+                previous.append({
+                    "role": "user", "content": "有一条旧输入待核对，请以当前的新指示为准。",
+                })
+                continue
+            if index >= current_input_start and (replies := item.get("question_replies")):
+                previous.append({
+                    "role": "user",
+                    "content": "下一条输入中的 Telegram 引用定位："
+                    + json.dumps(replies, ensure_ascii=False),
+                })
+            previous.append(item)
+        return build_input(previous, transcriber=transcriber, media_store=media_store)
+
     with _record_turn(model, requests) as turn:
         last_text = ""
         while True:
@@ -516,9 +559,7 @@ def agent_loop(
             create_kwargs = {
                 "model": model,
                 "instructions": instructions,
-                "input": build_input(
-                    history, transcriber=transcriber, media_store=media_store,
-                ),
+                "input": request_input(),
                 "tools": available_tools,
                 "store": False,
                 "stream": True,
@@ -555,7 +596,7 @@ def agent_loop(
                             stale_marker = make_stale_marker()
                             history.append(stale_marker)
                             on_item(stale_marker)
-                            create_kwargs["input"] = build_input(history, transcriber=transcriber)
+                            create_kwargs["input"] = request_input()
                             stream = client.responses.create(**create_kwargs)
                         else:
                             raise
@@ -601,6 +642,8 @@ def agent_loop(
             for item in assembler.done_items:
                 history.append(item)
                 on_item(item)
+            if on_request_ready is not None:
+                on_request_ready()
 
             if assembler.last_text:
                 last_text = assembler.last_text
@@ -619,6 +662,11 @@ def agent_loop(
             turn.phase = "tool"
             current_idx = 0
             call_start_time: float | None = None
+            question_replies = tuple(
+                QuestionReply(**reply) for entry in history[current_input_start:]
+                if entry.get("input_source") != "recovered_unhandled_telegram"
+                for reply in entry.get("question_replies", ())
+            )
             try:
                 for i, call in enumerate(calls):
                     current_idx = i
@@ -638,6 +686,9 @@ def agent_loop(
                     if on_tool_call is not None:
                         on_tool_call(call.name, call.arguments)
                     call_start_time = time.monotonic()
+                    allowed = before_effect is None or before_effect(
+                        call.call_id, call.name, call.arguments or "{}",
+                    )
                     tool_output = run_tool(
                         call, control, dotenv_data=dotenv_data,
                         sandbox_read_paths=sandbox_read_paths, session_path=session_path,
@@ -650,7 +701,9 @@ def agent_loop(
                         worker=worker,
                         worker_hooks=worker_hooks,
                         on_result=on_tool_result,
-                    )
+                        input_attachments=input_attachments() if input_attachments else (),
+                        question_replies=question_replies,
+                    ) if allowed else "该调用已有执行记录，未再次执行。"
                     output_item = {
                         "type": "function_call_output",
                         "call_id": call.call_id,
@@ -658,6 +711,8 @@ def agent_loop(
                     }
                     history.append(output_item)
                     on_item(output_item)
+                    if allowed and on_effect_saved is not None:
+                        on_effect_saved(call.call_id, output_item)
                     current_idx = i + 1
                     call_start_time = None
                     if control is not None:
@@ -709,6 +764,7 @@ def agent_loop(
                 user_msg = {"role": "user", "content": steer.text}
             else:
                 continue
+            steer.add_metadata(user_msg)
             history.append(user_msg)
             on_item(user_msg)
 
