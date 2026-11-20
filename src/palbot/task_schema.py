@@ -192,3 +192,15 @@ CREATE TABLE telegram_envelopes (
     PRIMARY KEY (scope, update_id)
 );
 """
+
+RECOVERY_SCHEMA = """
+CREATE TABLE recovery_issues (
+    kind TEXT NOT NULL,
+    reference TEXT NOT NULL,
+    task_id TEXT REFERENCES tasks(task_id),
+    run_id TEXT REFERENCES runs(run_id),
+    detail TEXT NOT NULL,
+    PRIMARY KEY (kind, reference)
+);
+CREATE INDEX recovery_issues_by_task ON recovery_issues(task_id);
+"""

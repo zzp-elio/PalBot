@@ -69,6 +69,7 @@ def test_v5_migration_normalizes_running_and_queued_repositories(worktrees, tmp_
             db.execute("DROP INDEX runs_active_workers")
             db.execute("DROP TABLE telegram_envelopes")
             db.execute("DROP TABLE telegram_cursors")
+            db.execute("DROP TABLE recovery_issues")
             db.execute("PRAGMA user_version=5")
     with closing(TaskStore(db_path, root)) as store, store._database() as db:
         expected = repository_key(repo)

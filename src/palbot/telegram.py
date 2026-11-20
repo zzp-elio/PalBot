@@ -462,6 +462,10 @@ class TelegramEntrance:
                     f"{progress.get('label') or task.get('continuation_blocked') or ''}\n"
                     f"上次检查点 {checkpoint['text'] if checkpoint else '尚无'}"
                 )
+                if issues := task.get("recovery_issues"):
+                    notice += "\n恢复待核对：" + "；".join(issue["detail"] for issue in issues[-3:])
+                if last_valid := task.get("last_valid_delivery"):
+                    notice += f"\n最近可验证交付：第 {last_valid['version']} 版"
                 if task["execution"] in ("starting", "running"):
                     keyboard = InlineKeyboardMarkup([[
                         InlineKeyboardButton(
@@ -670,10 +674,7 @@ class TelegramEntrance:
             if result.status != "sent":
                 return None
             with suppress(sqlite3.Error, OSError, FileDeliveryError):
-                if spool := item.payload.get("spool"):
-                    path = self._spool_path(spool)
-                    path.unlink(missing_ok=True)
-                    path.parent.rmdir()
+                # 共享引用及崩溃遗留副本在独占启动期统一清理。
                 outbox.clear_sent_payloads(outbox_id)
             if one:
                 return sent[-1] if sent else None

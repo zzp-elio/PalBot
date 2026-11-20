@@ -12,6 +12,15 @@ from palbot.worker_protocol import receive
 
 
 def group_alive(group: int) -> bool:
+    """只探测已登记的组。PID 被其他组占用时，停写证据不充分。"""
+    try:
+        if os.getpgid(group) != group:
+            return True
+    except ProcessLookupError:
+        # 组长退出后，同组后代仍可能写入。
+        pass
+    except PermissionError:
+        return True
     try:
         os.killpg(group, 0)
     except ProcessLookupError:

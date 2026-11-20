@@ -87,6 +87,17 @@ class TaskCoordinator:
             "deliveries": self.artifacts.deliveries(record["task_id"]),
             "last_checkpoint": self.artifacts.latest_checkpoint(record["task_id"]),
         }
+        issues = self.store.recovery_issues(record["task_id"])
+        if issues:
+            detail["recovery_issues"] = issues
+            unavailable = {issue["reference"] for issue in issues if issue["kind"] == "delivery"}
+            if unavailable:
+                for delivery in detail["deliveries"]:
+                    delivery["verified"] = delivery["delivery_id"] not in unavailable
+                detail["last_valid_delivery"] = next(
+                    (row for row in reversed(detail["deliveries"]) if row["verified"]),
+                    None,
+                )
         unconfirmed = self.artifacts.unconfirmed_artifacts(record["task_id"])
         if unconfirmed:
             detail["unconfirmed_artifacts"] = unconfirmed

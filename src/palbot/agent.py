@@ -235,6 +235,7 @@ def run_tool(
                 return text
             return deliver_tool_output(
                 text, getattr(item, "call_id", "") or item.name, get_workspace().resolve(),
+                retained_paths=tasks.store.retained_paths if tasks is not None else None,
             )
 
         task_tool = tasks is not None and item.name in (

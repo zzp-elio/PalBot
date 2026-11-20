@@ -232,17 +232,27 @@ class TaskNotifications:
                 metadata = {"approval_task": task["task_id"], "request_id": request_id}
             else:
                 summary = f"{task['title']} · {msg['text']}"
+            valid_delivery = (msg["kind"] == "delivery"
+                              and self.tasks.artifacts.assess_delivery(
+                                  task["task_id"], msg["report_id"],
+                              ))
+            if msg["kind"] == "delivery" and not valid_delivery:
+                summary = f"{task['title']} · 固定交付成果校验失败，请核对交付记录。"
             # 文本分段分别记回执；文件按照正式交付的固定引用发送。
             parts = tuple(OutboxPart("text", {"text": summary[i:i + 3000], **metadata})
                           for i in range(0, len(summary), 3000))
-            if msg["kind"] == "delivery":
+            if valid_delivery:
                 parts += tuple(OutboxPart("file", {"task_id": task["task_id"],
                                                     "delivery_id": msg["report_id"],
                                                     "artifact_id": artifact})
                                for artifact in msg["attachment_refs"])
+            historical = (
+                f"{task['title']} · {msg['text']}"
+                if msg["kind"] == "delivery" else summary
+            )
             item = self.tasks.messages.write_history(
                 self.session, f"task-event:{event_id}", (event_id,),
-                {"role": "assistant", "content": summary},
+                {"role": "assistant", "content": historical},
             )
             self.tasks.outbox.enqueue(f"task-event:{event_id}", parts, source_message_id=event_id)
             items.append(item)

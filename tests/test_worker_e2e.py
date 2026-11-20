@@ -197,7 +197,7 @@ def test_secretary_keeps_chatting_during_worker_and_sends_fixed_delivery(compone
             (tmp_path / "finish-report").touch()
             await until(supervisor.finished.is_set)
             detail = tasks.get_task(task_id)
-            assert detail["last_checkpoint"]["text"] == "已有草稿"
+            assert detail["last_checkpoint"]["text"] == "已经交稿"
             assert detail["outcome"] == "reported_delivery"
             (Path(detail["task_dir"]) / "result.txt").write_text("覆盖后的工作文件")
             await pump_until(runtime, telegram, lambda: bool(sent_files))
@@ -207,6 +207,7 @@ def test_secretary_keeps_chatting_during_worker_and_sends_fixed_delivery(compone
             ]
             assert len(rounds) == 3
             (delivery,) = detail["deliveries"]
+            assert detail["last_checkpoint"]["checkpoint_id"] == delivery["delivery_id"]
             fixed_ids.update(task_id=task_id, delivery_id=delivery["delivery_id"],
                              artifact_id=delivery["artifacts"][0]["artifact_id"])
             await telegram.on_message(telegram_input("再发第一版", 15), None)

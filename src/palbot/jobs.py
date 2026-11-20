@@ -155,6 +155,7 @@ class ShellJobs:
         managed_spawner: Callable[..., tuple[subprocess.Popen, JobLease]] | None = None,
         managed_output: Path | None = None,
         managed_result: Callable[[ShellJob], None] | None = None,
+        retained_paths: Callable[[], frozenset[Path]] = frozenset,
     ) -> None:
         self._notify = notify
         self._max_running = max_running
@@ -167,6 +168,7 @@ class ShellJobs:
         self._managed_spawner = managed_spawner
         self._managed_output = managed_output
         self._managed_result = managed_result
+        self._retained_paths = retained_paths
 
     def __enter__(self) -> ShellJobs:
         return self
@@ -218,7 +220,8 @@ class ShellJobs:
             except BaseException:
                 if spool is not None:
                     spool.wait()
-                output.unlink(missing_ok=True)
+                if self._managed_spawner is None:
+                    output.unlink(missing_ok=True)
                 raise
             job = ShellJob(
                 job_id, command, process, output, cwd, read_output, time.monotonic(), spool,
@@ -280,6 +283,7 @@ class ShellJobs:
             return
         notice = TaskNotification(deliver_tool_output(
             f"{job.summary()}\n{output}", f"job-{job.id}-complete", job.workspace,
+            retained_paths=self._retained_paths,
         ))
         self._notify(notice)
 

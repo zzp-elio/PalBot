@@ -9,6 +9,7 @@ import os
 import queue
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -23,7 +24,7 @@ from palbot.input import QuestionReply, QueuedInput, merge_queued_inputs
 from palbot.jobs import ShellJobs, TaskInbox, TaskNotification
 from palbot.logs import app_logging, event, setup_logging
 from palbot.media import DEFAULT_MEDIA_DIR, create_multimodal_message
-from palbot.output import clean_tool_results, prepare_tmp_dir
+from palbot.output import RESULT_RETENTION_SECONDS, clean_tool_results, prepare_tmp_dir
 from palbot.session import append_durable_item, append_items, load_history
 from palbot.skills import prepare_skills
 from palbot.stt import Transcriber, prepare_transcriber
@@ -126,7 +127,10 @@ class Runtime:
         digest = hashlib.sha256(str(session_path).encode("utf-8")).hexdigest()
         self.cache_key = cache_key or f"palbot-{digest[:12]}"
         self.request_history = RequestHistory()
-        self.jobs = ShellJobs(self.post_notification)
+        self.jobs = ShellJobs(
+            self.post_notification,
+            retained_paths=tasks.store.retained_paths if tasks is not None else frozenset,
+        )
 
         self._saved_count = len(history)
         self._snapshot_lock = threading.Lock()
@@ -538,9 +542,7 @@ def open_runtime(
     with instance_lock():
         dotenv_data = load_environment()
         config = load_config()
-        clean_tool_results(config.workspace_dir)
         setup_logging(dotenv_data, level=config.log_level)
-        prepare_tmp_dir(config.workspace_dir)
         skill_warnings = prepare_skills(config.builtin_skills)
         transcriber = prepare_transcriber(config, DEFAULT_MEDIA_DIR)
         set_workspace(config.workspace_dir)
@@ -568,6 +570,19 @@ def open_runtime(
             tasks.messages.recover_interrupted()
             tasks.messages.recover_history_handoffs()
             tasks.outbox.recover_sending()
+            tasks.artifacts.recover()
+            tasks.outbox.reject_unavailable_deliveries()
+            retained = store.retained_paths() | {
+                config.session_path.resolve(), DEFAULT_MEDIA_DIR.resolve(), workers.root,
+                store.task_root, tasks.artifacts.root, store.backup_root, store.db_path.resolve(),
+            }
+            clean_tool_results(config.workspace_dir, retained=retained)
+            prepare_tmp_dir(config.workspace_dir, retained=retained)
+            TelegramInbox(store).clear_consumed_payloads()
+            tasks.outbox.retain_payloads(
+                tasks.artifacts.root / "telegram-outgoing",
+                cutoff=time.time() - RESULT_RETENTION_SECONDS,
+            )
             history = load_history(config.session_path)
             unhandled = tasks.messages.unhandled_telegram_ids()
             for item in history:

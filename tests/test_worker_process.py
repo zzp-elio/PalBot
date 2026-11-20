@@ -190,8 +190,11 @@ def test_report_checks_same_protected_paths_as_worker_file_tools(setup, tmp_path
             "成果路径不在本任务" in outputs[f"call-report-{index}"]
         )
     detail = tasks.get_task(worker.task_id)
-    assert detail["last_checkpoint"]["text"] == "阶段进度"
+    saved = tasks.artifacts.report_receipt(worker.task_id, f"{worker.run_id}:call-checkpoint")
+    assert saved["checkpoint_id"] and saved["settled"]
     (delivery,) = detail["deliveries"]
+    assert detail["last_checkpoint"]["checkpoint_id"] == delivery["delivery_id"]
+    assert detail["last_checkpoint"]["text"] == "正式交付"
     (artifact,) = delivery["artifacts"]
     assert tasks.artifacts.unconfirmed_artifacts(worker.task_id) == []
     (repo / "result.txt").write_text("工作文件已改")

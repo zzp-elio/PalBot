@@ -8,6 +8,7 @@ import re
 import stat
 import tempfile
 import time
+from collections.abc import Callable, Collection
 from contextlib import suppress
 from pathlib import Path
 
@@ -24,7 +25,11 @@ def result_retention_days() -> str:
     return f"{RESULT_RETENTION_SECONDS / _SECONDS_PER_DAY:.6g}"
 
 
-def clean_tool_results(workspace: Path) -> None:
+def _protected(path: Path, retained: Collection[Path]) -> bool:
+    return any(path.is_relative_to(root) for root in retained)
+
+
+def clean_tool_results(workspace: Path, *, retained: Collection[Path] = ()) -> None:
     """尽力清理过期结果，失败时仍允许启动和交付工具结果。"""
     directory = workspace / RESULT_DIR
     cutoff = time.time() - RESULT_RETENTION_SECONDS
@@ -33,7 +38,8 @@ def clean_tool_results(workspace: Path) -> None:
             return
         for path in directory.glob("*.txt"):
             with suppress(OSError):
-                if not path.is_symlink() and path.is_file() and path.stat().st_mtime < cutoff:
+                if (not _protected(path, retained) and not path.is_symlink() and path.is_file()
+                        and path.stat().st_mtime < cutoff):
                     path.unlink()
 
 
@@ -62,7 +68,7 @@ def ensure_tmp_dir(workspace: Path) -> Path:
     return directory
 
 
-def prepare_tmp_dir(workspace: Path) -> None:
+def prepare_tmp_dir(workspace: Path, *, retained: Collection[Path] = ()) -> None:
     """启动时准备临时目录并递归清理过期普通文件。"""
     try:
         directory = ensure_tmp_dir(workspace)
@@ -74,22 +80,24 @@ def prepare_tmp_dir(workspace: Path) -> None:
         return
     cutoff = time.time() - RESULT_RETENTION_SECONDS
     with suppress(OSError):
-        for root, _, files in os.walk(directory, followlinks=False):
+        for root, dirs, files in os.walk(directory, followlinks=False):
+            dirs[:] = [name for name in dirs if not _protected(Path(root) / name, retained)]
             for name in files:
                 path = Path(root) / name
                 with suppress(OSError):
                     info = path.lstat()
-                    if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                    if (not _protected(path, retained) and stat.S_ISREG(info.st_mode)
+                            and info.st_mtime < cutoff):
                         path.unlink()
 
 
-def _save(workspace: Path, text: str, call_id: str) -> Path:
+def _save(workspace: Path, text: str, call_id: str, retained: Collection[Path]) -> Path:
     directory = workspace / RESULT_DIR
     if directory.resolve() != directory:
         raise OSError("输出目录不能是符号链接")
     ensure_palbot_dir(workspace)
     directory.mkdir(mode=0o700, exist_ok=True)
-    clean_tool_results(workspace)
+    clean_tool_results(workspace, retained=retained)
     name = re.sub(r"[^A-Za-z0-9_-]", "_", call_id)[:64] or "tool"
     fd, filename = tempfile.mkstemp(
         prefix=f"{time.time_ns()}-{name}-", suffix=".txt", dir=directory,
@@ -105,12 +113,15 @@ def _save(workspace: Path, text: str, call_id: str) -> Path:
     return path.relative_to(workspace)
 
 
-def deliver_tool_output(text: str, call_id: str, workspace: Path) -> str:
+def deliver_tool_output(
+    text: str, call_id: str, workspace: Path, *,
+    retained_paths: Callable[[], Collection[Path]] | None = None,
+) -> str:
     """用已经脱敏的文本生成一次预览，需要时同时保存全文。"""
     if len(text) <= MAX_OUTPUT_CHARS:
         return text
     try:
-        path = _save(workspace, text, call_id)
+        path = _save(workspace, text, call_id, retained_paths() if retained_paths else ())
         footer = (
             f"\n完整输出（已隐藏密钥）保存在 `{path}`，"
             "可用 read_file 的 offset/limit 分段读，或用 grep/rg 搜索。"

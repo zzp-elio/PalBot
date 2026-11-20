@@ -8,19 +8,22 @@ import subprocess
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+from tempfile import mkstemp
 from threading import Lock
 from typing import Any
 from uuid import uuid4
 
+from palbot.session import sync_directory
 from palbot.task_schema import (
     APPROVAL_SCHEMA,
     HANDOFF_SCHEMA,
+    RECOVERY_SCHEMA,
     TELEGRAM_INBOX_SCHEMA,
     TELEGRAM_TURN_SCHEMA,
     WORKER_SCHEMA,
 )
 
-_SCHEMA_VERSION = 7
+_SCHEMA_VERSION = 8
 WORKER_LIMIT = 5
 _PAGE_SIZE = 20
 _SCHEMA = """
@@ -117,62 +120,159 @@ class TaskStore:
         self._write_lock = Lock()
         self._closed = False
         db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        existing = os.path.lexists(db_path)
+        if existing and (db_path.is_symlink() or not db_path.is_file()
+                         or db_path.stat().st_size == 0):
+            raise TaskStoreError("任务账本为空或不是普通文件，已拒绝写入")
+        if not existing and any(os.path.lexists(db_path.with_name(db_path.name + suffix))
+                                for suffix in ("-wal", "-shm", "-journal", ".backups")):
+            raise TaskStoreError("任务账本主文件缺失，保留现有日志以供恢复")
+        try:
+            with self._database() as db:
+                self._open_schema(db, existing=existing)
+        except (sqlite3.Error, OSError) as exc:
+            raise TaskStoreError(
+                f"无法打开或迁移任务账本（{type(exc).__name__}），已拒绝写入",
+            ) from exc
+
+    @property
+    def backup_root(self) -> Path:
+        """库旁的私有迁移备份目录。"""
+        return self.db_path.parent.resolve() / f"{self.db_path.name}.backups"
+
+    def _backup(self, db: sqlite3.Connection, version: int) -> None:
+        self.backup_root.mkdir(mode=0o700, exist_ok=True)
+        if self.backup_root.is_symlink() or not self.backup_root.is_dir():
+            raise TaskStoreError("迁移备份目录不可用")
+        fd, name = mkstemp(prefix=".migration-", dir=self.backup_root)
+        os.close(fd)
+        temporary = Path(name)
+        try:
+            # SQLite 备份 API 包含已提交 WAL，不能仅复制主库文件。
+            with closing(sqlite3.connect(temporary)) as backup:
+                db.backup(backup)
+                self._check_integrity(backup)
+            with temporary.open("rb") as file:
+                os.fsync(file.fileno())
+            target = self.backup_root / f"v{version}-to-v{_SCHEMA_VERSION}-{uuid4().hex}.sqlite"
+            temporary.rename(target)
+            sync_directory(self.backup_root)
+            sync_directory(self.backup_root.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @staticmethod
+    def _check_integrity(db: sqlite3.Connection) -> None:
+        if [row[0] for row in db.execute("PRAGMA quick_check")] != ["ok"]:
+            raise TaskStoreError("任务账本校验失败，已拒绝写入")
+
+    def _open_schema(self, db: sqlite3.Connection, *, existing: bool) -> None:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if not 0 <= version <= _SCHEMA_VERSION or (version == 0 and existing):
+            raise TaskStoreError(f"不支持的任务账本版本：{version}")
+        if existing:
+            self._check_integrity(db)
+        if 0 < version < _SCHEMA_VERSION:
+            self._backup(db, version)
+        if version == _SCHEMA_VERSION:
+            self._validate_schema(db)
+        if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+            raise TaskStoreError("任务账本无法启用 WAL")
+        if version == _SCHEMA_VERSION:
+            return
+
+        repositories = {}
+        if 0 < version < 6:
+            for (path,) in db.execute(
+                "SELECT DISTINCT repo_path FROM tasks WHERE repo_path IS NOT NULL",
+            ).fetchall():
+                try:
+                    repositories[path] = repository_key(Path(path))
+                except TaskStoreError:
+                    repositories[path] = None
+        schema = (_SCHEMA if version == 0 else "")
+        schema += HANDOFF_SCHEMA if version < 2 else ""
+        schema += APPROVAL_SCHEMA if version < 3 else ""
+        schema += WORKER_SCHEMA if version < 4 else ""
+        schema += TELEGRAM_TURN_SCHEMA if version < 5 else ""
+        if version < 6:
+            schema += """
+            ALTER TABLE tasks ADD COLUMN repo_key TEXT;
+            CREATE INDEX runs_dispatch ON runs(generation,status);
+            CREATE INDEX runs_active_workers ON runs(status)
+                WHERE status IN ('starting','running');
+            """
+        schema += TELEGRAM_INBOX_SCHEMA if version < 7 else ""
+        # DDL、数据升级、约束校验和版本标记一起提交。失败留原库及独立备份。
+        with db:
+            db.executescript(f"BEGIN IMMEDIATE; {schema}{RECOVERY_SCHEMA}")
+            if version < 6:
+                db.executemany("UPDATE tasks SET repo_key=? WHERE repo_path=?",
+                               ((key, path) for path, key in repositories.items()))
+                db.execute(
+                    "UPDATE worker_executions SET repo_key=(SELECT t.repo_key"
+                    " FROM runs r JOIN tasks t USING(task_id)"
+                    " WHERE r.run_id=worker_executions.run_id)"
+                    " WHERE run_id IN (SELECT run_id FROM runs WHERE status!='ended')",
+                )
+            self._validate_schema(db)
+            db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+
+    @staticmethod
+    def _validate_schema(db: sqlite3.Connection) -> None:
+        # foreign_key_check 也能发现引用不存在的表。另核对无外键引用的表、视图和调度列。
+        for table in (
+            "tasks", "runs", "task_requirements", "task_intents", "task_messages", "task_inbox",
+            "history_handoffs", "request_attempts", "request_inputs", "task_effects",
+            "task_artifacts", "task_reports", "task_deliveries", "task_outbox",
+            "task_outbox_parts", "worker_approvals", "worker_executions", "worker_jobs",
+            "worker_report_calls", "telegram_inputs", "request_telegram_inputs",
+            "all_request_inputs", "telegram_cursors", "telegram_envelopes", "recovery_issues",
+        ):
+            db.execute(f"SELECT 1 FROM {table} LIMIT 0")
+        db.execute("SELECT repo_key FROM tasks LIMIT 0")
+        if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise TaskStoreError("任务账本引用不一致，已拒绝写入")
+
+    @staticmethod
+    def _record_recovery_issue(
+        db: sqlite3.Connection, kind: str, reference: str, detail: str, *,
+        task_id: str | None = None, run_id: str | None = None,
+    ) -> None:
+        db.execute(
+            "INSERT INTO recovery_issues VALUES (?,?,?,?,?)"
+            " ON CONFLICT(kind,reference) DO UPDATE SET detail=excluded.detail"
+            " WHERE detail!=excluded.detail",
+            (kind, reference, task_id, run_id, detail),
+        )
+
+    def recovery_issues(self, task_id: str | None = None) -> list[dict[str, Any]]:
+        """查看启动对账缺口，保留原报告及文件。"""
         with self._database() as db:
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, 5, 6, _SCHEMA_VERSION):
-                raise TaskStoreError(f"不支持的任务账本版本：{version}")
-            if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
-                raise TaskStoreError("任务账本无法启用 WAL")
-            if version:
-                for table in ("tasks", "runs", "task_requirements", "task_intents"):
-                    db.execute(f"SELECT 1 FROM {table} LIMIT 0")
-            if version < _SCHEMA_VERSION:
-                # executescript 会先提交旧事务，所以在脚本中开启新事务。
-                schema = (_SCHEMA if version == 0 else "")
-                schema += HANDOFF_SCHEMA if version < 2 else ""
-                schema += APPROVAL_SCHEMA if version < 3 else ""
-                schema += WORKER_SCHEMA if version < 4 else ""
-                schema += TELEGRAM_TURN_SCHEMA if version < 5 else ""
-                repositories = {}
-                if 0 < version < 6:
-                    for (path,) in db.execute(
-                        "SELECT DISTINCT repo_path FROM tasks WHERE repo_path IS NOT NULL",
-                    ).fetchall():
-                        try:
-                            repositories[path] = repository_key(Path(path))
-                        except TaskStoreError:
-                            repositories[path] = None
-                if version < 6:
-                    schema += """
-                    ALTER TABLE tasks ADD COLUMN repo_key TEXT;
-                    CREATE INDEX runs_dispatch ON runs(generation,status);
-                    CREATE INDEX runs_active_workers ON runs(status)
-                        WHERE status IN ('starting','running');
-                    """
-                with db:
-                    db.executescript(
-                        f"BEGIN IMMEDIATE; {schema}{TELEGRAM_INBOX_SCHEMA}"
-                        f"PRAGMA user_version={_SCHEMA_VERSION};"
-                    )
-                    if version < 6:
-                        db.executemany("UPDATE tasks SET repo_key=? WHERE repo_path=?",
-                                       ((key, path) for path, key in repositories.items()))
-                        db.execute(
-                            "UPDATE worker_executions SET repo_key=(SELECT t.repo_key"
-                            " FROM runs r JOIN tasks t USING(task_id)"
-                            " WHERE r.run_id=worker_executions.run_id)"
-                            " WHERE run_id IN (SELECT run_id FROM runs WHERE status!='ended')",
-                        )
-            # 版本匹配却缺表时尽早报错，防止把损坏的账本当空库。
-            for table in (
-                "task_messages", "task_inbox", "history_handoffs",
-                "request_attempts", "request_inputs", "task_effects",
-                "task_artifacts", "task_reports", "task_deliveries", "task_outbox",
-                "task_outbox_parts", "worker_approvals", "worker_executions", "worker_jobs",
-                "worker_report_calls", "telegram_inputs", "all_request_inputs",
-                "telegram_cursors", "telegram_envelopes",
-            ):
-                db.execute(f"SELECT 1 FROM {table} LIMIT 0")
+            return [dict(row) for row in db.execute(
+                "SELECT * FROM recovery_issues WHERE task_id IS ? ORDER BY rowid", (task_id,),
+            )]
+
+    def retained_paths(self) -> frozenset[Path]:
+        """通用临时文件清理避开已登记的媒体、消息、会话和作业引用。"""
+        with self._database() as db, db:
+            db.execute("BEGIN")
+            texts = db.execute(
+                "SELECT attachment_refs FROM task_messages"
+                " UNION SELECT attachments FROM telegram_envelopes WHERE attachments IS NOT NULL",
+            ).fetchall()
+            paths = db.execute(
+                "SELECT output_path FROM worker_jobs UNION SELECT history_path FROM task_messages"
+                " UNION SELECT history_path FROM telegram_inputs"
+                " UNION SELECT path FROM history_handoffs",
+            ).fetchall()
+        paths = {Path(row[0]) for row in paths if row[0]}
+        for (raw,) in texts:
+            paths.update(Path(value) for value in json.loads(raw) if isinstance(value, str))
+        db_path = self.db_path.resolve()
+        paths.update(db_path.with_name(db_path.name + suffix)
+                     for suffix in ("", "-wal", "-shm", "-journal"))
+        return frozenset(path for path in paths if path.is_absolute())
 
     @contextmanager
     def _database(self) -> Iterator[sqlite3.Connection]:

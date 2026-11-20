@@ -101,6 +101,22 @@ class TelegramInbox:
                 (scope, update_id),
             )
 
+    def clear_consumed_payloads(self) -> None:
+        """仅在处理回执和已同步历史均存在时，移除收件中的重复负载。"""
+        with self.store._write() as db:
+            db.execute(
+                "UPDATE telegram_envelopes SET state='handled',envelope='{}',attachments=NULL"
+                " WHERE message_id IN (SELECT i.message_id FROM telegram_inputs i"
+                " JOIN request_telegram_inputs q USING(message_id)"
+                " JOIN request_attempts r USING(attempt_id)"
+                " WHERE i.history_written_at IS NOT NULL AND r.handled_at IS NOT NULL)"
+                " AND (envelope!='{}' OR attachments IS NOT NULL)",
+            )
+            db.execute(
+                "UPDATE telegram_envelopes SET envelope='{}' WHERE state='handled'"
+                " AND message_id IS NULL AND envelope!='{}'",
+            )
+
     def unhandled(self, scope: str, *, excluding: int | None = None) -> list[dict[str, Any]]:
         with self.store._database() as db:
             return [dict(row) for row in db.execute(

@@ -86,8 +86,12 @@ def test_report_recovery_then_outbox_once(tmp_path, monkeypatch, point):
         if point in ("before_report", "invalid", "live"):
             assert not notices.stage()
             assert not current.get_task(tid)["deliveries"]
-            if point != "before_report":
+            if point == "live":
                 assert awaiting == [run_id]
+            elif point == "invalid":
+                assert awaiting == []
+                assert current.get_task(tid)["outcome"] == "interrupted"
+                assert current.store.recovery_issues(tid)[0]["kind"] == "report"
         else:
             assert awaiting == [] and supervisor.recover() == []
             assert len(notices.stage()) == 1

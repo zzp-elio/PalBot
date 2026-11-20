@@ -1,8 +1,11 @@
 """可恢复的出站记录，发送由调用方提供的 transport 执行。"""
 
 import json
+import stat
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -171,6 +174,46 @@ class TaskOutbox:
                 "UPDATE task_outbox_parts SET payload=NULL"
                 " WHERE outbox_id=? AND status='sent' AND payload IS NOT NULL", (outbox_id,),
             ).rowcount
+
+    def retain_payloads(self, spool_root: Path, *, cutoff: float) -> None:
+        """独占启动时回收未被引用的过期出站副本。收据与分段顺序保留。"""
+        with self.store._write() as db:
+            db.execute("UPDATE task_outbox_parts SET payload=NULL WHERE status='sent'")
+            refs = {
+                spool for (payload,) in db.execute(
+                    "SELECT payload FROM task_outbox_parts"
+                    " WHERE kind='file' AND payload IS NOT NULL",
+                )
+                if isinstance(spool := json.loads(payload).get("spool"), str)
+            }
+        retained = self.store.retained_paths() | {spool_root / name for name in refs}
+        with suppress(OSError, RuntimeError):
+            if not spool_root.is_dir() or spool_root.resolve() != spool_root:
+                return
+            for folder in spool_root.iterdir():
+                if (not folder.name.startswith("tg:file:")
+                        or folder.is_symlink() or not folder.is_dir()):
+                    continue
+                for file in folder.iterdir():
+                    with suppress(OSError):
+                        info = file.lstat()
+                        if (file not in retained and stat.S_ISREG(info.st_mode)
+                                and info.st_nlink == 1 and info.st_mtime < cutoff):
+                            file.unlink()
+                with suppress(OSError):
+                    folder.rmdir()
+
+    def reject_unavailable_deliveries(self) -> None:
+        """保留旧回执，停止尚未发出的损坏交付通知。"""
+        with self.store._write() as db:
+            db.execute(
+                "UPDATE task_outbox_parts SET status='definite_failure',retry_at=NULL,"
+                " receipt='固定交付成果待核对'"
+                " WHERE (status='pending' OR (status='definite_failure' AND retry_at IS NOT NULL))"
+                " AND outbox_id IN (SELECT o.outbox_id FROM task_outbox o"
+                " JOIN task_messages m ON m.message_id=o.source_message_id"
+                " JOIN recovery_issues i ON i.kind='delivery' AND i.reference=m.report_id)",
+            )
 
     def unresolved(self) -> list[dict[str, Any]]:
         """供 owner 核对未确认的外发，不展示正文或附件路径。"""
