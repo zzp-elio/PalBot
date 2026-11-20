@@ -40,6 +40,7 @@ from telegram.ext import Application, CallbackQueryHandler, ContextTypes, Messag
 from palbot.input import QuestionReply
 from palbot.logs import event
 from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView
+from palbot.task_notifications import QUEUE_REASONS
 from palbot.task_outbox import OutboxPart, SendResult
 from palbot.task_store import TaskStoreError
 from palbot.telegram_format import MESSAGE_LIMIT, format_short_message
@@ -359,24 +360,18 @@ class TelegramEntrance:
         try:
             if command == "/tasks" and not args:
                 rows = tasks.list_tasks()["tasks"]
-                notice = "\n".join(f"{r['title']} · {r['execution']} · {r['task_id']}"
-                                   for r in rows) or "没有后台任务。"
+                notice = "\n".join(
+                    f"{r['title']} · {self._task_stage(r['progress'])} · {r['task_id']}"
+                    for r in rows
+                ) or "没有后台任务。"
             elif command == "/task" and len(args) == 1:
                 task = tasks.get_task(args[0])
                 progress = task["progress"]
                 checkpoint = task["last_checkpoint"]
-                stage = {
-                    "queued": "排队中", "starting": "等握手", "request": "等待模型",
-                    "tool": "正在执行工具", "waiting_jobs": "等待所属作业",
-                    "unconfirmed": "停写待核对", "ended": "这班已结束",
-                }.get(progress["stage"], progress["stage"])
-                if progress.get("awaiting_answer"):
-                    stage = "这班已结束，等你答复"
-                if progress.get("stop_requested"):
-                    stage += "，正在协作收尾"
                 notice = (
-                    f"{task['title']} · {task['status']} · {stage}\n"
-                    f"班次 {task['run_id']}\n{progress.get('label') or ''}\n"
+                    f"{task['title']} · {task['status']} · {self._task_stage(progress)}\n"
+                    f"任务 {task['task_id']} · 班次 {task['run_id']}\n"
+                    f"{progress.get('label') or task.get('continuation_blocked') or ''}\n"
                     f"上次检查点 {checkpoint['text'] if checkpoint else '尚无'}"
                 )
             elif command == "/task_stop" and len(args) == 2:
@@ -396,6 +391,21 @@ class TelegramEntrance:
             notice = str(exc)
         self.post(notice)
         return True
+
+    @staticmethod
+    def _task_stage(progress: dict) -> str:
+        if progress.get("awaiting_answer"):
+            return "这班已结束，等你答复"
+        stage = {
+            "queued": "排队中", "starting": "等握手", "request": "等待模型",
+            "tool": "正在执行工具", "waiting_jobs": "等待所属作业",
+            "unconfirmed": "停写待核对", "ended": "这班已结束",
+        }.get(progress["stage"], progress["stage"])
+        if reason := QUEUE_REASONS.get(progress.get("queue_reason")):
+            return f"{stage}（{reason}）"
+        if progress.get("stop_requested"):
+            return f"{stage}，正在协作收尾"
+        return stage
 
     def _submit(
         self, text: str, attachments: list[Path] | None = None,

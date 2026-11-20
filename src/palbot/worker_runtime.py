@@ -48,6 +48,12 @@ class WorkerSupervisor:
         with self.lock:
             return dict(self._snapshot)
 
+    @property
+    def assigned_run_id(self) -> str | None:
+        """给调度器路由用。实际控制仍在监督器锁内核验。"""
+        context = self._context
+        return context.run_id if context is not None else None
+
     def job_results(self, run_id: str) -> list[dict[str, Any]]:
         """后端按班次查看耐久结果及保留的输出路径。"""
         with self.store._database() as db:
@@ -89,12 +95,13 @@ class WorkerSupervisor:
                     or task["repo_path"] != (str(worker.repo_path) if worker.repo_path else None)
                 ):
                     raise TaskStoreError("任务、班次或执行代际不匹配")
-                repo = task["repo_path"]
-                if db.execute(
-                    "SELECT 1 FROM worker_executions e JOIN runs r USING(run_id)"
-                    " WHERE (e.repo_key=? OR r.task_id=?) AND r.status!='ended'",
-                    (repo, worker.task_id),
-                ).fetchone():
+                repo = task["repo_key"]
+                blocker = self.store._launch_blocker(db, worker.task_id)
+                if blocker == "capacity":
+                    raise TaskStoreError("后台执行席位已满")
+                if blocker == "repository_unavailable":
+                    raise TaskStoreError("无法核实项目仓库")
+                if blocker == "repository_busy":
                     raise TaskStoreError("已有未确认停写的执行")
                 approval = db.execute(
                     "SELECT request_id FROM worker_approvals WHERE successor_run_id=?",
@@ -140,13 +147,20 @@ class WorkerSupervisor:
             starting_goal = "\n".join(row["text"] for row in goal)
             if checkpoint:
                 starting_goal += f"\n已保存的检查点 {checkpoint['report_id']}：{checkpoint['text']}"
-            Thread(
+            thread = Thread(
                 target=self._supervise,
                 args=(worker, nonce, model, dict(environment), max_rounds, approval_id,
                       entrypoint, import_path, starting_goal,
                       checkpoint[0] if checkpoint else None),
                 daemon=True,
-            ).start()
+            )
+            try:
+                thread.start()
+            except RuntimeError:
+                self.finished.set()
+                self._record_exit(worker.run_id, "failed")
+                self.reconcile(worker.run_id, _finishing=True)
+                raise
 
     def update_policy(self, run_id: str, *, revision: str, mode: str) -> None:
         """信任后端的权限更新，下一次工具执行前读取。"""
@@ -213,12 +227,19 @@ class WorkerSupervisor:
             self._control.close()
             self._control = None
 
-    def request_shutdown(self) -> None:
+    def request_shutdown(self, *, wait: bool = True) -> None:
         with self._permit_lock:
             self.stopping.set()
             self._stop.set()
-        with self.lock:
+        if not self.lock.acquire(blocking=wait):
+            return
+        try:
             self._disconnect()
+        finally:
+            self.lock.release()
+
+    def _stop_requested(self) -> bool:
+        return self.stopping.is_set() or self._stop.is_set()
 
     def close(self) -> None:
         self.request_shutdown()
@@ -235,7 +256,7 @@ class WorkerSupervisor:
         permitted = False
         receipts = TurnReceipts(self.tasks.messages)
         try:
-            if self._stop.is_set():
+            if self._stop_requested():
                 return
             worker.task_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             if worker.task_dir.resolve() != worker.task_dir:
@@ -246,7 +267,7 @@ class WorkerSupervisor:
                 )
                 worker = replace(worker, attachment_paths=(*worker.attachment_paths, *paths))
                 goal += "\n检查点固定成果的只读副本：\n" + "\n".join(map(str, paths))
-            if self._stop.is_set():
+            if self._stop_requested():
                 return
             session = self.root / f"{worker.sub_id}.jsonl"
             output_dir = self.root / run_id
@@ -268,7 +289,7 @@ class WorkerSupervisor:
                 child_control.close()
                 with self.lock:
                     self._control = control
-                    if self._stop.is_set():
+                    if self._stop_requested():
                         self._disconnect()
                         return
                 parent.settimeout(5)
@@ -278,12 +299,12 @@ class WorkerSupervisor:
                 with self.store._write() as db:
                     db.execute("UPDATE worker_executions SET pid=? WHERE run_id=?",
                                (process.pid, run_id))
-                    if not self._stop.is_set():
+                    if not self._stop_requested():
                         db.execute("UPDATE runs SET status='running',started_at=CURRENT_TIMESTAMP"
                                    " WHERE run_id=? AND status='starting'", (run_id,))
                 context = json.loads(json.dumps(asdict(worker), default=str))
                 with self.lock, self._permit_lock:
-                    if self._stop.is_set():
+                    if self._stop_requested():
                         return
                     send(parent, {
                         **identity, "kind": "permit", "model": model, "context": context,
@@ -310,7 +331,7 @@ class WorkerSupervisor:
                         except subprocess.TimeoutExpired:
                             process.kill()
                             process.wait(timeout=2)
-                outcome = "interrupted" if self._stop.is_set() else "failed"
+                outcome = "interrupted" if self._stop_requested() else "failed"
                 if permitted and process is not None and process.returncode == 0:
                     outcome = "interrupted"
                 if process is None or not group_alive(process.pid):
@@ -342,7 +363,7 @@ class WorkerSupervisor:
     ) -> None:
         seq = 0
         delivered_ids: set[str] = set()
-        while not self._stop.is_set():
+        while not self._stop_requested():
             if not select.select([channel], [], [], 0.1)[0]:
                 continue
             channel.settimeout(3)
@@ -383,7 +404,7 @@ class WorkerSupervisor:
                 return {"policy_revision": current.policy_revision,
                         "permission_mode": current.permission_mode}
         elif kind == "authorize":
-            if self._stop.is_set():
+            if self._stop_requested():
                 raise TaskStoreError("本班正在停止")
             operation = WorkerOperation(request["tool"], request["params"])
             if operation.tool == "run_shell" and not self._can_start_shell(task_id):
@@ -477,7 +498,8 @@ class WorkerSupervisor:
             if not job_id.isdecimal() or str(output) != request["output"] or pid <= 1:
                 raise TaskStoreError("受管 Shell 身份无效")
             if (
-                self._stop.is_set() or not self._can_start_shell(task_id) or os.getpgid(pid) != pid
+                self._stop_requested() or not self._can_start_shell(task_id)
+                or os.getpgid(pid) != pid
             ):
                 raise TaskStoreError("受管 Shell 不可登记")
             info = subprocess.run(
@@ -513,7 +535,7 @@ class WorkerSupervisor:
 
     def _report_effect_allowed(self, task_id: str, run_id: str) -> bool:
         """放行正式问题/交付前，核对模型这一轮看到的要求。"""
-        if self._stop.is_set():
+        if self._stop_requested():
             return False
         with self.store._database() as db:
             return report_can_start(db, task_id, run_id)
@@ -661,14 +683,14 @@ class WorkerSupervisor:
             if report["run_id"] == run_id:
                 self.tasks.artifacts.reconcile_pending_report(
                     task_id, report["report_id"], confirm_exit=lambda *_: True,
-                    generation=self.tasks.generation if not self._stop.is_set() else None,
+                    generation=self.tasks.generation if not self._stop_requested() else None,
                 )
                 break
         else:
             if (
                 state["approval_id"] and state["status"] == "running"
                 and state["generation"] == self.tasks.generation
-                and not self.stopping.is_set() and not self._stop.is_set()
+                and not self.stopping.is_set() and not self._stop_requested()
             ):
                 self.tasks.approvals.complete_old_run(
                     task_id, state["approval_id"], confirm_exit=lambda *_: True,
@@ -680,7 +702,7 @@ class WorkerSupervisor:
                         "UPDATE runs SET status='ended',outcome=?,ended_at=CURRENT_TIMESTAMP"
                         " WHERE run_id=? AND status!='ended'", (outcome or "interrupted", run_id),
                     ).rowcount
-                    if changed and outcome == "completed_no_report" and not self._stop.is_set():
+                    if changed and outcome == "completed_no_report" and not self._stop_requested():
                         self.store._queue_pending_continue(
                             db, task_id, run_id, self.tasks.generation,
                         )

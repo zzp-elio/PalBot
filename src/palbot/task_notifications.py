@@ -1,4 +1,4 @@
-"""Telegram 首个后台闭环的单班调度和重要事件交接。"""
+"""后台调度和重要事件交接。"""
 
 import logging
 import threading
@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from palbot.task_outbox import OutboxPart
+from palbot.task_store import WORKER_LIMIT, TaskStoreError
 from palbot.tasks import TaskCoordinator
 from palbot.tool_context import ToolContext, worker_environment
 from palbot.worker_runtime import WorkerSupervisor
@@ -15,6 +16,13 @@ from palbot.worker_runtime import WorkerSupervisor
 logger = logging.getLogger(__name__)
 _COOLDOWN = 60.0
 _IMMEDIATE = 5
+QUEUE_REASONS = {
+    "capacity": "后台执行席位已满",
+    "repository_busy": "等待同仓上一班确认停写",
+    "repository_unavailable": "项目仓库待核实",
+    "previous_generation": "等新的明确继续",
+    "rate_limit": "等待模型服务限流恢复",
+}
 
 
 class TaskDispatch:
@@ -23,9 +31,16 @@ class TaskDispatch:
         api_key: str, base_url: str, environment: Mapping[str, str],
         entrypoint: Sequence[str] = ("-m", "palbot.worker_main"),
         import_path: str | None = None, protected_paths: tuple[Path, ...] = (),
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.tasks = tasks
-        self.supervisor = supervisor
+        self._supervisors = (supervisor, *(
+            WorkerSupervisor(tasks, root=supervisor.root) for _ in range(WORKER_LIMIT - 1)
+        ))
+        self._claim: tuple[str, WorkerSupervisor] | None = None
+        self._schedule_lock = threading.Lock()
+        self._clock = clock
+        self._defer_until = 0.0
         self.model = model
         self.environment = {
             **worker_environment(environment),
@@ -46,6 +61,11 @@ class TaskDispatch:
     def stop(self) -> None:
         self.stopping.set()
         self.wake.set()
+        # 一把登记锁卡住时，其余班也能先看到自己的停服标志。
+        for supervisor in self._supervisors:
+            supervisor.stopping.set()
+        for supervisor in self._supervisors:
+            supervisor.request_shutdown(wait=False)
 
     def close(self) -> None:
         self.stop()
@@ -53,69 +73,119 @@ class TaskDispatch:
             self._thread.join(4)
             if self._thread.is_alive():
                 raise TimeoutError("任务调度尚未退出")
+        deadline = time.monotonic() + 14
+        for supervisor in self._supervisors:
+            if not supervisor.finished.wait(max(0, deadline - time.monotonic())):
+                raise TimeoutError("后台清理未结束，账本占用仍保留")
+        self._reconcile_inactive()
 
     @property
     def finished(self) -> bool:
-        return not self._thread.is_alive()
+        return self._claim is None and not self._thread.is_alive() and all(
+            supervisor.finished.is_set() for supervisor in self._supervisors
+        )
+
+    def _owner(self, run_id: str) -> WorkerSupervisor | None:
+        claim = self._claim
+        if claim is not None and claim[0] == run_id:
+            return claim[1]
+        return next((supervisor for supervisor in self._supervisors
+                     if supervisor.assigned_run_id == run_id), None)
 
     def reconcile_task(self, task_id: str) -> None:
         """明确继续时，先尝试核对已知执行的停写状态。"""
         row = self.tasks.store.get_task(task_id)
         if row is not None and row["execution"] in ("starting", "running"):
-            self.supervisor.reconcile(row["run_id"])
+            supervisor = self._owner(row["run_id"]) or self._supervisors[0]
+            supervisor.reconcile(row["run_id"])
+
+    def defer_starts_until(self, deadline: float) -> None:
+        """可信后端可延后新班，deadline 使用本调度器的单调时钟。"""
+        with self._schedule_lock:
+            self._defer_until = max(self._defer_until, deadline)
+        self.wake.set()
+
+    def queue_reason(self, run_id: str) -> str | None:
+        reason = self.tasks.store.queue_reason(run_id, self.tasks.generation)
+        if reason is None and self._clock() < self._defer_until:
+            return "rate_limit"
+        return reason
+
+    def _reconcile_inactive(self) -> None:
+        for run_id in self.tasks.store.active_worker_ids():
+            owner = self._owner(run_id)
+            if owner is None or owner.finished.is_set():
+                try:
+                    (owner or self._supervisors[0]).reconcile(run_id)
+                except (TaskStoreError, OSError) as exc:
+                    logger.debug("班次 %s 仍待核对（%s）", run_id, type(exc).__name__)
 
     def _run(self) -> None:
         while not self.stopping.is_set():
             self.wake.clear()
             try:
-                if self.supervisor.finished.is_set():
-                    self.tasks.approvals.expire_waiting()
-                    self.schedule_one()
+                self.tasks.approvals.expire_waiting()
+                self._reconcile_inactive()
+                for _ in self._supervisors:
+                    if not self.schedule_one():
+                        break
             except Exception:
                 logger.warning("任务调度暂未完成", exc_info=True)
             self.wake.wait(0.2)
 
-    def schedule_one(self) -> None:
-        """只挑当前代际、开着且没有未核实同仓写入者的班。"""
-        if self.stopping.is_set() or self.supervisor.stopping.is_set():
-            return
-        with self.tasks.store._database() as db:
-            row = db.execute(
-                "SELECT r.run_id,t.*,a.request_id,a.permission_mode,a.policy_revision,"
-                " a.sandbox_terminal FROM runs r JOIN tasks t USING(task_id)"
-                " LEFT JOIN worker_approvals a ON a.successor_run_id=r.run_id"
-                " WHERE r.generation=? AND r.status='queued' AND t.status='open'"
-                " AND NOT EXISTS (SELECT 1 FROM worker_executions e JOIN runs other USING(run_id)"
-                " WHERE e.repo_key=t.repo_path AND other.status!='ended') ORDER BY r.rowid LIMIT 1",
-                (self.tasks.generation,),
-            ).fetchone()
-        if row is None:
-            return
-        worker = ToolContext(
-            row["task_id"], row["sub_id"], row["run_id"], Path(row["task_dir"]),
-            row["policy_revision"] or "074", repo_path=Path(row["repo_path"])
-            if row["repo_path"] else None,
-            permission_mode=row["permission_mode"] or "turbo",
-            sandbox_terminal=bool(row["sandbox_terminal"]),
-            protected_paths=self.protected_paths,
-        )
-        self.supervisor.start(
-            worker, model=self.model, environment=self.environment, approval_id=row["request_id"],
-            entrypoint=self.entrypoint, import_path=self.import_path,
-        )
+    def schedule_one(self) -> bool:
+        """依资格选最早的一班，经耐久认领后才启动单班监督器。"""
+        with self._schedule_lock:
+            if self.stopping.is_set() or self._clock() < self._defer_until:
+                return False
+            active = self.tasks.store.active_worker_ids()
+            supervisor = next((slot for slot in self._supervisors
+                               if slot.finished.is_set() and not slot.stopping.is_set()
+                               and slot.assigned_run_id not in active), None)
+            if supervisor is None:
+                return False
+            row = self.tasks.store.next_worker(self.tasks.generation)
+            if row is None:
+                return False
+            worker = ToolContext(
+                row["task_id"], row["sub_id"], row["run_id"], Path(row["task_dir"]),
+                row["policy_revision"] or "074", repo_path=Path(row["repo_path"])
+                if row["repo_path"] else None,
+                permission_mode=row["permission_mode"] or "turbo",
+                sandbox_terminal=bool(row["sandbox_terminal"]),
+                protected_paths=self.protected_paths,
+            )
+            self._claim = (worker.run_id, supervisor)
+            try:
+                supervisor.start(
+                    worker, model=self.model, environment=self.environment,
+                    approval_id=row["request_id"], entrypoint=self.entrypoint,
+                    import_path=self.import_path,
+                )
+            finally:
+                self._claim = None
+            return True
 
     def progress(self, task: dict[str, Any]) -> dict[str, Any]:
-        snapshot = self.supervisor.snapshot()
+        supervisor = self._owner(task["run_id"])
+        snapshot = supervisor.snapshot() if supervisor is not None else {}
         if snapshot.get("run_id") == task["run_id"] and task["execution"] != "ended":
             return snapshot
         stage = task["execution"]
         if stage in ("running", "starting"):
             stage = "unconfirmed"
         return {"stage": stage, "awaiting_answer": task["status"] == "needs_input",
+                "queue_reason": self.queue_reason(task["run_id"]) if stage == "queued" else None,
                 "outcome": task["outcome"]}
 
     def force_stop(self, task_id: str, run_id: str) -> bool:
-        return self.supervisor.force_stop(run_id, task_id=task_id)
+        supervisor = self._owner(run_id)
+        return supervisor is not None and supervisor.force_stop(run_id, task_id=task_id)
+
+    def signal_pause(self, run_id: str) -> None:
+        supervisor = self._owner(run_id)
+        if supervisor is not None:
+            supervisor.signal_pause(run_id)
 
 
 class TaskNotifications:

@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import os
 import sqlite3
+import subprocess
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -12,7 +14,8 @@ from uuid import uuid4
 
 from palbot.task_schema import APPROVAL_SCHEMA, HANDOFF_SCHEMA, TELEGRAM_TURN_SCHEMA, WORKER_SCHEMA
 
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 6
+WORKER_LIMIT = 5
 _PAGE_SIZE = 20
 _SCHEMA = """
 CREATE TABLE tasks (
@@ -62,10 +65,43 @@ _TASK_JOINS = """
         SELECT run_id FROM runs WHERE task_id = t.task_id ORDER BY rowid DESC LIMIT 1
     )
 """
+_REPOSITORY_BUSY = """
+    EXISTS (
+        SELECT 1 FROM runs other LEFT JOIN worker_executions e USING(run_id)
+        JOIN tasks owner ON owner.task_id=other.task_id
+        WHERE other.status IN ('starting','running')
+          AND (e.repo_key=t.repo_key OR (e.repo_key IS NULL AND owner.repo_path IS NOT NULL))
+    )
+"""
+_ACTIVE_WORKERS = """
+    SELECT run_id FROM runs WHERE status IN ('starting','running')
+"""
 
 
 class TaskStoreError(ValueError):
     """可直接告知秘书的任务登记或查询错误。"""
+
+
+def repository_key(path: Path) -> str:
+    """归一 Git 共同目录，非 Git 项目使用绑定目录本身。"""
+    try:
+        root = path.resolve(strict=True)
+        if not root.is_dir():
+            raise TaskStoreError("repo_path 必须是可访问的已有目录")
+        # 调用方的 GIT_DIR 等设置不应改变所选项目的身份。
+        result = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            env={key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
+            | {"LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2, check=False,
+        )
+        if result.returncode == 0:
+            return str((root / result.stdout.removesuffix("\n")).resolve(strict=True))
+        if result.stderr.startswith("fatal: not a git repository"):
+            return str(root)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        raise TaskStoreError("无法核实项目仓库") from exc
+    raise TaskStoreError("无法核实项目仓库")
 
 
 class TaskStore:
@@ -77,7 +113,7 @@ class TaskStore:
         db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._database() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, _SCHEMA_VERSION):
+            if version not in (0, 1, 2, 3, 4, 5, _SCHEMA_VERSION):
                 raise TaskStoreError(f"不支持的任务账本版本：{version}")
             if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                 raise TaskStoreError("任务账本无法启用 WAL")
@@ -90,10 +126,32 @@ class TaskStore:
                 schema += HANDOFF_SCHEMA if version < 2 else ""
                 schema += APPROVAL_SCHEMA if version < 3 else ""
                 schema += WORKER_SCHEMA if version < 4 else ""
-                schema += TELEGRAM_TURN_SCHEMA
+                schema += TELEGRAM_TURN_SCHEMA if version < 5 else ""
+                repositories = {}
+                if version:
+                    for (path,) in db.execute(
+                        "SELECT DISTINCT repo_path FROM tasks WHERE repo_path IS NOT NULL",
+                    ).fetchall():
+                        try:
+                            repositories[path] = repository_key(Path(path))
+                        except TaskStoreError:
+                            repositories[path] = None
                 with db:
                     db.executescript(
-                        f"BEGIN IMMEDIATE; {schema} PRAGMA user_version={_SCHEMA_VERSION};"
+                        f"BEGIN IMMEDIATE; {schema}"
+                        "ALTER TABLE tasks ADD COLUMN repo_key TEXT;"
+                        "CREATE INDEX runs_dispatch ON runs(generation,status);"
+                        "CREATE INDEX runs_active_workers ON runs(status)"
+                        " WHERE status IN ('starting','running');"
+                        f"PRAGMA user_version={_SCHEMA_VERSION};"
+                    )
+                    db.executemany("UPDATE tasks SET repo_key=? WHERE repo_path=?",
+                                   ((key, path) for path, key in repositories.items()))
+                    db.execute(
+                        "UPDATE worker_executions SET repo_key=(SELECT t.repo_key"
+                        " FROM runs r JOIN tasks t USING(task_id)"
+                        " WHERE r.run_id=worker_executions.run_id)"
+                        " WHERE run_id IN (SELECT run_id FROM runs WHERE status!='ended')",
                     )
             # 版本匹配却缺表时尽早报错，防止把损坏的账本当空库。
             for table in (
@@ -175,7 +233,7 @@ class TaskStore:
         digest = self._digest(
             "delegate", title, goal, str(repo_path) if repo_path else None, *attachment_refs,
         )
-        canonical_repo = None
+        canonical_repo = key = repo_error = None
         if repo_path is not None:
             # 路径解析可能访问慢文件系统，在事务之外完成。
             try:
@@ -184,17 +242,24 @@ class TaskStore:
                     canonical_repo = str(resolved)
             except (OSError, RuntimeError):
                 pass
+            if canonical_repo is not None:
+                try:
+                    key = repository_key(Path(canonical_repo))
+                except TaskStoreError as exc:
+                    repo_error = exc
 
         with self._write() as db:
             if previous := self._replay(db, scope, intent_id, digest):
                 return self._receipt(db, previous)
+            if repo_error is not None:
+                raise repo_error
             if repo_path is not None and canonical_repo is None:
                 raise TaskStoreError("repo_path 必须是可访问的已有目录")
             task_id, sub_id = uuid4().hex, uuid4().hex
             db.execute(
-                "INSERT INTO tasks (task_id, sub_id, title, status, task_dir, repo_path)"
-                " VALUES (?, ?, ?, 'open', ?, ?)",
-                (task_id, sub_id, title, str(self.task_root / task_id), canonical_repo),
+                "INSERT INTO tasks (task_id,sub_id,title,status,task_dir,repo_path,repo_key)"
+                " VALUES (?,?,?,'open',?,?,?)",
+                (task_id, sub_id, title, str(self.task_root / task_id), canonical_repo, key),
             )
             db.execute("INSERT INTO task_requirements VALUES (?, 1, ?)", (task_id, goal))
             run_id = self._insert_run(db, task_id, generation, "delegate")
@@ -290,6 +355,46 @@ class TaskStore:
         if eligible and self._has_pending_continue(db, task_id, run_id):
             self._continue_run(db, task_id, generation)
 
+    def active_worker_ids(self) -> set[str]:
+        """包含握手预占和停写待核对的班。"""
+        with self._database() as db:
+            return {row[0] for row in db.execute(_ACTIVE_WORKERS)}
+
+    @staticmethod
+    def _launch_blocker(db: sqlite3.Connection, task_id: str) -> str | None:
+        row = db.execute(
+            "SELECT CASE WHEN t.repo_path IS NOT NULL AND t.repo_key IS NULL"
+            " THEN 'repository_unavailable' WHEN t.repo_key IS NOT NULL AND " + _REPOSITORY_BUSY +
+            " THEN 'repository_busy' WHEN (SELECT COUNT(*) FROM (" + _ACTIVE_WORKERS + "))>=?"
+            " THEN 'capacity' END FROM tasks t WHERE task_id=?",
+            (WORKER_LIMIT, task_id),
+        ).fetchone()
+        return row[0] if row else None
+
+    def queue_reason(self, run_id: str, generation: str) -> str | None:
+        with self._database() as db:
+            run = db.execute("SELECT * FROM runs WHERE run_id=? AND status='queued'",
+                             (run_id,)).fetchone()
+            if run is None:
+                return None
+            if run["generation"] != generation:
+                return "previous_generation"
+            return self._launch_blocker(db, run["task_id"])
+
+    def next_worker(self, generation: str) -> dict[str, Any] | None:
+        """依入队序选最早可运行班。同仓阻塞项不占执行席位。"""
+        with self._database() as db:
+            row = db.execute(
+                "SELECT r.run_id,t.*,a.request_id,a.permission_mode,a.policy_revision,"
+                " a.sandbox_terminal FROM runs r JOIN tasks t USING(task_id)"
+                " LEFT JOIN worker_approvals a ON a.successor_run_id=r.run_id"
+                " WHERE r.generation=? AND r.status='queued' AND t.status='open'"
+                " AND (t.repo_path IS NULL OR (t.repo_key IS NOT NULL AND NOT " + _REPOSITORY_BUSY +
+                ")) AND (SELECT COUNT(*) FROM (" + _ACTIVE_WORKERS + "))<?"
+                " ORDER BY r.rowid LIMIT 1", (generation, WORKER_LIMIT),
+            ).fetchone()
+        return dict(row) if row else None
+
     def list_tasks(self, query: str, *, offset: int = 0) -> dict[str, Any]:
         """按字面搜索任务，按最近登记的顺序逐页返回简要信息。"""
         term = query.casefold()
@@ -299,7 +404,7 @@ class TaskStore:
                 """
                 SELECT t.task_id, t.sub_id, substr(t.title,1,100) AS title, t.status,
                        substr(req.text,1,150) AS goal_preview, r.status AS execution,
-                       t.created_at
+                       r.run_id,r.outcome,t.created_at
                 """ + _TASK_JOINS + """
                 WHERE instr(casefold(t.title), ?) OR instr(casefold(req.text), ?)
                    OR t.task_id=? OR t.sub_id=? OR ?=''

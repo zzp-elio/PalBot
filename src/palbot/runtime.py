@@ -161,10 +161,10 @@ class Runtime:
 
     def stop(self) -> None:
         """立即停收并请求中断，供界面退出时调用。"""
-        if self.workers is not None:
-            self.workers.request_shutdown()
         if self.task_dispatch is not None:
             self.task_dispatch.stop()
+        elif self.workers is not None:
+            self.workers.request_shutdown()
         with self._lock:
             self._closed = True
             self._wake.set()
@@ -184,10 +184,10 @@ class Runtime:
                 self._history_closed = True
             if get_approval_handler() == self._approve:
                 set_approval_handler(None)
-        if self.workers is not None:
-            self.workers.close()
         if self.task_dispatch is not None:
             self.task_dispatch.close()
+        elif self.workers is not None:
+            self.workers.close()
 
     @property
     def busy(self) -> bool:
@@ -576,7 +576,9 @@ def open_runtime(
                     runtime.close()
         finally:
             # 超时后监督线程可能仍在交接。账本无常驻连接，不能提前封住它的写入。
-            if (workers is None or workers.finished.is_set()) and (
-                runtime is None or runtime.task_handlers_stopped
+            if (
+                (workers is None or workers.finished.is_set())
+                and (runtime is None or runtime.task_handlers_stopped)
+                and not store.active_worker_ids()
             ):
                 store.close()

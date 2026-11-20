@@ -1,5 +1,6 @@
 """秘书任务工具的输入校验与任务账本协调。"""
 
+import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -52,9 +53,15 @@ class TaskCoordinator:
             record_initial=self.dispatch is not None,
         )
         if self.dispatch is not None:
+            if receipt["execution"] == "queued":
+                # 登记已经提交。附加的状态查询失败时，仍须如实返回受理回执。
+                try:
+                    receipt["queue_reason"] = self.dispatch.queue_reason(receipt["run_id"])
+                except (sqlite3.Error, TaskStoreError):
+                    pass
             self.dispatch.wake.set()
         return {**receipt, "scheduler_ready": self.dispatch is not None,
-                "message": "已受理，请查询实际执行状态。" if self.dispatch else NOT_SCHEDULED}
+                "message": "已受理，请查看班次状态。" if self.dispatch else NOT_SCHEDULED}
 
     def list_tasks(self, query: str = "", offset: int = 0) -> dict[str, Any]:
         """搜索已有任务，空查询列出最近登记的任务。"""
@@ -62,8 +69,11 @@ class TaskCoordinator:
             raise TaskStoreError("query 必须是文字")
         if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
             raise TaskStoreError("offset 必须是有效的非负整数")
-        return {**self.store.list_tasks(query.strip(), offset=offset),
-                "scheduler_ready": self.dispatch is not None}
+        result = self.store.list_tasks(query.strip(), offset=offset)
+        if self.dispatch is not None:
+            for row in result["tasks"]:
+                row["progress"] = self.dispatch.progress(row)
+        return {**result, "scheduler_ready": self.dispatch is not None}
 
     def get_task(self, task_id: str) -> dict[str, Any]:
         """按任务 ID 查原目标、负责人和执行记录。"""
@@ -220,7 +230,7 @@ class TaskCoordinator:
             receipt = self.store._receipt(db, run_id)
         if self.dispatch is not None:
             if notify_stop:
-                self.dispatch.supervisor.signal_pause(run_id)
+                self.dispatch.signal_pause(run_id)
             self.dispatch.wake.set()
         return receipt
 
