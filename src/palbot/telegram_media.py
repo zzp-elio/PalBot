@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import unquote
 
 import av
 import httpx
@@ -83,12 +84,20 @@ def _attachment(message: Message) -> _Attachment:
     return _Attachment(media.file_id, media.file_size, name, kind)
 
 
+def media_descriptor(message: Message) -> dict:
+    """保存下载所需的文件 ID 和类型，不保存远端下载链接。"""
+    return asdict(_attachment(message))
+
+
 async def _download(bot: Bot, client: httpx.AsyncClient, item: _Attachment, target: Path) -> None:
     file = await bot.get_file(item.file_id)
     if file.file_size is not None and file.file_size > MAX_DOWNLOAD_BYTES:
         raise MediaRejected(_TOO_LARGE)
     url = file.file_path
-    if not url or not url.startswith(f"{bot.base_file_url}/"):
+    prefix = f"{bot.base_file_url}/"
+    if not url or not url.startswith(prefix) or any(
+        part in ("", ".", "..") for part in unquote(url[len(prefix):]).split("/")
+    ):
         raise MediaRejected("Telegram 没有返回可下载的附件。")
     async with client.stream("GET", url) as response:
         response.raise_for_status()
@@ -160,6 +169,7 @@ async def receive_attachments(bot: Bot, messages: list[Message]) -> list[Path]:
                 stem = Path(item.name).stem[:50]
                 path = folder / f"{stem}{ext}"
                 await _download(bot, client, item, path)
-                paths.append(_validate(path, item.kind))
-        store = MediaStore()
-        return [Path(store.save_file(path)["file_path"]) for path in paths]
+                paths.append(await asyncio.to_thread(_validate, path, item.kind))
+        store = MediaStore(durable=True)
+        return [Path((await asyncio.to_thread(store.save_file, path, durable=True))["file_path"])
+                for path in paths]

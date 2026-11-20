@@ -134,6 +134,8 @@ def send_user_message(
         return ToolResult(
             "未送达：回合已取消。", outcome="cancelled", error_code="cancelled",
         )
+    except FileDeliveryError as exc:
+        return ToolResult(str(exc), outcome="error", error_code=exc.error_code, executed=True)
     except TimeoutError as exc:
         event(
             logger, "message.delivery_failed", level=logging.WARNING, exc_info=True,
@@ -445,8 +447,9 @@ def send_user_file(
             logger, "file.delivery_failed", level=logging.WARNING, exc_info=True,
             stack_only=True, error_code=exc.error_code, error_type=type(exc).__name__,
         )
+        detail = str(exc) if exc.error_code == "delivery_unknown" else f"未送达：{exc}"
         return ToolResult(
-            f"未送达：{exc}", outcome="error", error_code=exc.error_code,
+            detail, outcome="error", error_code=exc.error_code,
             error_type=type(exc).__name__, executed=True,
         )
     except FileNotFoundError:

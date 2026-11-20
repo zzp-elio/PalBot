@@ -11,9 +11,12 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from PIL import Image
+
+from palbot.session import sync_directory
 
 logger = logging.getLogger(__name__)
 
@@ -140,10 +143,14 @@ def _convert_heic_to_jpeg_if_possible(data: bytes, ext: str) -> tuple[bytes, str
 class MediaStore:
     """媒体资产管理器。统一负责文件的 SHA-256 去重持久化、元数据提取与尺寸压缩。"""
 
-    def __init__(self, base_dir: Path | str | None = None) -> None:
+    def __init__(self, base_dir: Path | str | None = None, *, durable: bool = False) -> None:
         self.base_dir = Path(base_dir) if base_dir else DEFAULT_MEDIA_DIR
         self.blobs_dir = self.base_dir / "blobs"
         self.meta_dir = self.base_dir / "meta"
+        if durable and any(path.is_symlink() for path in (
+            self.base_dir, self.blobs_dir, self.meta_dir,
+        )):
+            raise OSError("媒体目录已被重定向")
         self.blobs_dir.mkdir(parents=True, exist_ok=True)
         self.meta_dir.mkdir(parents=True, exist_ok=True)
 
@@ -152,6 +159,7 @@ class MediaStore:
         path_or_bytes: Path | str | bytes,
         filename: str | None = None,
         mime_type: str | None = None,
+        *, durable: bool = False,
     ) -> dict[str, Any]:
         """保存媒体文件到资产库，自动计算 SHA-256 并去重，返回轻量 MediaRef 字典。"""
         if isinstance(path_or_bytes, (str, Path)):
@@ -196,7 +204,9 @@ class MediaStore:
                 detected_mime = "audio/mpeg"
 
         blob_path = self.blobs_dir / f"{digest}{ext}"
-        if not blob_path.exists():
+        if durable:
+            self._publish(blob_path, data)
+        elif not blob_path.exists():
             blob_path.write_bytes(data)
 
         media_ref: dict[str, Any] = {
@@ -211,11 +221,29 @@ class MediaStore:
         }
 
         meta_path = self.meta_dir / f"{digest}.json"
-        if not meta_path.exists():
+        if durable:
+            self._publish(meta_path, json.dumps(media_ref, ensure_ascii=False).encode())
+            sync_directory(self.base_dir)
+            sync_directory(self.base_dir.parent)
+        elif not meta_path.exists():
             meta_str = json.dumps(media_ref, ensure_ascii=False, indent=2)
             meta_path.write_text(meta_str, encoding="utf-8")
 
         return media_ref
+
+    def _publish(self, target: Path, data: bytes) -> None:
+        if any(path.is_symlink() for path in (self.base_dir, target.parent, target)):
+            raise OSError("媒体路径已被重定向")
+        with NamedTemporaryFile(dir=target.parent, delete=False) as output:
+            staging = Path(output.name)
+            try:
+                output.write(data)
+                output.flush()
+                os.fsync(output.fileno())
+                os.replace(staging, target)
+                sync_directory(target.parent)
+            finally:
+                staging.unlink(missing_ok=True)
 
     def get_file(self, media_id: str) -> Path | None:
         """根据 media_id (sha256:...) 查询本地对应的文件路径。"""

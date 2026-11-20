@@ -173,3 +173,22 @@ CREATE TABLE request_telegram_inputs (
 CREATE VIEW all_request_inputs AS
     SELECT * FROM request_inputs UNION ALL SELECT * FROM request_telegram_inputs;
 """
+
+TELEGRAM_INBOX_SCHEMA = """
+CREATE TABLE telegram_cursors (
+    scope TEXT PRIMARY KEY NOT NULL,
+    next_offset INTEGER NOT NULL,
+    recorded_at REAL NOT NULL
+);
+CREATE TABLE telegram_envelopes (
+    scope TEXT NOT NULL,
+    update_id INTEGER NOT NULL,
+    message_id TEXT UNIQUE REFERENCES telegram_inputs(message_id),
+    envelope TEXT NOT NULL,
+    state TEXT NOT NULL
+        CHECK (state IN ('accepted','preparing','ready','handed','handled','failed')),
+    attachments TEXT,
+    error TEXT,
+    PRIMARY KEY (scope, update_id)
+);
+"""

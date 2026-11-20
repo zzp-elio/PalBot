@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
+import sqlite3
+import stat
 import threading
 import time
 from collections import deque
@@ -24,6 +28,7 @@ from telegram import (
     InputFile,
     LinkPreviewOptions,
     Message,
+    MessageEntity,
     Update,
 )
 from telegram.error import (
@@ -40,11 +45,12 @@ from telegram.ext import Application, CallbackQueryHandler, ContextTypes, Messag
 from palbot.input import QuestionReply
 from palbot.logs import event
 from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView
+from palbot.session import sync_directory
 from palbot.task_notifications import QUEUE_REASONS
 from palbot.task_outbox import OutboxPart, SendResult
 from palbot.task_store import TaskStoreError
 from palbot.telegram_format import MESSAGE_LIMIT, format_short_message
-from palbot.telegram_media import MediaRejected, receive_attachments
+from palbot.telegram_media import MediaRejected, media_descriptor, receive_attachments
 from palbot.tools import (
     ApprovalDecision,
     ApprovalRequest,
@@ -77,6 +83,10 @@ _COMMANDS = (
     ("cancel", "取消当前回合"),
     ("start", "了解这个入口"),
     ("help", "查看可用命令"),
+)
+_RECEIPT_COMMANDS = (
+    ("inbox", "查看已收但需核对的消息"),
+    ("outbox", "查看待发和发送结果待核对的分段"),
 )
 _TASK_COMMANDS = (
     ("tasks", "列出后台任务"),
@@ -161,8 +171,11 @@ class TelegramEntrance:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._shutdown: asyncio.Event | None = None
         self._app: Application | None = None
+        self._inbox = runtime.telegram_inbox
+        self._scope = ""
         self._sending = asyncio.Lock()
         self._outbound: set[asyncio.Task] = set()
+        self._inline_outbox: set[str] = set()
         self._incoming: deque[_Incoming] = deque()
         self._receiver: asyncio.Task[None] | None = None
         self._pending: _PendingApproval | None = None
@@ -172,6 +185,7 @@ class TelegramEntrance:
             started=lambda: self._schedule(self._start_turn),
             finished=lambda: self._schedule(self._end_turn),
             reply=self._post_reply,
+            enqueue_reply=self._enqueue_reply if runtime.tasks is not None else None,
             notice=self._post_turn_notice,
             # 完整输出由 TaskInbox 落盘，聊天里只提示任务已完成。
             notification=lambda notice: self.post(notice.text.split("\n", 1)[0]),
@@ -241,12 +255,12 @@ class TelegramEntrance:
             Application.builder().token(self.config.token)
             .connect_timeout(5).read_timeout(5).write_timeout(5)
             .get_updates_connect_timeout(5).get_updates_read_timeout(5)
+            .updater(None)
             .build()
         )
         app.add_handler(MessageHandler(filters.ALL, self.on_message))
         app.add_handler(CallbackQueryHandler(self.on_callback))
         app.add_error_handler(self._on_update_error)
-        assert app.updater is not None
         try:
             async with app:
                 await self._poll_updates(app)
@@ -255,19 +269,14 @@ class TelegramEntrance:
             await app.bot.shutdown()
 
     async def _poll_updates(self, app: Application) -> None:
-        updater = app.updater
-        assert updater is not None
+        if self._inbox is None:
+            raise TaskStoreError("Telegram 拉取需要任务账本")
         await app.start()
         self._app = app
         try:
-            await updater.start_polling(
-                timeout=15, allowed_updates=["message", "callback_query"],
-                bootstrap_retries=0, error_callback=self._on_poll_error,
-            )
             self._track(self._register_commands(app))
-            if self.runtime.task_dispatch is not None:
-                self._track(self._task_delivery_loop())
-            await asyncio.Future()
+            self._track(self._task_delivery_loop())
+            await self._poll_durable(app)
         finally:
             self._end_turn()
             receiver = self._cancel_incoming()
@@ -278,17 +287,73 @@ class TelegramEntrance:
             for task in outbound:
                 task.cancel()
             try:
-                if updater.running:
-                    # RetryAfter 的休眠由 PTB 管理，退出无需等完限流间隔。
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(updater.stop(), timeout=6)
-            finally:
                 await app.stop()
+            finally:
                 await asyncio.gather(*outbound, return_exceptions=True)
+
+    async def _poll_durable(self, app: Application) -> None:
+        """远端确认只依据已提交的游标，不经过 PTB 内存确认层。"""
+        assert self._inbox is not None
+        self._scope = f"{app.bot.id}:{self.config.owner_id}"
+        await app.bot.delete_webhook(drop_pending_updates=False)
+        while not self._closing.is_set():
+            try:
+                await self._poll_once(app)
+            except RetryAfter as exc:
+                wait = exc.retry_after
+                seconds = wait.total_seconds() if hasattr(wait, "total_seconds") else wait
+                await asyncio.sleep(seconds)
+            except (NetworkError, OSError, sqlite3.Error) as exc:
+                self._on_poll_error(exc)
+                await asyncio.sleep(1)
+
+    async def _poll_once(self, app: Application) -> None:
+        assert self._inbox is not None
+        updates = await app.bot.get_updates(
+            offset=self._inbox.offset(self._scope), timeout=15,
+            allowed_updates=["message", "callback_query"],
+        )
+        for update in sorted(updates, key=lambda item: item.update_id):
+            if self._closing.is_set():
+                return
+            envelope = self._envelope(update) if self._authorized(update) else None
+            if self._inbox.receive(self._scope, update.update_id, envelope):
+                await app.process_update(update)
+
+    def _message_ids(self, messages: list[Message]) -> tuple[str, ...]:
+        return tuple(f"tg:{self.config.owner_id}:{message.message_id}" for message in messages)
+
+    def _envelope(self, update: Update) -> dict | None:
+        if update.callback_query:
+            query = update.callback_query
+            return {"kind": "callback", "query_id": query.id,
+                    "message_id": query.message.message_id if query.message else None}
+        message = update.message
+        if message is None:
+            return None
+        origin = self._reply_origin(message)
+        text = (message.text or "").strip()
+        media = None
+        if not text:
+            try:
+                media = media_descriptor(message)
+            except MediaRejected:
+                if not any((message.photo, message.voice, message.audio, message.document,
+                            message.video, message.video_note, message.animation)):
+                    return None
+        return {
+            "kind": "text" if text else "media",
+            "message_id": message.message_id, "input_id": self._message_ids([message])[0],
+            "text": text, "caption": message.caption, "album": message.media_group_id,
+            "reply_to": origin,
+            "media": media,
+        }
 
     async def _register_commands(self, app: Application) -> None:
         try:
             commands = _COMMANDS + (_TASK_COMMANDS if self.runtime.task_dispatch else ())
+            if self._inbox is not None:
+                commands += _RECEIPT_COMMANDS
             await app.bot.set_my_commands([BotCommand(*entry) for entry in commands])
         except Exception as exc:
             logger.warning("Telegram 命令菜单登记失败（%s）。", _failure_reason(exc))
@@ -315,7 +380,9 @@ class TelegramEntrance:
         if not self._authorized(update) or message is None:
             return
         text = (message.text or "").strip()
-        if text and self._handle_command(text):
+        if text and self._handle_command(text, update_id=update.update_id):
+            if self._inbox is not None:
+                self._inbox.mark(self._message_ids([message]), "handled")
             return
         if text and self._receiver is None:
             self._submit(text, messages=[message])
@@ -325,26 +392,46 @@ class TelegramEntrance:
         )):
             self._queue_incoming(message)
 
-    def _handle_command(self, text: str) -> bool:
+    def _handle_command(self, text: str, *, update_id: int | None = None) -> bool:
         command = text.split(maxsplit=1)[0].partition("@")[0]
         if self.runtime.task_dispatch is not None and self._task_command(command, text.split()[1:]):
             return True
+        if self._inbox is not None and command in ("/inbox", "/outbox"):
+            if command == "/inbox":
+                rows = self._inbox.unhandled(self._scope, excluding=update_id)
+                lines = []
+                for row in rows:
+                    envelope = json.loads(row["envelope"])
+                    preview = envelope["text"] or envelope["caption"] or "附件"
+                    lines.append(f"{row['message_id']} · {row['state']} · {row['error'] or ''}"
+                                 f" {row['request_status'] or ''}\n{preview[:120]}")
+            else:
+                lines = [f"{r['outbox_id']} #{r['part'] + 1} · {r['status']} · {r['receipt'] or ''}"
+                         for r in self.runtime.tasks.outbox.unresolved()]
+            self.post("\n".join(lines) or "没有待核对的消息。")
+            return True
         if command in ("/start", "/help"):
             self.runtime.mark_spoke(self.view)
-            extra = "\n".join(f"/{name} · {text}" for name, text in _TASK_COMMANDS)
-            self.post(_HELP + ("\n" + extra if self.runtime.task_dispatch else ""))
+            commands = _TASK_COMMANDS if self.runtime.task_dispatch else ()
+            commands += _RECEIPT_COMMANDS if self._inbox else ()
+            extra = "\n".join(f"/{name} · {text}" for name, text in commands)
+            self.post(_HELP + ("\n" + extra if extra else ""))
         elif text in ("/exit", "/quit"):
             self.runtime.mark_spoke(self.view)
             self.post("请在运行 PalBot 的终端里退出。")
         elif (notice := self.runtime.command(text, self.view)) is not None:
             if text == "/cancel":
                 self._end_turn()
-                deferred = [batch.messages[0].text for batch in self._incoming]
+                deferred = [batch.messages for batch in self._incoming if batch.messages[0].text]
+                for batch in self._incoming:
+                    if self._inbox is not None and not batch.messages[0].text:
+                        self._inbox.mark(
+                            self._message_ids(batch.messages), "failed", "用户取消附件",
+                        )
                 receiver = self._receiver
                 self._cancel_incoming()
-                for line in deferred:
-                    if line and line.strip():
-                        self._submit(line.strip())
+                for messages in deferred:
+                    self._submit(messages[0].text.strip(), messages=messages)
                 if receiver is not None and notice == "当前没有进行中的回合。":
                     notice = "已取消待接收的附件。"
             self.post(notice)
@@ -357,6 +444,7 @@ class TelegramEntrance:
         if command[1:] not in dict(_TASK_COMMANDS):
             return False
         tasks = dispatch.tasks
+        keyboard = None
         try:
             if command == "/tasks" and not args:
                 rows = tasks.list_tasks()["tasks"]
@@ -374,6 +462,12 @@ class TelegramEntrance:
                     f"{progress.get('label') or task.get('continuation_blocked') or ''}\n"
                     f"上次检查点 {checkpoint['text'] if checkpoint else '尚无'}"
                 )
+                if task["execution"] in ("starting", "running"):
+                    keyboard = InlineKeyboardMarkup([[
+                        InlineKeyboardButton(
+                            "强停这班", callback_data=f"task-stop:{task['run_id']}",
+                        ),
+                    ]])
             elif command == "/task_stop" and len(args) == 2:
                 notice = (
                     "已请求强停，等待停写核对。" if dispatch.force_stop(*args)
@@ -389,7 +483,7 @@ class TelegramEntrance:
                 notice = "参数不完整。请用 /tasks 查任务 ID，用 /task 查班次 ID。"
         except TaskStoreError as exc:
             notice = str(exc)
-        self.post(notice)
+        self.post(notice, keyboard=keyboard)
         return True
 
     @staticmethod
@@ -413,22 +507,31 @@ class TelegramEntrance:
     ) -> None:
         if self._closing.is_set():
             return
-        dispatch = self.runtime.task_dispatch
-        if dispatch is not None and messages:
-            ids = tuple(f"tg:{self.config.owner_id}:{msg.message_id}" for msg in messages)
-            origin = next((msg.reply_to_message for msg in messages if msg.reply_to_message), None)
-            question = dispatch.tasks.question_for_reply(
-                self.config.owner_id, origin.message_id,
+        if self.runtime.tasks is not None and messages:
+            ids = self._message_ids(messages)
+            prepared = self._inbox is not None and self._inbox.contains(ids[0])
+            if prepared and not self._inbox.prepare(ids, attachments or []):
+                return
+            origin = next((mid for msg in messages if (mid := self._reply_origin(msg))), None)
+            question = self.runtime.tasks.question_for_reply(
+                self.config.owner_id, origin,
             ) if origin else None
             reply = QuestionReply(*question, text) if question else None
             self.runtime.submit(
                 text, self.view, attachments, source_ids=ids, question_reply=reply,
+                telegram_prepared=prepared,
             )
             return
         if attachments:
             self.runtime.submit(text, self.view, attachments)
         else:
             self.runtime.submit(text, self.view)
+
+    def _reply_origin(self, message: Message) -> int | None:
+        origin = message.reply_to_message
+        if origin is not None and origin.chat_id == self.config.owner_id:
+            return origin.message_id
+        return None
 
     def _queue_incoming(self, message: Message) -> None:
         now = asyncio.get_running_loop().time()
@@ -458,10 +561,13 @@ class TelegramEntrance:
                     await asyncio.sleep(delay)
                 self._incoming.popleft()
                 messages = sorted(batch.messages, key=lambda message: message.message_id)
-                if messages[0].text:
-                    self._submit(messages[0].text.strip(), messages=messages)
-                else:
-                    await self._receive_media(messages)
+                try:
+                    if messages[0].text:
+                        self._submit(messages[0].text.strip(), messages=messages)
+                    else:
+                        await self._receive_media(messages)
+                except (OSError, sqlite3.Error, TaskStoreError) as exc:
+                    self._error("收件交接暂缓", exc)
         finally:
             if self._receiver is asyncio.current_task():
                 self._receiver = None
@@ -469,9 +575,20 @@ class TelegramEntrance:
     async def _receive_media(self, messages: list[Message]) -> None:
         if self._app is None:
             return
+        ids = self._message_ids(messages)
+        if self._inbox is not None:
+            self._inbox.mark(ids, "preparing")
         try:
             attachments = await receive_attachments(self._app.bot, messages)
+            if self._inbox is not None:
+                await self._transcribe_attachments(messages, attachments)
+        except asyncio.CancelledError:
+            if self._inbox is not None and not self._closing.is_set():
+                self._inbox.mark(ids, "failed", "用户取消附件")
+            raise
         except MediaRejected as exc:
+            if self._inbox is not None:
+                self._inbox.mark(ids, "failed", str(exc))
             self.post(str(exc))
         except Exception as exc:
             # 下载链接可能含 bot token，只记分类和脱敏栈，不记正文或文件内容。
@@ -479,11 +596,30 @@ class TelegramEntrance:
                 logger, "telegram.attachment_failed", level=logging.WARNING, exc_info=True,
                 stack_only=True, error_type=type(exc).__name__, error_code="receive_failed",
             )
+            if self._inbox is not None:
+                self._inbox.mark(ids, "failed", "附件准备失败")
             self.post("附件接收失败，请重新发送。")
         else:
             caption = "\n".join(message.caption.strip() for message in messages
                                 if message.caption and message.caption.strip())
             self._submit(caption, attachments, messages=messages)
+
+    async def _transcribe_attachments(self, messages: list[Message], paths: list[Path]) -> None:
+        """在媒体队列填充既有转写缓存，避免让秘书回合等待下载或识别。"""
+        transcriber = self.runtime.transcriber
+        if transcriber is None or transcriber.unavailable_reason() is not None:
+            return
+        for message, path in zip(messages, paths, strict=True):
+            if media_descriptor(message)["kind"] != "audio":
+                continue
+            digest = await asyncio.to_thread(
+                lambda audio_path=path: hashlib.sha256(audio_path.read_bytes()).hexdigest(),
+            )
+            transcript, _reason = await asyncio.to_thread(
+                transcriber.transcribe, f"sha256:{digest}", path,
+            )
+            if transcript is None:
+                raise MediaRejected("音频转写未完成，附件已保存，暂未交给秘书。")
 
     async def _task_delivery_loop(self) -> None:
         while not self._closing.is_set():
@@ -497,61 +633,189 @@ class TelegramEntrance:
             await asyncio.sleep(0.25)
 
     async def _deliver_task_outbox_once(self) -> None:
-        dispatch = self.runtime.task_dispatch
-        if dispatch is None or self._app is None or self._closing.is_set():
+        if self.runtime.tasks is None or self._app is None or self._closing.is_set():
             return
-        outbox = dispatch.tasks.outbox
+        outbox = self.runtime.tasks.outbox
         for outbox_id in outbox.ready(now=time.time()):
+            if outbox_id not in self._inline_outbox:
+                await self._deliver_outbox(outbox_id, one=True)
+
+    async def _deliver_outbox(
+        self, outbox_id: str, *, one: bool = False, control: TurnControl | None = None,
+        confirm: bool = False,
+    ) -> Message | None:
+        outbox = self.runtime.tasks.outbox
+        sent: list[Message] = []
+        while True:
+            if control is not None:
+                control.raise_if_cancelled()
             part = outbox.claim_outbox(outbox_id, now=time.time())
             if part is None:
-                continue
+                return sent[-1] if sent else None
             try:
                 item = OutboxPart(part["kind"], part["payload"])
-                result = await self._send_task_part(item)
+                result = await self._send_task_part(item, control=control, sent=sent)
             except asyncio.CancelledError:
                 outbox.complete_outbox(outbox_id, part["part"], part["claim_id"],
                                        SendResult("unknown", "关闭中，结果待核对"))
                 raise
-            outbox.complete_outbox(outbox_id, part["part"], part["claim_id"], result)
+            try:
+                outbox.complete_outbox(outbox_id, part["part"], part["claim_id"], result)
+            except (OSError, sqlite3.Error, TaskStoreError):
+                if confirm:
+                    raise self._delivery_unknown(outbox_id) from None
+                raise
+            if confirm and result.status == "unknown":
+                raise self._delivery_unknown(outbox_id)
+            if result.status != "sent":
+                return None
+            with suppress(sqlite3.Error, OSError, FileDeliveryError):
+                if spool := item.payload.get("spool"):
+                    path = self._spool_path(spool)
+                    path.unlink(missing_ok=True)
+                    path.parent.rmdir()
+                outbox.clear_sent_payloads(outbox_id)
+            if one:
+                return sent[-1] if sent else None
 
-    async def _send_task_part(self, part: OutboxPart) -> SendResult:
+    async def _send_task_part(
+        self, part: OutboxPart, *, control: TurnControl | None = None,
+        sent: list[Message] | None = None,
+    ) -> SendResult:
         if self._app is None or self._closing.is_set():
             return SendResult("definite_failure", "入口未开始发送", time.time() + 3)
         try:
             file = None
-            tasks = self.runtime.task_dispatch.tasks
+            tasks = self.runtime.tasks
             if request_id := part.payload.get("request_id"):
                 active = tasks.approvals.approval_for_display(
                     part.payload["approval_task"], request_id,
                 )
                 if active is None:
                     return SendResult("definite_failure", "审批已失效")
+            if (key := part.payload.get("approval_key")) and (
+                self._pending is None or self._pending.key != key
+                or self._pending.control.cancelled or time.monotonic() >= self._pending.deadline
+            ):
+                return SendResult("definite_failure", "审批已失效")
             if part.kind == "file":
-                resolved = tasks.artifacts.resolve_delivery_artifact(**part.payload)
-                # 沿用 send_user_file 的路径权限，验证固定交付解析出的路径。
-                file = UserFile(await asyncio.to_thread(safe_path, str(resolved)), "", True)
+                if spool := part.payload.get("spool"):
+                    file = UserFile(self._spool_path(spool), part.payload["caption"],
+                                    part.payload["as_document"])
+                else:
+                    resolved = tasks.artifacts.resolve_delivery_artifact(**part.payload)
+                    # 固定交付沿用 send_user_file 的路径权限。
+                    file = UserFile(await asyncio.to_thread(safe_path, str(resolved)), "", True)
             async with self._sending:
+                if control is not None and control.cancelled:
+                    return SendResult("definite_failure", "发送前取消")
                 bot = self._app.bot
                 if file:
-                    response = await self._upload_user_file(bot, file, None)
+                    response = await self._upload_user_file(bot, file, control)
                 else:
-                    response = await bot.send_message(
-                        chat_id=self.config.owner_id, text=self._redact(part.payload["text"]),
-                        link_preview_options=_NO_PREVIEW,
-                    )
+                    response = await self._send_text_part(bot, part.payload)
+            if sent is not None:
+                sent.append(response)
             return SendResult("sent", f"tg:{self.config.owner_id}:{response.message_id}")
         except RetryAfter as exc:
             wait = exc.retry_after
             seconds = wait.total_seconds() if hasattr(wait, "total_seconds") else float(wait)
             return SendResult("definite_failure", "Telegram 限流", time.time() + seconds)
         except (BadRequest, Forbidden, InvalidToken, TaskStoreError, PermissionError,
+                FileNotFoundError,
                 FileDeliveryError) as exc:
             return SendResult("definite_failure", f"未发送：{type(exc).__name__}")
         except Exception:
             return SendResult("unknown", "Telegram 未返回可验证的送达回执")
 
-    def post(self, text: str) -> None:
+    async def _send_text_part(self, bot: Bot, payload: dict) -> Message:
+        options = {
+            "chat_id": self.config.owner_id, "link_preview_options": _NO_PREVIEW,
+        }
+        if entities := payload.get("entities"):
+            options["entities"] = [MessageEntity.de_json(entity, bot) for entity in entities]
+        if keyboard := payload.get("keyboard"):
+            options["reply_markup"] = InlineKeyboardMarkup.de_json(keyboard, bot)
+        try:
+            return await bot.send_message(text=self._redact(payload["text"]), **options)
+        except BadRequest as exc:
+            if not entities or not any(marker in str(exc).lower() for marker in (
+                "can't parse entities", "unsupported start tag",
+            )):
+                raise
+            options.pop("entities")
+            return await bot.send_message(text=payload["plain"], **options)
+
+    def _text_parts(
+        self, text: str, formatted: bool, keyboard: InlineKeyboardMarkup | None = None,
+        approval_key: str | None = None,
+    ) -> tuple[OutboxPart, ...]:
+        clean = self._redact(text)
+        if formatted and keyboard is None and (rendered := format_short_message(clean)):
+            body, entities = rendered
+            return (OutboxPart("text", {"text": body, "plain": clean,
+                                        "entities": [entity.to_dict() for entity in entities]}),)
+        limit = MESSAGE_LIMIT - _APPROVAL_RESULT_SPACE if keyboard else MESSAGE_LIMIT
+        parts = [{"text": chunk} for chunk in _chunks(clean, limit)]
+        if keyboard and parts:
+            parts[-1]["keyboard"] = keyboard.to_dict()
+        if approval_key is not None:
+            for part in parts:
+                part["approval_key"] = approval_key
+        return tuple(OutboxPart("text", part) for part in parts)
+
+    def _enqueue_reply(self, identity: str, text: str) -> None:
+        """回合线程在标记已处理前同步提交最终正文的出站意图。"""
+        parts = self._text_parts(text, True)
+        if parts:
+            outbox_id = self.runtime.tasks.outbox.enqueue(f"tg:turn:{identity}", parts)
+            self._schedule(self._post_outbox, outbox_id)
+
+    def _post_outbox(self, outbox_id: str) -> None:
+        self._track(self._flush_enqueued(outbox_id))
+
+    async def _flush_enqueued(self, outbox_id: str) -> None:
+        try:
+            await self._deliver_outbox(outbox_id)
+        except (OSError, sqlite3.Error, TaskStoreError) as exc:
+            self._error("发送交接暂缓", exc)
+
+    @staticmethod
+    def _delivery_unknown(outbox_id: str = "") -> FileDeliveryError:
+        detail = f"（{outbox_id}）" if outbox_id else ""
+        return FileDeliveryError(
+            f"发送结果待核对{detail}。请查看 /outbox，等待明确要求后才重发。",
+            "delivery_unknown",
+        )
+
+    async def _send_inline(
+        self, outbox_id: str, parts: tuple[OutboxPart, ...], control: TurnControl | None,
+        *, confirm: bool = False,
+    ) -> Message | None:
+        if not parts:
+            return None
+        self._inline_outbox.add(outbox_id)
+        outbox = self.runtime.tasks.outbox
+        try:
+            outbox.enqueue(outbox_id, parts)
+            return await self._deliver_outbox(outbox_id, control=control, confirm=confirm)
+        finally:
+            self._inline_outbox.discard(outbox_id)
+            if control is not None and control.cancelled:
+                outbox.cancel_pending(outbox_id)
+
+    def post(self, text: str, *, keyboard: InlineKeyboardMarkup | None = None) -> None:
         """在 Telegram loop 排队发送一段明文，保留已落盘的记录。"""
+        if self.runtime.tasks is not None:
+            parts = self._text_parts(text, False, keyboard)
+            if parts and not self._closing.is_set():
+                try:
+                    identity = self.runtime.tasks.outbox.enqueue(f"tg:text:{uuid4().hex}", parts)
+                except (OSError, sqlite3.Error, TaskStoreError) as exc:
+                    self._error("发送交接暂缓", exc)
+                else:
+                    self._schedule(self._post_outbox, identity)
+            return
         self._schedule(self._post, text)
 
     def _schedule(self, callback: Callable, *args: object) -> None:
@@ -608,8 +872,19 @@ class TelegramEntrance:
 
     async def _send(
         self, text: str, keyboard: InlineKeyboardMarkup | None = None,
-        *, formatted: bool = False,
+        *, formatted: bool = False, control: TurnControl | None = None,
+        approval_key: str | None = None, confirm: bool = False,
     ) -> Message | None:
+        if self.runtime.tasks is not None:
+            try:
+                return await self._send_inline(
+                    f"tg:text:{uuid4().hex}",
+                    self._text_parts(text, formatted, keyboard, approval_key), control,
+                    confirm=confirm,
+                )
+            except (OSError, sqlite3.Error, TaskStoreError) as exc:
+                self._error("发送交接暂缓", exc)
+                return None
         async with self._sending:
             try:
                 bot = self._app.bot if self._app is not None else None
@@ -659,7 +934,12 @@ class TelegramEntrance:
         except RuntimeError:
             send.close()
             return False
-        return wait_for_message_delivery(confirmation, control)
+        try:
+            return wait_for_message_delivery(confirmation, control)
+        except TimeoutError:
+            if self.runtime.tasks is not None:
+                raise self._delivery_unknown() from None
+            raise
 
     async def _send_user_message(self, text: str, control: TurnControl | None) -> bool:
         task = asyncio.current_task()
@@ -669,7 +949,7 @@ class TelegramEntrance:
         try:
             if control is not None:
                 control.raise_if_cancelled()
-            return await self._send(text, formatted=True) is not None
+            return await self._send(text, formatted=True, control=control, confirm=True) is not None
         finally:
             self._outbound.discard(task)
             if control is None or not control.cancelled:
@@ -685,7 +965,12 @@ class TelegramEntrance:
         except RuntimeError:
             send.close()
             return False
-        return wait_for_message_delivery(confirmation, control, timeout=_FILE_TIMEOUT)
+        try:
+            return wait_for_message_delivery(confirmation, control, timeout=_FILE_TIMEOUT)
+        except TimeoutError:
+            if self.runtime.tasks is not None:
+                raise self._delivery_unknown() from None
+            raise
 
     async def _send_user_file(self, file: UserFile, control: TurnControl | None) -> bool:
         task = asyncio.current_task()
@@ -693,6 +978,11 @@ class TelegramEntrance:
         self._outbound.add(task)
         self._stop_typing()
         try:
+            if self.runtime.tasks is not None:
+                outbox_id = f"tg:file:{uuid4().hex}"
+                part = await asyncio.to_thread(self._stage_user_file, outbox_id, file)
+                sent = await self._send_inline(outbox_id, (part,), control, confirm=True)
+                return sent is not None
             async with self._sending:
                 if self._app is None or self._closing.is_set():
                     return False
@@ -709,6 +999,40 @@ class TelegramEntrance:
             self._outbound.discard(task)
             if control is None or not control.cancelled:
                 self._start_typing()
+
+    def _spool_path(self, name: str) -> Path:
+        root = self.runtime.tasks.artifacts.root / "telegram-outgoing"
+        path = root / name
+        if root.is_symlink() or path.resolve() != path or not path.is_relative_to(root):
+            raise FileDeliveryError("出站文件路径已变更。", "invalid_args")
+        return path
+
+    def _stage_user_file(self, outbox_id: str, file: UserFile) -> OutboxPart:
+        if len(file.caption) > _CAPTION_LIMIT:
+            raise FileDeliveryError("Telegram 文件说明太长。", "invalid_args")
+        name = f"{outbox_id}/{file.path.name}"
+        path = self._spool_path(name)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=False)
+        try:
+            with os.fdopen(os.open(file.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK),
+                           "rb") as source, path.open("xb") as target:
+                info = os.fstat(source.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise FileDeliveryError("需要普通文件。", "invalid_args")
+                data = source.read(_DOCUMENT_LIMIT + 1)
+                if len(data) > _DOCUMENT_LIMIT:
+                    raise FileDeliveryError("文件超过 Telegram 的 50 MB 上传上限。", "too_large")
+                target.write(data)
+                target.flush()
+                os.fsync(target.fileno())
+            for directory in (path.parent, path.parent.parent, path.parent.parent.parent):
+                sync_directory(directory)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            path.parent.rmdir()
+            raise
+        return OutboxPart("file", {"spool": name, "caption": self._redact(file.caption),
+                                   "as_document": file.as_document})
 
     async def _upload_user_file(
         self, bot: Bot, file: UserFile, control: TurnControl | None,
@@ -796,6 +1120,7 @@ class TelegramEntrance:
         try:
             message = await self._send(
                 f"请求审批\n{request.display}\n\n{approval_session_description(request)}", keyboard,
+                approval_key=pending.key,
             )
             if message is None:
                 return "reject"
@@ -839,6 +1164,15 @@ class TelegramEntrance:
         query = update.callback_query
         if not self._authorized(update) or query is None:
             return
+        if isinstance(query.data, str) and query.data.startswith("task-stop:"):
+            run_id = query.data.removeprefix("task-stop:")
+            dispatch = self.runtime.task_dispatch
+            task_id = dispatch.tasks.store.task_for_run(run_id) if dispatch is not None else None
+            stopped = task_id is not None and dispatch.force_stop(task_id, run_id)
+            if self._inbox is not None:
+                self._inbox.mark_callback(self._scope, update.update_id)
+            await query.answer("已请求强停。" if stopped else "该班已结束或不是当前班。")
+            return
         pending = self._pending
         key, _, choice = (query.data if isinstance(query.data, str) else "").partition(":")
         if (
@@ -846,13 +1180,19 @@ class TelegramEntrance:
             or query.message is None or pending.message_id != query.message.message_id
             or pending.control.cancelled or time.monotonic() >= pending.deadline
         ):
+            if self._inbox is not None:
+                self._inbox.mark_callback(self._scope, update.update_id)
             await query.answer("审批已失效。")
             return
         for label, action in _CHOICES:
             if choice == action and (action != "session" or pending.allow_session):
                 pending.result.set_result(action)
+                if self._inbox is not None:
+                    self._inbox.mark_callback(self._scope, update.update_id)
                 await query.answer(label)
                 return
+        if self._inbox is not None:
+            self._inbox.mark_callback(self._scope, update.update_id)
         await query.answer("无效的审批选项。")
 
 

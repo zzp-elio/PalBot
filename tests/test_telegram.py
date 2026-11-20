@@ -7,6 +7,7 @@ import os
 import signal
 import sys
 import threading
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -26,6 +27,8 @@ from palbot.logs import setup_logging
 from palbot.runtime import Runtime, TurnView
 from palbot.security import SessionApprovals
 from palbot.session import load_history
+from palbot.task_store import TaskStore
+from palbot.tasks import TaskCoordinator
 from palbot.telegram import TelegramConfig, TelegramEntrance, load_telegram_config
 from palbot.tui import PalBotApp, SystemNoticeCard
 from tests.test_runtime import reply, turn, until
@@ -357,11 +360,11 @@ def test_long_reply_and_send_failure_keep_jsonl(tmp_path, caplog):
 class FakeApplication:
     def __init__(self):
         self.events = []
-        self.updater = SimpleNamespace(
-            running=False, start_polling=self.poll, stop=self.stop_polling,
-        )
         self.polled = threading.Event()
         self.bot = FakeBot()
+        self.bot.id = 12345
+        self.bot.get_updates = self.get_updates
+        self.bot.delete_webhook = AsyncMock()
 
     def add_handler(self, _handler):
         pass
@@ -379,16 +382,13 @@ class FakeApplication:
     async def start(self):
         self.events.append("start")
 
-    async def poll(self, allowed_updates, error_callback, **_kwargs):
+    async def get_updates(self, *, allowed_updates, **_kwargs):
         assert allowed_updates == ["message", "callback_query"]
-        self.updater.running = True
-        self.events.append("poll")
-        error_callback(NetworkError(f"https://fake.invalid/bot{_FAKE_TOKEN}"))
-        self.polled.set()
-
-    async def stop_polling(self):
-        self.events.append("stop polling")
-        self.updater.running = False
+        if not self.polled.is_set():
+            self.events.append("poll")
+            self.polled.set()
+            raise NetworkError(f"https://fake.invalid/bot{_FAKE_TOKEN}")
+        await asyncio.Future()
 
     async def stop(self):
         self.events.append("stop")
@@ -450,7 +450,7 @@ def test_tui_startup_and_shutdown_share_process(monkeypatch, tmp_path, configure
     with caplog.at_level(logging.WARNING):
         tui_main()
     if configured:
-        assert fake.events == ["initialize", "start", "poll", "stop polling", "stop", "shutdown"]
+        assert fake.events == ["initialize", "start", "poll", "stop", "shutdown"]
         assert not threads[0].is_alive()
         assert "Telegram 轮询失败" in caplog.text and _FAKE_TOKEN not in caplog.text
     else:
@@ -476,7 +476,7 @@ def test_headless_switch_and_help(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(sys, "argv", ["palbot", "--telegram"])
     main()
     assert "PalBot Telegram 已启动" in capsys.readouterr().out
-    assert "stop polling" in fake.events and fake.events[-1] == "shutdown"
+    assert "poll" in fake.events and fake.events[-1] == "shutdown"
     monkeypatch.setattr(sys, "argv", ["palbot", "--help"])
     with pytest.raises(SystemExit) as exc:
         main()
@@ -507,8 +507,16 @@ def test_startup_failure_keeps_token_out_of_diagnostics(monkeypatch, tmp_path, c
     assert _FAKE_TOKEN not in caplog.text + " ".join(notices)
 
 
+@pytest.fixture
+def telegram_tasks(tmp_path):
+    with closing(TaskStore(tmp_path / "ledger" / "tasks.sqlite", tmp_path / "tasks")) as store:
+        yield TaskCoordinator(store)
+
+
 @pytest.mark.parametrize("menu_fails", [False, True])
-def test_real_ptb_polling_retries_and_confirms_offsets(monkeypatch, tmp_path, caplog, menu_fails):
+def test_real_ptb_polling_retries_and_confirms_offsets(
+    monkeypatch, tmp_path, caplog, menu_fails, telegram_tasks,
+):
     """使用 PTB 的实际长轮询，把所有 HTTP 请求拦截到本地。"""
     calls = []
     attempts = 0
@@ -552,7 +560,7 @@ def test_real_ptb_polling_retries_and_confirms_offsets(monkeypatch, tmp_path, ca
     monkeypatch.setattr(HTTPXRequest, "do_request", request)
     runtime = Runtime(
         SimpleNamespace(responses=SimpleNamespace(create=lambda **_: turn(reply("轮询成功")))),
-        "fake", tmp_path / "main.jsonl", [],
+        "fake", tmp_path / "main.jsonl", [], tasks=telegram_tasks,
     )
     adapter = TelegramEntrance(TelegramConfig(_FAKE_TOKEN, _OWNER), runtime, reports.append)
     runtime.start(adapter.view)
@@ -567,10 +575,11 @@ def test_real_ptb_polling_retries_and_confirms_offsets(monkeypatch, tmp_path, ca
     assert set(menu) == {"commands"}
     assert [entry["command"] for entry in menu["commands"]] == [
         "mode", "turbo", "default", "manual", "sandbox", "cancel", "start", "help",
+        "inbox", "outbox",
     ]
     assert ("Telegram 命令菜单登记失败" in caplog.text) == menu_fails
     assert _FAKE_TOKEN not in caplog.text
-    assert any(api == "getUpdates" and params["offset"] == 2 for api, params in calls)
+    assert any(api == "getUpdates" and params.get("offset") == 2 for api, params in calls)
     assert load_history(runtime.session_path)[0]["content"] == "实际长轮询"
     assert not adapter._thread.is_alive()
 
@@ -600,8 +609,8 @@ def test_start_and_help_stay_local(tmp_path, monkeypatch):
     asyncio.run(drive())
 
 
-def test_exit_cancels_inflight_typing(tmp_path, monkeypatch):
-    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [])
+def test_exit_cancels_inflight_typing(tmp_path, monkeypatch, telegram_tasks):
+    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [], tasks=telegram_tasks)
     app = FakeApplication()
     install_fake_application(monkeypatch, app)
     typing = threading.Event()

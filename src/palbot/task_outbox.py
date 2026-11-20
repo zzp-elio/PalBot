@@ -171,3 +171,20 @@ class TaskOutbox:
                 "UPDATE task_outbox_parts SET payload=NULL"
                 " WHERE outbox_id=? AND status='sent' AND payload IS NOT NULL", (outbox_id,),
             ).rowcount
+
+    def unresolved(self) -> list[dict[str, Any]]:
+        """供 owner 核对未确认的外发，不展示正文或附件路径。"""
+        with self.store._database() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT outbox_id,part,status,receipt FROM task_outbox_parts"
+                " WHERE status!='sent' ORDER BY rowid DESC LIMIT 20",
+            )]
+
+    def cancel_pending(self, outbox_id: str) -> None:
+        """主动取消后只封存未尝试的段，保留既有远端证据。"""
+        with self.store._write() as db:
+            db.execute(
+                "UPDATE task_outbox_parts SET status='definite_failure',"
+                " receipt='发送前取消' WHERE outbox_id=? AND status='pending'",
+                (outbox_id,),
+            )

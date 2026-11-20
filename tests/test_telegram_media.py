@@ -28,7 +28,10 @@ from tests.test_telegram import (
     attach_fake_bot,
     install_fake_application,
     owner_update,
+    telegram_tasks,
 )
+
+__all__ = ["telegram_tasks"]
 
 
 def png(color):
@@ -135,7 +138,7 @@ def setup(bot):
     ))
 
 
-def recording_runtime(tmp_path, transcriber=None):
+def recording_runtime(tmp_path, transcriber=None, *, tasks=None):
     seen = []
 
     def create(**request):
@@ -143,7 +146,10 @@ def recording_runtime(tmp_path, transcriber=None):
         return turn(reply("收到"))
 
     client = SimpleNamespace(responses=SimpleNamespace(create=create))
-    return Runtime(client, "fake", tmp_path / "main.jsonl", [], transcriber=transcriber), seen
+    runtime = Runtime(
+        client, "fake", tmp_path / "main.jsonl", [], transcriber=transcriber, tasks=tasks,
+    )
+    return runtime, seen
 
 
 def test_album_and_late_member_keep_caption_order_and_refresh(tmp_path, downloads):
@@ -166,7 +172,8 @@ def test_album_and_late_member_keep_caption_order_and_refresh(tmp_path, download
             await until(lambda: not runtime.busy and len(seen) >= 1 and not adapter._incoming)
             await adapter.on_message(media_update(5, media_group_id="a", photo=photo("late")), None)
             await until(
-                lambda: not runtime.busy and downloads.fetched == ["first", "second", "late"],
+                lambda: adapter._receiver is None and not runtime.busy
+                and downloads.fetched == ["first", "second", "late"],
             )
             before = runtime.session_path.read_bytes()
             app.query_one("#prompt-input").value = "/refresh"
@@ -391,8 +398,8 @@ def test_album_and_following_text_keep_order_in_busy_interjection(tmp_path, down
     assert any(part.get("text") == "看图\n再看测试" for part in user["content"])
 
 
-def test_exit_cancels_download_and_closes_staging(tmp_path, downloads, monkeypatch):
-    runtime, seen = recording_runtime(tmp_path)
+def test_exit_cancels_download_and_closes_staging(tmp_path, downloads, monkeypatch, telegram_tasks):
+    runtime, seen = recording_runtime(tmp_path, tasks=telegram_tasks)
     app = FakeApplication()
     setup(app.bot)
     install_fake_application(monkeypatch, app)

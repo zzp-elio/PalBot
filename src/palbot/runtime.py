@@ -7,6 +7,7 @@ import hashlib
 import logging
 import os
 import queue
+import sqlite3
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -28,9 +29,10 @@ from palbot.skills import prepare_skills
 from palbot.stt import Transcriber, prepare_transcriber
 from palbot.task_messages import TurnReceipts
 from palbot.task_notifications import TaskDispatch, TaskNotifications
-from palbot.task_store import TaskStore
+from palbot.task_store import TaskStore, TaskStoreError
 from palbot.tasks import TaskCoordinator
 from palbot.tavily_search import make_tavily_search
+from palbot.telegram_inbox import TelegramInbox
 from palbot.tools import (
     ApprovalDecision,
     ApprovalRequest,
@@ -75,6 +77,7 @@ class TurnView:
     reasoning_done: Callable[[], None] = _ignore
     usage: Callable[[int, int], None] = _ignore
     reply: Callable[[str], None] = _ignore
+    enqueue_reply: Callable[[str, str], None] | None = None
     approval: Callable[[ApprovalRequest, TurnControl], ApprovalDecision] | None = None
     tool_call: Callable[[str, str], None] | None = None
     deliver_message: MessageDelivery | None = None
@@ -111,6 +114,7 @@ class Runtime:
         self.search = search
         self.fetch = fetch
         self.tasks = tasks
+        self.telegram_inbox = TelegramInbox(tasks.store) if tasks is not None else None
         self.workers = workers
         self.task_dispatch = task_dispatch
         self.task_notifications = (
@@ -207,13 +211,18 @@ class Runtime:
     def submit(
         self, text: str, view: TurnView, attachments: list[Path] | None = None,
         *, source_ids: tuple[str, ...] = (), question_reply: QuestionReply | None = None,
+        telegram_prepared: bool = False,
     ) -> bool:
         """提交用户输入，返回它是否在忙碌时作为插话排队。"""
         with self._lock:
             if self._closed or self._after_turn is not None:
                 return False
-            if self.task_dispatch is not None and source_ids:
-                if not self.task_dispatch.tasks.messages.accept_telegram(source_ids):
+            if self.tasks is not None and source_ids:
+                if telegram_prepared:
+                    accepted = self.telegram_inbox.handoff(source_ids)
+                else:
+                    accepted = self.tasks.messages.accept_telegram(source_ids)
+                if not accepted:
                     return False
             queued = self._control is not None or not self._input.empty()
             self._latest_view = view
@@ -232,8 +241,8 @@ class Runtime:
 
     @property
     def task_handlers_stopped(self) -> bool:
-        return self.task_dispatch is None or (
-            self.task_dispatch.finished and not self._thread.is_alive()
+        return not self._thread.is_alive() and (
+            self.task_dispatch is None or self.task_dispatch.finished
         )
 
     def cancel(self) -> bool:
@@ -358,7 +367,7 @@ class Runtime:
                         append_items(self.session_path, [item])
                 else:
                     append_items(self.session_path, [item])
-            except OSError:
+            except (OSError, sqlite3.Error, TaskStoreError):
                 del self.history[self._saved_count:]
                 raise
             else:
@@ -387,8 +396,11 @@ class Runtime:
 
             try:
                 self._turn_receipts = (
-                    TurnReceipts(self.task_dispatch.tasks.messages, telegram=True)
-                    if batch and self.task_dispatch is not None else None
+                    TurnReceipts(self.tasks.messages, telegram=True)
+                    if self.tasks is not None and batch and (
+                        self.task_dispatch is not None
+                        or any(msg.source_message_ids for msg, _ in batch)
+                    ) else None
                 )
                 self._turn_item_index = 0
                 self._task_attachments.clear()
@@ -487,6 +499,9 @@ class Runtime:
                 input_attachments=lambda: tuple(self._task_attachments),
                 include_latest_question_replies=receipts is not None,
             )
+            if final_text and receipts is not None and view.enqueue_reply is not None:
+                view.enqueue_reply(receipts.identity, "\n\n".join(final_text))
+                final_text.clear()
         except TurnInterrupted:
             if receipts:
                 receipts.finish(status="cancelled")
@@ -545,20 +560,19 @@ def open_runtime(
             workers.recover()
             task_dispatch = None
             if ui == "telegram":
-                tasks.messages.recover_interrupted()
-                tasks.messages.recover_history_handoffs()
-                tasks.outbox.recover_sending()
                 task_dispatch = TaskDispatch(
                     tasks, workers, model=config.model, api_key=config.api_key,
                     base_url=config.base_url, environment=os.environ,
                     protected_paths=(config.session_path.resolve(),),
                 )
+            tasks.messages.recover_interrupted()
+            tasks.messages.recover_history_handoffs()
+            tasks.outbox.recover_sending()
             history = load_history(config.session_path)
-            if task_dispatch is not None:
-                unhandled = tasks.messages.unhandled_telegram_ids()
-                for item in history:
-                    if unhandled.intersection(item.get("source_message_ids", ())):
-                        item["input_source"] = "recovered_unhandled_telegram"
+            unhandled = tasks.messages.unhandled_telegram_ids()
+            for item in history:
+                if unhandled.intersection(item.get("source_message_ids", ())):
+                    item["input_source"] = "recovered_unhandled_telegram"
             runtime = Runtime(
                 client, config.model, config.session_path, history,
                 dotenv_data=dotenv_data, sandbox_read_paths=config.sandbox_read_paths,

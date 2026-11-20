@@ -12,9 +12,15 @@ from threading import Lock
 from typing import Any
 from uuid import uuid4
 
-from palbot.task_schema import APPROVAL_SCHEMA, HANDOFF_SCHEMA, TELEGRAM_TURN_SCHEMA, WORKER_SCHEMA
+from palbot.task_schema import (
+    APPROVAL_SCHEMA,
+    HANDOFF_SCHEMA,
+    TELEGRAM_INBOX_SCHEMA,
+    TELEGRAM_TURN_SCHEMA,
+    WORKER_SCHEMA,
+)
 
-_SCHEMA_VERSION = 6
+_SCHEMA_VERSION = 7
 WORKER_LIMIT = 5
 _PAGE_SIZE = 20
 _SCHEMA = """
@@ -113,7 +119,7 @@ class TaskStore:
         db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._database() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, 5, _SCHEMA_VERSION):
+            if version not in (0, 1, 2, 3, 4, 5, 6, _SCHEMA_VERSION):
                 raise TaskStoreError(f"不支持的任务账本版本：{version}")
             if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                 raise TaskStoreError("任务账本无法启用 WAL")
@@ -128,7 +134,7 @@ class TaskStore:
                 schema += WORKER_SCHEMA if version < 4 else ""
                 schema += TELEGRAM_TURN_SCHEMA if version < 5 else ""
                 repositories = {}
-                if version:
+                if 0 < version < 6:
                     for (path,) in db.execute(
                         "SELECT DISTINCT repo_path FROM tasks WHERE repo_path IS NOT NULL",
                     ).fetchall():
@@ -136,23 +142,27 @@ class TaskStore:
                             repositories[path] = repository_key(Path(path))
                         except TaskStoreError:
                             repositories[path] = None
+                if version < 6:
+                    schema += """
+                    ALTER TABLE tasks ADD COLUMN repo_key TEXT;
+                    CREATE INDEX runs_dispatch ON runs(generation,status);
+                    CREATE INDEX runs_active_workers ON runs(status)
+                        WHERE status IN ('starting','running');
+                    """
                 with db:
                     db.executescript(
-                        f"BEGIN IMMEDIATE; {schema}"
-                        "ALTER TABLE tasks ADD COLUMN repo_key TEXT;"
-                        "CREATE INDEX runs_dispatch ON runs(generation,status);"
-                        "CREATE INDEX runs_active_workers ON runs(status)"
-                        " WHERE status IN ('starting','running');"
+                        f"BEGIN IMMEDIATE; {schema}{TELEGRAM_INBOX_SCHEMA}"
                         f"PRAGMA user_version={_SCHEMA_VERSION};"
                     )
-                    db.executemany("UPDATE tasks SET repo_key=? WHERE repo_path=?",
-                                   ((key, path) for path, key in repositories.items()))
-                    db.execute(
-                        "UPDATE worker_executions SET repo_key=(SELECT t.repo_key"
-                        " FROM runs r JOIN tasks t USING(task_id)"
-                        " WHERE r.run_id=worker_executions.run_id)"
-                        " WHERE run_id IN (SELECT run_id FROM runs WHERE status!='ended')",
-                    )
+                    if version < 6:
+                        db.executemany("UPDATE tasks SET repo_key=? WHERE repo_path=?",
+                                       ((key, path) for path, key in repositories.items()))
+                        db.execute(
+                            "UPDATE worker_executions SET repo_key=(SELECT t.repo_key"
+                            " FROM runs r JOIN tasks t USING(task_id)"
+                            " WHERE r.run_id=worker_executions.run_id)"
+                            " WHERE run_id IN (SELECT run_id FROM runs WHERE status!='ended')",
+                        )
             # 版本匹配却缺表时尽早报错，防止把损坏的账本当空库。
             for table in (
                 "task_messages", "task_inbox", "history_handoffs",
@@ -160,6 +170,7 @@ class TaskStore:
                 "task_artifacts", "task_reports", "task_deliveries", "task_outbox",
                 "task_outbox_parts", "worker_approvals", "worker_executions", "worker_jobs",
                 "worker_report_calls", "telegram_inputs", "all_request_inputs",
+                "telegram_cursors", "telegram_envelopes",
             ):
                 db.execute(f"SELECT 1 FROM {table} LIMIT 0")
 
@@ -359,6 +370,12 @@ class TaskStore:
         """包含握手预占和停写待核对的班。"""
         with self._database() as db:
             return {row[0] for row in db.execute(_ACTIVE_WORKERS)}
+
+    def task_for_run(self, run_id: str) -> str | None:
+        """把 Telegram 短按钮上的班次标识还原为任务归属。"""
+        with self._database() as db:
+            row = db.execute("SELECT task_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            return row[0] if row else None
 
     @staticmethod
     def _launch_blocker(db: sqlite3.Connection, task_id: str) -> str | None:
