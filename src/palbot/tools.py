@@ -38,7 +38,6 @@ from palbot.skills import default_skills_dir
 from palbot.tool_context import (
     WORKER_FILE_TOOLS,
     ToolContext,
-    WorkerOperation,
     WorkerToolHooks,
     worker_environment,
 )
@@ -1159,6 +1158,7 @@ _TASK_ID_DESCRIPTION = "必填。填实际工具返回的长期任务 task_id，
 _TASK_INSTRUCTION_RECEIPT = (
     "回执的 task_id、sub_id、run_id、message_id 分别是长期任务、固定 Worker、"
     "指令归属班次和指令的 ID。status 是回执时点的班次状态。"
+    "task_dir 是任务材料目录，workspace_path 是实际工作目录，均为可信绝对路径。"
     "blocked_by_run_id / blocked_by_status 如有值，是阻挡本任务排队班的活动班 ID 和状态。"
     "如果返回 queue_reason，它可能是 previous_run（等本任务前班）、"
     "repository_busy（等同仓任务）或 capacity（席位已满）。null 不代表已开工。"
@@ -1167,6 +1167,8 @@ V1_TASK_TOOLS = (
     _tool(
         "delegate_task",
         "仅用于获准推进的新独立后台目标。登记长期任务、固定 Worker、首条指令及排队首班。"
+        "省略 repo_path 时先创建新目录并写齐三份正文，再登记排队。"
+        "填已有目录时直接绑定，保留其中现有文件，不写平台模板。"
         "续做已有任务时用 send_worker_message。"
         + _TASK_INSTRUCTION_RECEIPT
         + "scheduler_ready 只说明执行协调器是否已连接。"
@@ -1176,16 +1178,35 @@ V1_TASK_TOOLS = (
             "description": "必填。写非空的长期目标和范围，供后续班次沿用。",
             "message": (
                 "必填。写非空的首班可执行要求，附上必要背景、约束和预期成果。"
+                "新目录原样写入 docs/tasks/task-001.md。已有目录时只作启动要求。"
                 "Worker 看不到秘书完整会话。"
             ),
         },
-        optional={"repo_path": {
-            "type": "string",
-            "description": (
-                "可选，省略时不绑定现有项目。需要修改项目时填已存在且可访问的目录。"
-                "可填绝对路径，相对路径以秘书工作区为起点。"
-            ),
-        }},
+        optional={
+            "repo_path": {
+                "type": "string",
+                "description": (
+                    "可选，省略时分配新目录。使用已有工作目录时填实际路径，"
+                    "空目录和非 Git 目录均可。"
+                    "相对路径以秘书工作区为起点。传此字段时省略 agents_md 和 progress_md。"
+                ),
+            },
+            "agents_md": {
+                "type": "string",
+                "description": (
+                    "可选，仅新目录。秘书应编写长期工作约定，原样写入 AGENTS.md。"
+                    "漏填时用标题和长期范围作为简短起点。"
+                ),
+            },
+            "progress_md": {
+                "type": "string",
+                "description": (
+                    "可选，仅新目录。秘书应编写已知情况、初始计划和待确认事项，"
+                    "原样写入 PROGRESS.md。"
+                    "漏填时给出简短首轮目标。无需指定 Run 行或链接。"
+                ),
+            },
+        },
     ),
     _tool(
         "send_worker_message",
@@ -1220,8 +1241,9 @@ V1_TASK_TOOLS = (
         "get_task",
         "用已知 task_id 只读查询现状。active_run 是仍占有执行席位的班次，queued_run 是待执行班，"
         "latest_run 按创建时间取最近班，last_finished_run 是最近已结束班。"
+        "task_dir 是任务材料目录，workspace_path 是实际工作目录。"
         "pending_instruction_count 是待处理指令数。live_progress 是可用的当前现场，"
-        "progress_document 是进度文档预览。现场为快照，可能缺失，任务登记仍以返回的任务信息为准。",
+        "progress_document 只预览任务目录的 PROGRESS.md。缺文档仍可查询班次，现场是快照。",
         {"task_id": _TASK_ID_DESCRIPTION},
         optional={
             "include_recent": {
@@ -1436,8 +1458,8 @@ def execute_worker_tool(
     if verdict != PermissionEffect.ALLOW:
         _log_permission(name, verdict, mode=worker.permission_mode)
         raise ToolPermissionError("权限拒绝：操作触及安全底线或未获授权")
-    if hooks.check_work is not None and name != "read_file":
-        hooks.check_work(WorkerOperation.from_arguments(name, params))
+    if hooks.write_permit is not None and name in ("write_file", "edit_file"):
+        hooks.write_permit()
     _log_permission(name, verdict, mode=worker.permission_mode)
     if control is not None:
         control.raise_if_cancelled()

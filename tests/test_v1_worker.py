@@ -24,6 +24,12 @@ from palbot.worker_main import main
 from palbot.worker_runtime import V1WorkerSupervisor
 from tests.test_runtime import reply, turn
 
+_INITIAL_DOCS = {
+    "AGENTS.md": "工作约定原文\r\n",
+    "PROGRESS.md": "已知起点，无 Run 行\n",
+    "docs/tasks/task-001.md": "原样保留的首轮要求\n",
+}
+
 
 def wait_for(condition, timeout=12):
     deadline = time.monotonic() + timeout
@@ -56,21 +62,34 @@ class WorkerModel:
             stream.write(content + "\n")
         self.round += 1
         assert "report_to_secretary" not in {tool["name"] for tool in request["tools"]}
-        task_dir = next(
-            path for path in (self.fixture / "tasks").iterdir()
-            if str(path / "AGENTS.md") in content
+        location = next(
+            item["content"].removeprefix("本班运行信息\n") for item in request["input"]
+            if isinstance(item.get("content"), str) and item["content"].startswith("本班运行信息\n")
         )
+        location = json.loads(location)
+        assert location["run_id"] == self.run_id
+        task_dir = Path(location["task_dir"])
+        workspace = Path(location["workspace_path"])
+        assert location["task_id"] == task_dir.name and location["sub_id"]
+        assert location["agents_path"] == str(workspace / "AGENTS.md")
         data = json.loads((self.fixture / "scenario.json").read_text())
         mode = data["mode"]
+        if mode in ("without_documents", "existing_workspace", "legacy_workspace"):
+            return self.workspace_work(
+                request, workspace, remove_documents=mode == "without_documents",
+            )
+        if mode == "write_after_stop":
+            assert self.round == 1
+            return turn(call("write_file", path="late.txt", content="不应写入"))
         if self.round == 1:
             if mode == "capacity":
                 wait_for(lambda: (self.fixture / f"{self.run_id}.release").exists(), timeout=16)
             if mode == "empty":
                 return turn(reply("工具前言"), call("read_file", path=str(task_dir / "AGENTS.md")))
-            if mode == "documents":
-                return turn(call(
-                    "run_shell", command=f"touch {shlex.quote(str(self.fixture / 'forbidden'))}",
-                ))
+            if mode == "prepared_shell":
+                for name, text in _INITIAL_DOCS.items():
+                    assert (task_dir / name).read_bytes() == text.encode()
+                return turn(call("read_file", path="AGENTS.md"))
             return self.plan(task_dir)
         if mode == "workflow":
             flag = shlex.quote(str(self.fixture / "release-first"))
@@ -92,12 +111,8 @@ class WorkerModel:
                 return turn(reply("等待初稿完成"))
             assert "job_result" in content
             return turn(reply("初稿已保存，请确认调研范围。"))
-        if mode == "empty" and self.round == 2:
-            return self.plan(task_dir)
         if mode == "empty":
             return turn()
-        if mode == "documents":
-            return turn(reply("请秘书协助"))
         if mode == "waiting":
             if self.round == 2:
                 flag = shlex.quote(str(self.fixture / "release-job"))
@@ -116,7 +131,7 @@ class WorkerModel:
         if mode == "hold_final" and self.round == 2:
             (self.fixture / f"{self.run_id}.barrier").touch()
             wait_for(lambda: (self.fixture / f"{self.run_id}.release").exists())
-        if mode == "shell":
+        if mode in ("shell", "prepared_shell"):
             if self.round == 2:
                 return turn(
                     call("read_file", path=str(self.fixture / "common.txt")),
@@ -128,6 +143,26 @@ class WorkerModel:
             assert "权限拒绝" in content
         text = "已看到中途追加" if "中途追加" in content else "Worker 自然结论"
         return turn(reply(text))
+
+    def workspace_work(self, request, workspace, *, remove_documents):
+        if self.round == 1:
+            if remove_documents:
+                assert "长期交代" in (workspace / "AGENTS.md").read_text()
+                assert "开始任务" in (workspace / "PROGRESS.md").read_text()
+                assert (workspace / "docs/tasks/task-001.md").read_text() == "开始任务"
+                (workspace / "PROGRESS.md").unlink()
+                (workspace / "docs/tasks/task-001.md").unlink()
+            return turn(
+                call("write_file", path="relative.txt", content="相对路径输出"),
+                call("read_file", path="relative.txt"),
+                call("run_shell", command="pwd; printf shell-output > from-shell.txt"),
+            )
+        assert self.round == 2
+        outputs = [item["output"] for item in request["input"]
+                   if item.get("type") == "function_call_output"]
+        assert len(outputs) == 3 and outputs[1] == "相对路径输出"
+        assert outputs[2] == f"exit_code: 0\n{workspace}\n"
+        return turn(reply("请秘书提供第二份材料。"))
 
     def plan(self, task_dir):
         return turn(
@@ -148,6 +183,16 @@ def fixture_entrypoint(fixture):
         wait_for(lambda: (root / f"{run}.allow-hello").exists(), timeout=7)
     if mode == "wrong_nonce":
         nonce = "wrong"
+    if mode == "write_after_stop":
+        resolve = tools._worker_path
+
+        def wait_after_validation(path, action, worker):
+            result = resolve(path, action, worker)
+            (root / "before-write").touch()
+            wait_for((root / "release-write").exists, timeout=8)
+            return result
+
+        tools._worker_path = wait_after_validation
     main(int(fd), int(ctl), run, nonce, client_factory=lambda: WorkerModel(Path(fixture), run))
 
 
@@ -215,12 +260,16 @@ def test_real_worker_and_shared_shell_return_to_secretary(tmp_path, monkeypatch)
             calls.append(request)
             if len(calls) == 1:
                 return turn(call(
-                    "delegate_task", title="跟进", description="长期范围", message="开始",
+                    "delegate_task", title="跟进", description="长期范围",
+                    message=_INITIAL_DOCS["docs/tasks/task-001.md"],
+                    agents_md=_INITIAL_DOCS["AGENTS.md"], progress_md=_INITIAL_DOCS["PROGRESS.md"],
                 ))
             text = "秘书已处理" if "run_result" in str(request["input"]) else "已登记"
             return turn(reply(text))
 
-    with runtime_for(tmp_path, "shell", Secretary()) as (store, tasks, runtime, replies, view):
+    with runtime_for(tmp_path, "prepared_shell", Secretary()) as (
+        store, tasks, runtime, replies, view,
+    ):
         runtime.submit("请派工", view)
         assert replies.get(timeout=12) == "已登记"
         [task] = tasks.list_tasks()["tasks"]
@@ -235,6 +284,10 @@ def test_real_worker_and_shared_shell_return_to_secretary(tmp_path, monkeypatch)
             "delegate_task", "send_worker_message", "list_tasks", "get_task", "stop_task_run",
         }
         assert "control_task" not in {tool["name"] for tool in calls[0]["tools"]}
+        receipt = json.loads(calls[1]["input"][-1]["output"])
+        assert receipt["status"] == "queued"
+        assert receipt["workspace_path"] == receipt["task_dir"]
+        assert Path(receipt["task_dir"]) == tmp_path / "tasks" / task["task_id"]
         successor = tasks.send_worker_message(task["task_id"], "继续", operation_id="continue")
         assert successor["sub_id"] == task["sub_id"] and successor["run_id"] != run_id
         assert tasks.send_worker_message(
@@ -333,21 +386,119 @@ def test_five_seats_preserve_repo_exclusion_and_skip_blocked_queue(tmp_path):
             wait_for(lambda run_id=item["run_id"]: run_status(store, run_id, "completed"))
 
 
-@pytest.mark.parametrize("mode, expected", [
-    ("empty", "completed"), ("documents", "failed"), ("many", "completed"),
-])
-def test_empty_final_document_gate_and_no_round_budget(tmp_path, mode, expected):
+@pytest.mark.parametrize("mode", ["empty", "many"])
+def test_empty_final_and_no_round_budget(tmp_path, mode):
     with runtime_for(tmp_path, mode) as (store, tasks, _runtime, _replies, _view):
         receipt = delegate(tasks, tmp_path)
         run_id = receipt["run_id"]
-        run = wait_for(lambda: run_status(store, run_id, expected), timeout=25)
+        run = wait_for(lambda: run_status(store, run_id, "completed"), timeout=25)
         if mode == "empty":
             assert run["final_response"] == ""
-        elif mode == "documents":
-            assert "文档" in run["error_summary"]
-            assert not (tmp_path / "forbidden").exists()
         else:
             assert len((tmp_path / f"{run_id}.requests").read_text().splitlines()) == 54
+
+
+@pytest.mark.parametrize("scenario", ["managed_missing", "existing_empty", "existing_custom"])
+def test_work_in_real_workspace_without_document_gate(tmp_path, scenario):
+    external = None
+    originals = {}
+    if scenario.startswith("existing"):
+        external = tmp_path / "已有 非Git 项目"
+        external.mkdir()
+        if scenario == "existing_custom":
+            originals = {
+                "AGENTS.md": b"user rules", "PROGRESS.md": b"user format", "source.txt": b"source",
+            }
+            for name, text in originals.items():
+                (external / name).write_bytes(text)
+
+    mode = "existing_workspace" if external else "without_documents"
+    with runtime_for(tmp_path, mode) as (store, tasks, _runtime, replies, _view):
+        receipt = delegate(tasks, tmp_path, repo_path=str(external) if external else None)
+        task_dir = Path(receipt["task_dir"])
+        workspace = Path(receipt["workspace_path"])
+        run_id = receipt["run_id"]
+        assert workspace == (external or task_dir)
+        run = wait_for(lambda: run_status(store, run_id, "completed"))
+        assert run["final_response"] == "请秘书提供第二份材料。"
+        assert replies.get(timeout=8) == "秘书已处理"
+        assert (workspace / "relative.txt").read_text() == "相对路径输出"
+        assert (workspace / "from-shell.txt").read_text() == "shell-output"
+        assert len((tmp_path / f"{run_id}.requests").read_text().splitlines()) == 2
+        progress = tasks.get_task(receipt["task_id"])["progress_document"]
+        assert progress["path"] == str(task_dir / "PROGRESS.md") and progress["error"]
+        assert not (task_dir / "PROGRESS.md").exists()
+        assert not (task_dir / "docs/tasks/task-001.md").exists()
+        assert not (workspace / "result.md").exists()
+        if external:
+            assert set(item.name for item in external.iterdir()) == {
+                *originals, "relative.txt", "from-shell.txt",
+            }
+            assert all((external / name).read_bytes() == text for name, text in originals.items())
+            assert not (task_dir / "relative.txt").exists()
+            assert not (task_dir / "AGENTS.md").exists()
+
+
+def test_after_stop_file_write_permit_checks_ledger_before_disconnect(tmp_path):
+    with runtime_for(tmp_path, "write_after_stop") as (store, tasks, _runtime, _replies, _view):
+        receipt = delegate(tasks, tmp_path)
+        run_id = receipt["run_id"]
+        try:
+            wait_for((tmp_path / "before-write").exists)
+            # 故意只登记停止意图，模拟提交与发送停止信号之间的间隙。
+            assert store.request_stop(receipt["task_id"])["status"] == "stopping"
+        finally:
+            (tmp_path / "release-write").touch()
+        wait_for(lambda: run_status(store, run_id, "stopped"))
+        assert not (Path(receipt["workspace_path"]) / "late.txt").exists()
+
+
+def test_missing_assigned_workspace_reports_failure_without_recreating_it(tmp_path):
+    workspace = tmp_path / "removed"
+    workspace.mkdir()
+    store = V1TaskStore(tmp_path / "v1.sqlite", tmp_path / "tasks")
+    try:
+        queued = store.delegate(
+            operation_id="existing", title="环境测试", description="现有工作区",
+            message="开工", repo_path=workspace,
+        )
+    finally:
+        store.close()
+    workspace.rmdir()
+    with runtime_for(tmp_path, "shell") as (store, tasks, _runtime, replies, _view):
+        run_id = queued["run_id"]
+        run = wait_for(lambda: run_status(store, run_id, "failed"))
+        assert "工作目录不可用" in run["error_summary"] and run["worker_stop_confirmed"]
+        assert replies.get(timeout=8) == "秘书已处理"
+        assert not workspace.exists() and not (tmp_path / f"{run_id}.requests").exists()
+        assert tasks.get_task(queued["task_id"])["workspace_path"] == str(workspace)
+
+
+def test_restart_runs_legacy_null_workspace_without_reinitializing_documents(tmp_path):
+    store = V1TaskStore(tmp_path / "v1.sqlite", tmp_path / "tasks")
+    try:
+        queued = store.delegate(
+            operation_id="legacy", title="旧环境", description="范围", message="继续任务",
+        )
+        folder = Path(queued["task_dir"])
+        (folder / "AGENTS.md").write_text("已有规则")
+        (folder / "PROGRESS.md").unlink()
+        (folder / "docs/tasks/task-001.md").unlink()
+        with store._write() as db:
+            db.execute("UPDATE tasks SET repo_path=NULL,repo_key=NULL WHERE task_id=?",
+                       (queued["task_id"],))
+    finally:
+        store.close()
+
+    with runtime_for(tmp_path, "legacy_workspace") as (store, tasks, _runtime, replies, _view):
+        assert wait_for(lambda: run_status(store, queued["run_id"], "completed"))
+        assert replies.get(timeout=8) == "秘书已处理"
+        detail = tasks.get_task(queued["task_id"])
+        assert detail["repo_path"] is None and detail["workspace_path"] == str(folder)
+        assert (folder / "AGENTS.md").read_text() == "已有规则"
+        assert not (folder / "PROGRESS.md").exists()
+        assert not (folder / "docs/tasks/task-001.md").exists()
+        assert (folder / "relative.txt").read_text() == "相对路径输出"
 
 
 def test_restart_accepts_same_queued_id_and_preserves_unknown_group(tmp_path):

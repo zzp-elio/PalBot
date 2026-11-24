@@ -1,6 +1,5 @@
 """执行端提供的 Worker 身份、路径范围和权限选择。"""
 
-import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,22 +74,6 @@ class ToolContext:
 
 
 @dataclass(frozen=True)
-class WorkerOperation:
-    """审批与实际执行共用的规范化参数。"""
-
-    tool: str
-    params: str
-
-    @classmethod
-    def from_arguments(cls, tool: str, arguments: dict[str, Any]) -> "WorkerOperation":
-        return cls(tool, json.dumps(arguments, sort_keys=True, ensure_ascii=False))
-
-    @property
-    def arguments(self) -> dict[str, Any]:
-        return json.loads(self.params)
-
-
-@dataclass(frozen=True)
 class WorkerToolHooks:
     shell_rpc: Callable[[str, dict[str, Any], str], Any] | None = None
-    check_work: Callable[[WorkerOperation], None] | None = None
+    write_permit: Callable[[], None] | None = None

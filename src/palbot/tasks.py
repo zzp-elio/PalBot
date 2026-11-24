@@ -25,6 +25,7 @@ class V1TaskCoordinator:
 
     def delegate_task(
         self, title: str, description: str, message: str, repo_path: str | None = None, *,
+        agents_md: str | None = None, progress_md: str | None = None,
         operation_id: str, workspace: Path,
     ) -> dict:
         repo = None
@@ -35,8 +36,10 @@ class V1TaskCoordinator:
                 repo = workspace / Path(repo_path.strip()).expanduser()
             except RuntimeError as exc:
                 raise TaskStoreError("无法解析 repo_path") from exc
-        result = self.store.delegate(operation_id=operation_id, title=title,
-                                     description=description, message=message, repo_path=repo)
+        result = self.store.delegate(
+            operation_id=operation_id, title=title, description=description, message=message,
+            repo_path=repo, agents_md=agents_md, progress_md=progress_md,
+        )
         if self.dispatch is None:
             return {**result, "scheduler_ready": False, "acknowledgement": NOT_SCHEDULED}
         self.dispatch.wake.set()
@@ -130,6 +133,9 @@ class V1TaskCoordinator:
         if not operation_id:
             raise TaskStoreError("缺少可信工具调用标识")
         if name == "delegate_task":
+            for field in ("repo_path", "agents_md", "progress_md"):
+                if field in args and not isinstance(args[field], str):
+                    raise TaskStoreError(f"{field} 必须是字符串，也可省略")
             return self.delegate_task(**args, operation_id=operation_id, workspace=workspace)
         if name == "send_worker_message":
             return self.send_worker_message(**args, operation_id=operation_id)

@@ -1,11 +1,15 @@
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from palbot import task_store
 from palbot.task_messages import AgentInbox
 from palbot.task_store import TaskStoreError, V1TaskStore
 from palbot.tasks import V1TaskCoordinator
+from tests.test_task_scheduler import git
 
 
 @pytest.fixture
@@ -86,6 +90,7 @@ def test_delegate_is_atomic_and_same_call_is_idempotent(store):
     assert counts(store) == (0, 0, 0)
     with store._write() as db:
         db.execute("DROP TRIGGER fail_first")
+    before_retry = set(store.task_root.iterdir())
     # 两个独立连接工厂靠 SQL 事务线性化，而非只靠进程内锁。
     other = V1TaskStore(store.db_path, store.task_root)
     try:
@@ -93,6 +98,7 @@ def test_delegate_is_atomic_and_same_call_is_idempotent(store):
             receipts = list(pool.map(delegate, (store, other)))
         assert receipts[0] == receipts[1]
         assert counts(store) == (1, 1, 1)
+        assert set(store.task_root.iterdir()) == before_retry | {Path(receipts[0]["task_dir"])}
     finally:
         other.close()
     with pytest.raises(TaskStoreError, match="不同参数"):
@@ -104,6 +110,79 @@ def test_delegate_is_atomic_and_same_call_is_idempotent(store):
     assert (message["task_id"], message["run_id"], message["recipient_id"]) == (
         record["task_id"], record["run_id"], f"worker:{record['sub_id']}",
     )
+
+
+def test_delegate_keeps_exact_bodies_and_never_initializes_again(store, tmp_path):
+    coordinator = V1TaskCoordinator(store)
+    fields = {"agents_md": "长期约定\r\n", "progress_md": "", "operation_id": "seed",
+              "workspace": tmp_path}
+    first = coordinator.delegate_task("题目", "长期范围", "首卡原文\n", **fields)
+    folder = Path(first["task_dir"])
+    card = folder / "docs/tasks/task-001.md"
+    assert first["workspace_path"] == str(folder) and folder.is_absolute()
+    assert (folder / "AGENTS.md").read_bytes() == "长期约定\r\n".encode()
+    assert (folder / "PROGRESS.md").read_bytes() == b""
+    assert card.read_bytes() == "首卡原文\n".encode()
+    assert coordinator.get_task(first["task_id"])["workspace_path"] == str(folder)
+
+    (folder / "AGENTS.md").write_text("秘书已修改")
+    card.write_text("Worker 已修改")
+    (folder / "PROGRESS.md").unlink()
+    with pytest.raises(TaskStoreError, match="不同参数"):
+        coordinator.delegate_task(
+            "题目", "长期范围", "首卡原文\n", **(fields | {"progress_md": "新"}),
+        )
+    reopened = V1TaskStore(store.db_path, store.task_root)
+    try:
+        tasks = V1TaskCoordinator(reopened)
+        assert tasks.delegate_task("题目", "长期范围", "首卡原文\n", **fields) == first
+        sent = tasks.send_worker_message(first["task_id"], "继续", operation_id="continue")
+        for field in ("task_dir", "workspace_path", "sub_id"):
+            assert sent[field] == first[field]
+        assert card.read_text() == "Worker 已修改"
+        assert (folder / "AGENTS.md").read_text() == "秘书已修改"
+        assert not (folder / "PROGRESS.md").exists()
+    finally:
+        reopened.close()
+
+
+def test_directory_write_failure_is_visible_without_queue_or_overwrite(store, monkeypatch):
+    real_open = Path.open
+
+    def deny_progress(path, *args, **kwargs):
+        if path.name == "PROGRESS.md":
+            assert counts(store) == (0, 0, 0)
+            raise OSError("模拟写入失败")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_progress)
+    with pytest.raises(TaskStoreError, match="模拟写入失败"):
+        delegate(store)
+    assert counts(store) == (0, 0, 0) and not list(store.task_root.iterdir())
+    assert store.claim_next_run(generation="test", nonce="none") is None
+
+    occupied = store.task_root / "occupied"
+    occupied.mkdir()
+    original = occupied / "AGENTS.md"
+    original.write_text("原有文件")
+    monkeypatch.setattr(task_store, "uuid4", lambda: SimpleNamespace(hex="occupied"))
+    with pytest.raises(TaskStoreError, match="File exists"):
+        delegate(store)
+    assert original.read_text() == "原有文件" and counts(store) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("option", ["agents_md", "progress_md"])
+def test_existing_directory_rejects_initialization_fields(store, tmp_path, option):
+    external = tmp_path / "existing"
+    external.mkdir()
+    custom = external / "AGENTS.md"
+    custom.write_text("用户已有规则")
+    tasks = V1TaskCoordinator(store)
+    with pytest.raises(TaskStoreError, match=f"已有目录 repo_path 时不能传 {option}"):
+        tasks.delegate_task("检查", "工作范围", "开工要求", "existing",
+                            operation_id="one", workspace=tmp_path, **{option: ""})
+    assert counts(store) == (0, 0, 0) and not store.task_root.exists()
+    assert list(external.iterdir()) == [custom] and custom.read_text() == "用户已有规则"
 
 
 def test_new_instruction_and_final_boundary_pick_the_correct_run(store, tmp_path):
@@ -206,6 +285,42 @@ def test_same_repo_blocked_queue_does_not_block_other_tasks(store, tmp_path):
     assert store.get_run(blocked["run_id"])["status"] == "queued"
     assert store.get_run(extra["run_id"])["status"] == "queued"
     assert store.get_task(first["task_id"])["repo_key"] == str(repo.resolve())
+
+
+@pytest.mark.parametrize("mode", ["managed", "legacy_active", "legacy_queued", "legacy_git"])
+def test_workspace_slots_include_managed_and_legacy_null_rows(store, tmp_path, mode):
+    first = delegate(store, "first")
+    workspace = Path(first["workspace_path"])
+    other = tmp_path / "alias"
+    if mode == "legacy_git":
+        git(workspace, "init", "-q")
+        git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid",
+            "commit", "--allow-empty", "-qm", "fixture")
+        git(workspace, "worktree", "add", "--detach", str(other))
+    else:
+        other.symlink_to(workspace, target_is_directory=True)
+    if mode != "managed":
+        with store._write() as db:
+            db.execute("UPDATE tasks SET repo_path=NULL,repo_key=NULL WHERE task_id=?",
+                       (first["task_id"],))
+        assert store.get_task(first["task_id"])["workspace_path"] == str(workspace)
+
+    second = delegate(store, "second", repo_path=other)
+    assert second["workspace_path"] == str(other.resolve())
+    assert Path(second["task_dir"]).is_dir() and not list(Path(second["task_dir"]).iterdir())
+    if mode == "legacy_queued":
+        with store._write() as db:
+            db.execute("UPDATE task_runs SET created_at='2000-01-01' WHERE run_id=?",
+                       (second["run_id"],))
+        first, second = second, first
+    start(store, first)
+    assert store.queue_reason(second["run_id"]) == "repository_busy"
+    independent = delegate(store, "independent")
+    start(store, independent)
+    assert store.claim_next_run(generation="test", nonce="blocked") is None
+    store.request_stop(first["task_id"])
+    store.settle_run(first["run_id"], "stopped", stop_confirmed=True, error_summary="夹具已停止")
+    start(store, second)
 
 
 def test_coordinator_data_contract(store, tmp_path):

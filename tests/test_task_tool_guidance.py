@@ -37,7 +37,11 @@ def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator
     expected = {
         "delegate_task": (
             {"title": "短名称", "description": "长期目标", "message": "首班"},
-            {"repo_path": ("string", "省略时不绑定现有项目")},
+            {
+                "repo_path": ("string", "省略时分配新目录"),
+                "agents_md": ("string", "原样写入 AGENTS.md"),
+                "progress_md": ("string", "原样写入 PROGRESS.md"),
+            },
         ),
         "send_worker_message": ({"task_id": "长期任务", "message": "本轮"}, {}),
         "list_tasks": ({}, {
@@ -69,6 +73,13 @@ def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator
     assert "stopping 是已请求停止" in workflow and "等确认停写才说停完" in workflow
     assert "completed 的正文也可能在求助" in workflow and "结合正文和证据" in workflow
     assert "ID 从实际工具结果取得" in workflow and "用户授权以真实用户输入为准" in workflow
+    assert "初始进度 progress_md 和首卡正文 message" in workflow
+    assert "明确使用已有目录时传 repo_path" in workflow
+    for name in ("delegate_task", "send_worker_message", "get_task"):
+        assert "workspace_path 是实际工作目录" in schemas[name]["description"]
+    assert "原样写入 docs/tasks/task-001.md" in (
+        schemas["delegate_task"]["parameters"]["properties"]["message"]["description"]
+    )
     assert "next_offset 为 null" in schemas["list_tasks"]["description"]
     assert "只有排队班时，两种取值都取消该班" in (
         schemas["stop_task_run"]["parameters"]["properties"]["cancel_queued"]["description"]
@@ -88,4 +99,5 @@ def test_task_guidance_is_scoped_to_secretary_with_tasks(
     assert "新独立目标用 delegate_task" not in request["instructions"]
     if is_worker:
         assert "你是长期 Worker" in request["instructions"]
+        assert "缺少文档时按本轮要求工作" in request["instructions"]
         assert "用户授权以真实用户输入为准" not in request["instructions"]

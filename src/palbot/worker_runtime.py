@@ -2,8 +2,6 @@
 
 import json
 import logging
-import os
-import re
 import select
 import socket
 import subprocess
@@ -20,11 +18,10 @@ from palbot.jobs import JobUnavailable, SharedShellJobs
 from palbot.logs import ToolResult, event
 from palbot.output import deliver_tool_output, read_regular
 from palbot.task_messages import AgentInbox
-from palbot.task_store import TaskStoreError, repository_key
+from palbot.task_store import TaskStoreError, repository_key, resolve_workspace
 from palbot.tasks import V1TaskCoordinator
 from palbot.tool_context import (
     ToolContext,
-    WorkerOperation,
     WorkerToolHooks,
     worker_environment,
 )
@@ -38,8 +35,6 @@ logger = logging.getLogger(__name__)
 
 
 _PROGRESS_BYTES = 12 * 1024
-_CARD_PATH = re.compile(r"docs/tasks/task-[A-Za-z0-9_-]+\.md")
-_CARD_LINK = re.compile(r"\]\((docs/tasks/task-[A-Za-z0-9_-]+\.md)\)")
 
 
 def read_worker_progress(task_dir: Path, secrets: dict[str, str]) -> dict:
@@ -53,90 +48,6 @@ def read_worker_progress(task_dir: Path, secrets: dict[str, str]) -> dict:
     return {"path": str(path),
             "content": preview(raw.decode("utf-8", errors="ignore"), secrets, _PROGRESS_BYTES),
             "truncated": len(raw) > _PROGRESS_BYTES}
-
-
-def _write_initial(path: Path, text: str) -> None:
-    try:
-        with path.open("x", encoding="utf-8") as file:
-            file.write(text)
-            file.flush()
-            os.fsync(file.fileno())
-    except FileExistsError:
-        with read_regular(path):
-            pass
-
-
-class WorkerDocuments:
-    """长期目录的最小结构检查。文件仍由 Worker 自己维护。"""
-
-    def __init__(self, worker: ToolContext) -> None:
-        self.worker = worker
-        self.planned = False
-
-    def prepare(self, task: dict) -> None:
-        folder = self.worker.task_dir
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if folder.resolve() != folder:
-            raise TaskStoreError("任务目录已重定向")
-        cards = folder / "docs" / "tasks"
-        if cards.resolve() != cards:
-            raise TaskStoreError("任务卡目录已重定向")
-        cards.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _write_initial(folder / "AGENTS.md", (
-            f"# Worker 工作规范\n\n## 任务定位\n"
-            f"- Task: {self.worker.task_id}\n- Worker: {self.worker.sub_id}\n"
-            f"- 标题: {task['title']}\n- 长期范围: {task['description']}\n"
-            f"- 工作目录: {self.worker.workspace}\n\n"
-            "## 工作方式\n"
-            "先读 AGENTS.md、PROGRESS.md、当前任务卡。绑定项目时也遵循原仓库规范。\n"
-            "写代码、修改成果或启动 Shell 前，更新 PROGRESS.md 的当前 Run 和任务卡链接。"
-            "任务卡记录目标、方法、验收和边界。\n"
-            "材料和非代码成果留在任务目录。离开前记下结果、验证、阻碍和下一步。\n"
-            "需要秘书帮助时自然说明并结束。\n"
-        ))
-        _write_initial(folder / "PROGRESS.md", (
-            f"# 当前工作进度\n\n- Task: {self.worker.task_id}\n- 当前 Run: 待更新\n\n"
-            "## 当前目标与整体情况\n\n## 正在进行\n\n## 已完成\n\n"
-            "## 下一步\n\n## 阻碍与需要确认\n\n## 成果与验证\n"
-        ))
-
-    def check(self, *, final: bool = False) -> None:
-        if self.planned and not final:
-            return
-        folder = self.worker.task_dir
-        try:
-            with read_regular(folder / "AGENTS.md") as stream:
-                if not stream.read(1):
-                    raise TaskStoreError("AGENTS.md 为空")
-            with read_regular(folder / "PROGRESS.md") as stream:
-                raw = stream.read(_PROGRESS_BYTES + 1)
-            progress = raw.decode("utf-8")
-        except (OSError, UnicodeError, TaskStoreError) as exc:
-            raise TaskStoreError("请修复任务目录中的 AGENTS.md 与 PROGRESS.md") from exc
-        if len(raw) > _PROGRESS_BYTES or not re.search(
-            rf"(?m)^\s*(?:- )?当前 Run\s*[：:]\s*`?{self.worker.run_id}`?\s*$", progress,
-        ):
-            raise TaskStoreError(f"请在 PROGRESS.md 记录当前 Run: {self.worker.run_id}")
-        card_link = _CARD_LINK.search(progress)
-        if card_link is None:
-            raise TaskStoreError("请在 PROGRESS.md 链接一张 docs/tasks/ 下的任务卡")
-        try:
-            with read_regular(folder / card_link[1]) as stream:
-                if not stream.read(1):
-                    raise TaskStoreError("任务卡为空")
-        except (OSError, TaskStoreError) as exc:
-            raise TaskStoreError("请补齐 PROGRESS.md 链接的普通任务卡") from exc
-        self.planned = True
-
-    def check_operation(self, operation: WorkerOperation) -> None:
-        path = operation.arguments.get("path")
-        if path is not None:
-            candidate = Path(path).resolve()
-            if candidate.is_relative_to(self.worker.task_dir):
-                relative = candidate.relative_to(self.worker.task_dir).as_posix()
-                if relative in ("AGENTS.md", "PROGRESS.md") or _CARD_PATH.fullmatch(relative):
-                    return
-        self.check()
 
 
 class V1WorkerSupervisor:
@@ -296,11 +207,13 @@ class V1WorkerSupervisor:
         try:
             if self._stop_requested() or self.store.get_run(run_id)["status"] != "starting":
                 return
-            docs = WorkerDocuments(worker)
-            if (worker.repo_path is not None
-                    and repository_key(worker.repo_path) != task["repo_key"]):
-                raise TaskStoreError("项目仓库身份已变化")
-            docs.prepare(task)
+            if resolve_workspace(worker.task_dir) != worker.task_dir:
+                raise TaskStoreError("任务目录已重定向")
+            expected_key = task["repo_key"]
+            if resolve_workspace(worker.workspace) != worker.workspace:
+                raise TaskStoreError("工作目录已重定向")
+            if expected_key is not None and repository_key(worker.workspace) != expected_key:
+                raise TaskStoreError("工作目录身份已变化")
             self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
             session = self.root / f"{worker.sub_id}.jsonl"
             if self.root.resolve() != self.root or session.is_symlink():
@@ -338,7 +251,7 @@ class V1WorkerSupervisor:
                 self._started_tick = time.monotonic()
                 self._progress("request")
                 self._serve_rpc(parent, identity, lambda request: self._dispatch_v1(
-                    worker, docs, inbox, session, request,
+                    worker, inbox, session, request,
                 ))
         except (ValueError, OSError, EOFError) as exc:
             reason = preview(str(exc), self._scene.secrets) or type(exc).__name__
@@ -418,7 +331,7 @@ class V1WorkerSupervisor:
         return scene
 
     def _dispatch_v1(
-        self, worker: ToolContext, docs: WorkerDocuments, inbox: AgentInbox,
+        self, worker: ToolContext, inbox: AgentInbox,
         session: Path, request: dict,
     ) -> Any:
         kind = request["kind"]
@@ -437,23 +350,17 @@ class V1WorkerSupervisor:
                     message.content["text"], self._scene.secrets,
                 ))
             return items
-        if kind == "document_gate":
-            docs.check_operation(WorkerOperation.from_arguments(
-                request["tool"], request["arguments"],
-            ))
+        if kind == "write_permit":
+            # 文件写入在 Worker 本地执行，发出许可前再次核对班次。
             return None
         if kind == "shell_tool":
-            return self._shell_tool(worker, docs, request)
+            return self._shell_tool(worker, request)
         if kind == "final":
             if inbox.pending(limit=1):
                 return {"action": "input"}
             if self.jobs.owned_jobs(worker.owner):
                 self._progress("waiting_jobs")
                 return {"action": "wait"}
-            try:
-                docs.check(final=True)
-            except TaskStoreError as exc:
-                return {"action": "repair", "message": str(exc)}
             if self.store.begin_finishing(worker.run_id, request["text"]):
                 if not request["text"]:
                     event(logger, "worker.final_empty", level=logging.WARNING, run_id=worker.run_id)
@@ -480,14 +387,14 @@ class V1WorkerSupervisor:
             raise TaskStoreError("不支持的 Worker 请求")
         return None
 
-    def _shell_tool(self, worker: ToolContext, docs: WorkerDocuments, request: dict) -> dict:
+    def _shell_tool(self, worker: ToolContext, request: dict) -> dict:
         tool, arguments = request["tool"], request["arguments"]
         if tool not in ("run_shell", *JOB_TOOLS):
             raise TaskStoreError("作业请求工具无效")
         try:
             value = execute_worker_tool(
                 tool, arguments, worker=worker, call_id=request["call_id"], jobs=self.jobs,
-                hooks=WorkerToolHooks(check_work=docs.check_operation), control=self._tool_control,
+                hooks=WorkerToolHooks(), control=self._tool_control,
                 session_path=None, sandbox_read_paths=(),
             )
         except (JobUnavailable, PermissionError, ValueError) as exc:

@@ -12,6 +12,7 @@ from threading import Lock
 from uuid import uuid4
 
 from palbot.task_schema import ACTIVE_JOB_STATES, ACTIVE_RUN_STATES, V1_SCHEMA, V1_SCHEMA_VERSION
+from palbot.worker_documents import create_task_directory
 
 WORKER_LIMIT = 5
 _PAGE_SIZE = 20
@@ -21,12 +22,22 @@ class TaskStoreError(ValueError):
     """可直接告知秘书的任务登记或查询错误。"""
 
 
-def repository_key(path: Path) -> str:
-    """归一 Git 共同目录，非 Git 项目使用绑定目录本身。"""
+def resolve_workspace(path: Path) -> Path:
+    """核实已存在且可进入的真实目录。"""
     try:
         root = path.resolve(strict=True)
-        if not root.is_dir():
-            raise TaskStoreError("repo_path 必须是可访问的已有目录")
+        accessible = root.is_dir() and os.access(root, os.X_OK)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise TaskStoreError(f"工作目录不可用：{path}（{exc}）") from exc
+    if not accessible:
+        raise TaskStoreError(f"工作目录必须是可访问的已有目录：{path}")
+    return root
+
+
+def repository_key(path: Path) -> str:
+    """归一 Git 共同目录，非 Git 项目使用绑定目录本身。"""
+    root = resolve_workspace(path)
+    try:
         # 调用方的 GIT_DIR 等设置不应改变所选项目的身份。
         result = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -41,6 +52,22 @@ def repository_key(path: Path) -> str:
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         raise TaskStoreError("无法核实项目仓库") from exc
     raise TaskStoreError("无法核实项目仓库")
+
+
+def _workspace_path(task: sqlite3.Row) -> str:
+    return task["repo_path"] or task["task_dir"]
+
+
+def _workspace_keys(task: sqlite3.Row) -> set[str]:
+    path = _workspace_path(task)
+    key = task["repo_key"]
+    if key is None:
+        try:
+            key = repository_key(Path(path))
+        except TaskStoreError:
+            # 旧目录可能已不存在。仍保留已登记的路径，启动时再报告真实错误。
+            key = path
+    return {path, key}
 
 
 @dataclass(frozen=True)
@@ -185,6 +212,13 @@ class V1TaskStore:
         ).fetchone()
 
     @staticmethod
+    def _active_tasks(db: sqlite3.Connection) -> list[sqlite3.Row]:
+        return db.execute(
+            "SELECT t.* FROM task_runs r JOIN tasks t USING(task_id)"
+            f" WHERE r.status IN ({ACTIVE_RUN_STATES})",
+        ).fetchall()
+
+    @staticmethod
     def _new_run(db: sqlite3.Connection, task_id: str) -> str:
         run_id = uuid4().hex
         db.execute(
@@ -220,6 +254,7 @@ class V1TaskStore:
         return {
             "task_id": task["task_id"], "sub_id": task["sub_id"], "run_id": run["run_id"],
             "message_id": msg["message_id"], "status": run["status"],
+            "task_dir": task["task_dir"], "workspace_path": _workspace_path(task),
             "blocked_by_run_id": blocker["run_id"] if blocker else None,
             "blocked_by_status": blocker["status"] if blocker else None,
         }
@@ -247,15 +282,23 @@ class V1TaskStore:
 
     def delegate(
         self, *, operation_id: str, title: str, description: str, message: str,
-        repo_path: Path | None = None,
+        repo_path: Path | None = None, agents_md: str | None = None, progress_md: str | None = None,
     ) -> dict:
-        """同一事务受理长期任务、首班和首条指令。"""
+        """目录准备成功后，在同一事务登记任务、首班及首条指令。"""
         key = self._call_key(operation_id)
         if any(not isinstance(value, str) or not value.strip()
                for value in (title, description, message)):
             raise TaskStoreError("title、description 和 message 必须是非空文字")
         requested_repo = os.path.abspath(repo_path) if repo_path is not None else None
         meta = {"operation": "delegate", "requested_repo_path": requested_repo}
+        for field, body in (("agents_md", agents_md), ("progress_md", progress_md)):
+            if body is None:
+                continue
+            if not isinstance(body, str):
+                raise TaskStoreError(f"{field} 必须是字符串")
+            if repo_path is not None:
+                raise TaskStoreError(f"指定已有目录 repo_path 时不能传 {field}")
+            meta[field] = body
         # 重试原调用时即使绑定目录后来移走，也应返回已提交的事实。
         with self._database() as db, db:
             db.execute("BEGIN")
@@ -263,20 +306,27 @@ class V1TaskStore:
                 return receipt
         canonical = repo_key = None
         if repo_path is not None:
-            try:
-                canonical = repo_path.resolve(strict=True)
-            except (OSError, RuntimeError, ValueError) as exc:
-                raise TaskStoreError("repo_path 必须是可访问的已有目录") from exc
+            canonical = resolve_workspace(repo_path)
             repo_key = repository_key(canonical)
         with self._write() as db:
             if receipt := self._delegate_replay(db, key, title, description, message, meta):
                 return receipt
             task_id, sub_id = uuid4().hex, uuid4().hex
+            task_dir = self.task_root / task_id
+            # 在既有写事务内先去重、再创建，避免同次调用争抢出两个目录。
+            try:
+                create_task_directory(
+                    task_dir, title, description, message, initialize=repo_path is None,
+                    agents_md=agents_md, progress_md=progress_md,
+                )
+            except (OSError, RuntimeError, UnicodeError) as exc:
+                raise TaskStoreError(f"无法初始化任务目录 {task_dir}：{exc}") from exc
+            if canonical is None:
+                canonical, repo_key = task_dir, repository_key(task_dir)
             db.execute(
                 "INSERT INTO tasks (task_id,sub_id,title,description,task_dir,repo_path,repo_key)"
                 " VALUES (?,?,?,?,?,?,?)",
-                (task_id, sub_id, title, description, str(self.task_root / task_id),
-                 str(canonical) if canonical is not None else None, repo_key),
+                (task_id, sub_id, title, description, str(task_dir), str(canonical), repo_key),
             )
             run_id = self._new_run(db, task_id)
             self._instruction(db, self._task(db, task_id), run_id, key, message, meta)
@@ -310,19 +360,21 @@ class V1TaskStore:
         if not generation or not nonce:
             raise TaskStoreError("认领班次需要可信代际和启动标识")
         with self._write() as db:
-            count = db.execute(
-                f"SELECT count(*) FROM task_runs WHERE status IN ({ACTIVE_RUN_STATES})",
-            ).fetchone()[0]
-            if count >= WORKER_LIMIT:
+            active = self._active_tasks(db)
+            if len(active) >= WORKER_LIMIT:
                 return None
-            row = db.execute(
-                "SELECT r.run_id FROM task_runs r JOIN tasks t USING(task_id)"
-                " WHERE r.status='queued' AND NOT EXISTS ("
-                " SELECT 1 FROM task_runs other JOIN tasks owner USING(task_id)"
-                f" WHERE other.status IN ({ACTIVE_RUN_STATES})"
-                " AND (owner.task_id=t.task_id OR owner.repo_key=t.repo_key))"
-                " ORDER BY r.created_at,r.rowid LIMIT 1",
-            ).fetchone()
+            candidates = db.execute(
+                "SELECT r.run_id,t.* FROM task_runs r JOIN tasks t USING(task_id)"
+                " WHERE r.status='queued' ORDER BY r.created_at,r.rowid",
+            )
+            row = candidates.fetchone()
+            if row is not None and active:
+                occupied = set().union(*(_workspace_keys(task) for task in active))
+                active_ids = {task["task_id"] for task in active}
+                while row is not None and (
+                    row["task_id"] in active_ids or not occupied.isdisjoint(_workspace_keys(row))
+                ):
+                    row = candidates.fetchone()
             if row is None:
                 return None
             run_id = row["run_id"]
@@ -509,18 +561,13 @@ class V1TaskStore:
             if run["status"] != "queued":
                 return None
             task = self._task(db, run["task_id"])
-            active = self._active(db, task["task_id"])
-            if active is not None:
+            active = self._active_tasks(db)
+            if any(owner["task_id"] == task["task_id"] for owner in active):
                 return "previous_run"
-            if task["repo_key"] is not None and db.execute(
-                "SELECT 1 FROM task_runs r JOIN tasks t USING(task_id)"
-                f" WHERE r.status IN ({ACTIVE_RUN_STATES}) AND t.repo_key=? LIMIT 1",
-                (task["repo_key"],),
-            ).fetchone():
+            keys = _workspace_keys(task) if active else set()
+            if any(not keys.isdisjoint(_workspace_keys(owner)) for owner in active):
                 return "repository_busy"
-            if db.execute(
-                f"SELECT count(*) FROM task_runs WHERE status IN ({ACTIVE_RUN_STATES})",
-            ).fetchone()[0] >= WORKER_LIMIT:
+            if len(active) >= WORKER_LIMIT:
                 return "capacity"
         return None
 
@@ -543,6 +590,7 @@ class V1TaskStore:
                 " ORDER BY finished_at DESC,rowid DESC LIMIT 1", (task_id,),
             ).fetchone()
             return {**dict(task), **self._task_runs(db, task_id),
+                    "workspace_path": _workspace_path(task),
                     "pending_instruction_count": pending,
                     "last_finished_run": dict(last_finished) if last_finished else None}
 

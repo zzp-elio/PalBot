@@ -133,22 +133,23 @@ class Worker:
             return ToolResult(**self.rpc("shell_tool", tool=tool, arguments=arguments,
                                          call_id=call_id))
 
-        def document_gate(operation: Any) -> None:
-            self.rpc("document_gate", tool=operation.tool, arguments=operation.arguments)
-
         def tool_started(call_id: str, tool: str, args: str) -> None:
             nonlocal current_call, current_args
             current_call, current_args = call_id, args
             self.rpc("progress", stage="tool", label=tool, call_id=call_id)
 
-        hooks = WorkerToolHooks(shell_rpc=shell_tool, check_work=document_gate)
-        repaired = False
+        hooks = WorkerToolHooks(shell_rpc=shell_tool, write_permit=lambda: self.rpc("write_permit"))
+        location = {
+            "task_id": worker.task_id, "sub_id": worker.sub_id, "run_id": worker.run_id,
+            "workspace_path": str(worker.workspace), "task_dir": str(worker.task_dir),
+            "agents_path": str(worker.workspace / "AGENTS.md"),
+        }
+        if worker.workspace == worker.task_dir:
+            location["progress_path"] = str(worker.task_dir / "PROGRESS.md")
+            location["first_card_path"] = str(worker.task_dir / "docs/tasks/task-001.md")
         context = {
             "role": "user",
-            "content": (
-                f"运行班次 {worker.run_id}。规范 {worker.task_dir / 'AGENTS.md'}；"
-                f"进度 {worker.task_dir / 'PROGRESS.md'}。"
-            ),
+            "content": "本班运行信息\n" + json.dumps(location, ensure_ascii=False),
             "input_source": "task_notification",
         }
         history.append(context)
@@ -172,18 +173,6 @@ class Worker:
                     if action == "finish":
                         return
                     if action == "input":
-                        break
-                    if action == "repair":
-                        if repaired:
-                            self.rpc("exit", reason="正常结束所需的任务文档未补齐")
-                            return
-                        repaired = True
-                        item = {
-                            "role": "user", "content": result["message"],
-                            "input_source": "task_notification",
-                        }
-                        history.append(item)
-                        save(item)
                         break
                     self.changed.wait(0.25)
         except (TurnInterrupted, EOFError):

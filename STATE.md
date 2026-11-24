@@ -6,6 +6,8 @@
 
 ## 当前焦点
 
+- [task-088](docs/tasks/task-088.md) `done`。两类Worker工作环境、秘书三份启动正文、可信目录和文档硬门槛退役已通过Mika独立审查：隔离定向158过/0失败/0跳过，另2条审查反例通过，ruff与任务检查通过；仅本地提交、不push，真实NLU/渠道/实例未验。后续089/090待逐卡转交，不纳入本次提交；方案见[设计](docs/PalBot-Worker-Workspace-and-Secretary-Control-Design.md)与[决定040](docs/decisions/040-Worker工作环境与秘书主管控制.md)。
+
 - 用户 t1187/t1188 的 [task-087](docs/tasks/task-087.md) `done`，已通过 Mika 独立审查：秘书工作流、五工具与13参数说明已核对，隔离相关回归90过/0失败/0跳过，ruff及任务一致性通过；仅本地提交不推送，不代表真实NLU/渠道试用已验。R2基线 `2170378` 已按t1184推送，未操作真实运行或切换。
 - [task-086](docs/tasks/task-086.md) `done`。R2三卡重构实现与离线验收经Mika独立审查通过；统一TUI/TG生产入口并退役旧协议。独立全量837项、定向255项（重叠）、新增仓外正常链2项通过，0失败/跳过，3条PTB弃用警告。085迟到TUI回调最小修复及回归通过。仅本地提交不推送；真实NLU/TG/终端/长期在线、停旧实例/备份/切库及部署均未执行，须用户另行授权；不自动开后续卡。
 
@@ -160,3 +162,4 @@
 - [task-085](docs/tasks/task-085.md) | done | Worker与共享Shell完整流程
 - [task-086](docs/tasks/task-086.md) | done | V1统一TUI与Telegram入口并退役旧任务协议
 - [task-087](docs/tasks/task-087.md) | done | 补清秘书后台任务使用说明与工具字段语义
+- [task-088](docs/tasks/task-088.md) | done | 两类Worker工作环境与无文档硬门禁启动
