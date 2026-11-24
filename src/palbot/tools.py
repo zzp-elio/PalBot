@@ -386,8 +386,13 @@ def _worker_path(path: str, action: str, worker: ToolContext) -> Path:
         )
         if action != "read_file" or not shared_read:
             raise ToolPermissionError("权限拒绝：受保护的后端路径")
-    if excluded or resolved.is_relative_to(worker.task_dir / ".palbot") or (
-        resolved.is_relative_to(worker.workspace / ".palbot") and not attachment
+    own_result = (
+        worker.inbox_v1 and action == "read_file"
+        and resolved.parent == worker.task_dir / ".palbot" / "tool-results"
+        and resolved.suffix == ".txt"
+    )
+    if excluded or (resolved.is_relative_to(worker.task_dir / ".palbot") and not own_result) or (
+        resolved.is_relative_to(worker.workspace / ".palbot") and not attachment and not own_result
     ) or (resolved.is_relative_to(task_root) and not own):
         raise ToolPermissionError("权限拒绝：路径不属于本任务")
     if attachment or in_skills:
@@ -396,7 +401,7 @@ def _worker_path(path: str, action: str, worker: ToolContext) -> Path:
                 raise ToolPermissionError("权限拒绝：附件与技能须为普通文件")
             return resolved
         raise ToolPermissionError("权限拒绝：附件与技能只读")
-    if not own and (
+    if not own and not (worker.inbox_v1 and action == "read_file") and (
         resolved.is_relative_to(home) or not resolved.is_relative_to(worker.workspace)
     ):
         raise ToolPermissionError("权限拒绝：路径不属于本任务")
@@ -747,15 +752,21 @@ def check_command_safety(command: str) -> None:
         _ask_approval(ApprovalRequest("run_shell", command))
 
 
-def _shell_output_reader(values: dict[str, str]) -> Callable[[Path], str]:
+def _shell_output_reader(values: dict[str, str]) -> Callable[..., str]:
     # 多读一个最长密钥，避免截断点正好落在密钥中间。
     lookahead = max((len(value.encode("utf-8", errors="replace")) for value in values), default=1)
 
-    def read_output(path: Path) -> str:
+    def read_output(path: Path, expected: tuple[int, int] | None = None) -> str:
+        from palbot.task_artifacts import _read_regular
+        from palbot.task_store import TaskStoreError
+
         try:
-            with path.open("rb") as stream:
+            with _read_regular(path) as stream:
+                info = os.fstat(stream.fileno())
+                if expected is not None and (info.st_dev, info.st_ino) != expected:
+                    return "作业输出已被替换"
                 raw = stream.read(MAX_SHELL_OUTPUT_BYTES + max(1, lookahead))
-        except OSError:
+        except (OSError, TaskStoreError):
             return "无法读取任务输出"
         if len(raw) <= MAX_SHELL_OUTPUT_BYTES:
             return _redact_shell_values(raw.decode("utf-8", errors="replace"), values)
@@ -841,6 +852,7 @@ def run_shell(
             cmd_args, shell=not sandboxed, cwd=workdir, env=command_env,
             command=truncate(_redact_shell_values(command, values), limit=200),
             read_output=read_output, sandboxed=sandboxed,
+            read_owned_output=read_output, output_secrets=values,
             owner=worker.owner if worker is not None else None, call_id=call_id,
         )
     except JobUnavailable as e:
@@ -864,7 +876,7 @@ def run_shell(
             except subprocess.TimeoutExpired:
                 continue
             job.finish_output()
-            output = read_output(job.output_path)
+            output = job.read_output(job.output_path)
             return finish(f"exit_code: {code}\n{output}", "ok" if code == 0 else "error", code)
     except BaseException:
         if not job.background:
@@ -1126,9 +1138,9 @@ TOOL_HANDLERS = {
     "write_file": write_file,
     "edit_file": edit_file,
     "run_shell": run_shell,
-    "job_list": ShellJobs.list_jobs,
-    "job_output": ShellJobs.output,
-    "job_kill": ShellJobs.stop,
+    "job_list": lambda jobs, **kwargs: jobs.list_jobs(**kwargs),
+    "job_output": lambda jobs, job_id, **kwargs: jobs.output(job_id, **kwargs),
+    "job_kill": lambda jobs, job_id, **kwargs: jobs.stop(job_id, **kwargs),
     SEND_USER_MESSAGE: send_user_message,
     SEND_USER_FILE: send_user_file,
     WEB_SEARCH: web_search,
@@ -1208,6 +1220,25 @@ LIVE_TASK_TOOLS = (
     }),
 )
 LIVE_TASK_TOOL_NAMES = frozenset(tool["name"] for tool in LIVE_TASK_TOOLS)
+
+V1_TASK_TOOLS = (
+    _tool("delegate_task", "把长期任务交给固定 Worker，并排队执行。", {
+        "title": "简洁名称", "description": "长期工作范围", "message": "完整本轮要求",
+    }, optional={"repo_path": {"type": "string", "description": "待修改的现有项目目录"}}),
+    _tool("send_worker_message", "追加指令或授权原 Worker 继续执行。", {
+        "task_id": "原任务 ID", "message": "本轮要求",
+    }),
+    SECRETARY_TASK_TOOLS[1],
+    _tool("get_task", "读任务、近期进度及当前执行信息。", {"task_id": "任务 ID"}, optional={
+        "include_recent": {"type": "boolean", "description": "展开近期公开活动"},
+        "include_output": {"type": "boolean", "description": "展开所属作业的有界输出"},
+    }),
+    _tool("stop_task_run", "请求停止当前执行，按用户意图选择是否保留已排队后继。", {
+        "task_id": "任务 ID",
+    }, optional={"cancel_queued": {"type": "boolean", "description": "默认同时取消已排队后继"}}),
+)
+V1_TASK_TOOL_NAMES = frozenset(tool["name"] for tool in V1_TASK_TOOLS)
+
 
 
 TOOLS = [
@@ -1336,8 +1367,11 @@ REPORT_TO_SECRETARY = "report_to_secretary"
 WORKER_TOOL_NAMES = WORKER_FILE_TOOLS | frozenset((
     "run_shell", *JOB_TOOLS, REPORT_TO_SECRETARY,
 ))
+V1_WORKER_TOOLS = tuple(
+    tool for tool in TOOLS if tool["name"] in WORKER_TOOL_NAMES
+)
 WORKER_TOOLS = (
-    *(tool for tool in TOOLS if tool["name"] in WORKER_TOOL_NAMES),
+    *V1_WORKER_TOOLS,
     _tool(
         REPORT_TO_SECRETARY,
         "向秘书提交本任务的进展、问题、交付或停手报告。",
@@ -1354,7 +1388,8 @@ def execute_worker_tool(
 ) -> Any:
     """在可信身份内验证模型参数，再复用现有工具实现。"""
     # 这些关键字只供程序注入，禁止通过模型调用伪造。
-    if name not in WORKER_TOOL_NAMES or not call_id:
+    if (name not in WORKER_TOOL_NAMES or not call_id
+            or (worker.inbox_v1 and name == REPORT_TO_SECRETARY)):
         raise ToolPermissionError("权限拒绝：当前 Worker 无权使用该工具")
     if hooks.current_context is not None:
         current = hooks.current_context(worker)
@@ -1388,6 +1423,9 @@ def execute_worker_tool(
                 outcome="cancelled", error_code="requirements_changed", executed=False,
             )
         return json.dumps(result, ensure_ascii=False)
+
+    if hooks.shell_rpc is not None and name in ("run_shell", *JOB_TOOLS):
+        return hooks.shell_rpc(name, arguments, call_id)
 
     if name in JOB_TOOLS:
         if name == "job_list" and not arguments:
@@ -1432,6 +1470,8 @@ def execute_worker_tool(
         _log_permission(name, verdict, mode=worker.permission_mode)
         raise ToolPermissionError("权限拒绝：操作触及安全底线")
     operation = WorkerOperation.from_arguments(name, params)
+    if hooks.check_work is not None and name != "read_file":
+        hooks.check_work(operation)
     needs_approval = verdict == PermissionEffect.ASK
     if needs_approval and hooks.authorize is None:
         raise ToolPermissionError("权限拒绝：单次审批接口尚未接通")

@@ -610,7 +610,7 @@ class AgentInbox:
                 kind="user_input", content=content, source_meta=source_meta,
             )
 
-    def pending(self, *, user_only: bool = False) -> list[AgentMessage]:
+    def pending(self, *, user_only: bool = False, limit: int = -1) -> list[AgentMessage]:
         """读取输入顺序，跳过未准备或已认领的项。"""
         scope, params = self._scope()
         kind_filter = " AND kind='user_input'" if user_only else ""
@@ -619,7 +619,7 @@ class AgentInbox:
             self._check_consumer(db)
             rows = db.execute(
                 f"SELECT * FROM agent_messages WHERE {scope} AND state='pending'{kind_filter}"
-                " ORDER BY message_id", params,
+                " ORDER BY message_id LIMIT ?", (*params, limit),
             ).fetchall()
             return [AgentMessage.from_row(row) for row in rows]
 

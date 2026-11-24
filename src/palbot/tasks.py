@@ -16,7 +16,7 @@ from palbot.worker_approvals import WorkerApprovals
 from palbot.worker_progress import preview
 
 if TYPE_CHECKING:
-    from palbot.task_notifications import TaskDispatch
+    from palbot.task_notifications import TaskDispatch, V1TaskDispatch
 
 NOT_SCHEDULED = "已登记，本阶段尚未接通后台执行。"
 
@@ -419,10 +419,12 @@ class TaskCoordinator:
 
 
 class V1TaskCoordinator:
-    """R2 五工具的数据侧。可信操作身份由后续工具接线注入。"""
+    """R2 五工具协调器。可信调用身份由秘书循环注入。"""
 
     def __init__(self, store: V1TaskStore) -> None:
         self.store = store
+        self.generation = uuid4().hex
+        self.dispatch: V1TaskDispatch | None = None
 
     def delegate_task(
         self, title: str, description: str, message: str, repo_path: str | None = None, *,
@@ -438,10 +440,25 @@ class V1TaskCoordinator:
                 raise TaskStoreError("无法解析 repo_path") from exc
         result = self.store.delegate(operation_id=operation_id, title=title,
                                      description=description, message=message, repo_path=repo)
-        return {**result, "scheduler_ready": False, "acknowledgement": NOT_SCHEDULED}
+        if self.dispatch is None:
+            return {**result, "scheduler_ready": False, "acknowledgement": NOT_SCHEDULED}
+        self.dispatch.wake.set()
+        return {**result, "scheduler_ready": True,
+                "queue_reason": self._queue_reason(result["run_id"])}
 
     def send_worker_message(self, task_id: str, message: str, *, operation_id: str) -> dict:
-        return self.store.send_worker_message(task_id, message, operation_id=operation_id)
+        result = self.store.send_worker_message(task_id, message, operation_id=operation_id)
+        if self.dispatch is not None:
+            self.dispatch.notify_input(result["run_id"])
+            result["queue_reason"] = self._queue_reason(result["run_id"])
+        return result
+
+    def _queue_reason(self, run_id: str) -> str | None:
+        try:
+            return self.dispatch.queue_reason(run_id)
+        except (sqlite3.Error, TaskStoreError):
+            # 登记已提交，附加信息失败不应让调用方认为可再次派工。
+            return None
 
     def list_tasks(self, query: str = "", offset: int = 0) -> dict:
         if not isinstance(query, str):
@@ -458,11 +475,60 @@ class V1TaskCoordinator:
         if any(type(flag) is not bool for flag in (include_recent, include_output)):
             raise TaskStoreError("include_recent 和 include_output 必须是布尔值")
         task = self.store.get_task(task_id)
-        if include_recent or include_output:
-            task["progress_available"] = False
-        return task
+        if self.dispatch is None:
+            if include_recent or include_output:
+                task["progress_available"] = False
+            return task
+        from palbot.worker_runtime import read_worker_progress
+
+        live = None
+        if (active := task["active_run"]) is not None:
+            live = self.dispatch.live_progress(
+                active["run_id"], include_recent=include_recent, include_output=include_output,
+            )
+        if (queued := task["queued_run"]) is not None:
+            queued["queue_reason"] = self.dispatch.queue_reason(queued["run_id"])
+        secrets = _shell_secret_values(None, self.dispatch.environment)
+        for key in ("active_run", "latest_run", "last_finished_run"):
+            if (run := task[key]) is not None and run["final_response"] is not None:
+                response = run["final_response"]
+                run["final_response"] = preview(response, secrets, 4096)
+                if len(response.encode()) > 4096:
+                    run["final_response_truncated"] = True
+                    run["history_path"] = str(
+                        self.store.db_path.parent.resolve() / "workers" / f"{task['sub_id']}.jsonl",
+                    )
+        return {**task, "live_progress": live, "progress_document": read_worker_progress(
+            Path(task["task_dir"]), secrets,
+        )}
 
     def stop_task_run(
         self, task_id: str, cancel_queued: bool = True, *, target: StopTarget | None = None,
     ) -> dict:
+        if self.dispatch is not None:
+            return self.dispatch.request_stop(task_id, cancel_queued=cancel_queued, target=target)
         return self.store.request_stop(task_id, cancel_queued=cancel_queued, target=target)
+
+    def run_tool(
+        self, name: str, args: dict, *, operation_id: str | None, workspace: Path,
+        stop_targets: dict[str, StopTarget] | None,
+    ) -> dict:
+        """工具参数与可信标识分开，停止的重复交付保留原班次绑定。"""
+        if name == "list_tasks":
+            return self.list_tasks(**args)
+        if name == "get_task":
+            return self.get_task(**args)
+        if not operation_id:
+            raise TaskStoreError("缺少可信工具调用标识")
+        if name == "delegate_task":
+            return self.delegate_task(**args, operation_id=operation_id, workspace=workspace)
+        if name == "send_worker_message":
+            return self.send_worker_message(**args, operation_id=operation_id)
+        if name != "stop_task_run":
+            raise TaskStoreError("未知任务工具")
+        target = stop_targets.get(operation_id) if stop_targets is not None else None
+        result = self.stop_task_run(**args, target=target)
+        binding = result.pop("target")
+        if stop_targets is not None:
+            stop_targets[operation_id] = binding
+        return result

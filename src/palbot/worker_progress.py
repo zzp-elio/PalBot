@@ -41,14 +41,19 @@ def preview(text: str, secrets: dict[str, str], limit: int = 512) -> str:
     return clip_utf8(redact_log_text(_redact_shell_values(text, secrets)), limit)
 
 
-def job_tail(path: Path, secrets: dict[str, str]) -> str | None:
+def job_tail(
+    path: Path, secrets: dict[str, str], *, expected: tuple[int, int] | None = None,
+) -> str | None:
     """仅从已经核过归属的普通文件读尾部，最多 12 KiB 原始字节。"""
     if any(len(value.encode(errors="replace")) > PREVIEW_BYTES for value in secrets):
         return None
     window = 3 * PREVIEW_BYTES
     try:
         with _read_regular(path) as file:
-            start = max(0, os.fstat(file.fileno()).st_size - window)
+            info = os.fstat(file.fileno())
+            if expected is not None and (info.st_dev, info.st_ino) != expected:
+                return None
+            start = max(0, info.st_size - window)
             file.seek(start)
             raw = file.read(window)
     except (OSError, TaskStoreError):
@@ -78,7 +83,8 @@ def job_tail(path: Path, secrets: dict[str, str]) -> str | None:
 class WorkerProgress:
     """每个监督席位一份；锁内只更新字段、拷贝有界数据。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, recent_rounds: int | None = 2) -> None:
+        self._recent_rounds = recent_rounds
         self._lock = Lock()
         self._values: dict[str, Any] = {}
         self._recent: deque[dict[str, Any]] = deque(maxlen=32)
@@ -111,8 +117,11 @@ class WorkerProgress:
             if not snapshot:
                 return snapshot
             snapshot["running_jobs"] = [dict(job) for job in self._jobs.values()]
-            recent = list(self._recent) if include_recent else []
-        if include_recent:
+            if self._recent_rounds is None:
+                recent = list(self._recent)[-20 if include_recent else -8:]
+            else:
+                recent = list(self._recent) if include_recent else []
+        if include_recent or self._recent_rounds is None:
             while len(json.dumps(recent, ensure_ascii=False).encode("utf-8")) > PREVIEW_BYTES:
                 recent.pop(0)
             snapshot["recent_exchange"] = [dict(entry) for entry in recent]
@@ -143,7 +152,10 @@ class WorkerProgress:
         with self._lock:
             current = self._values["rounds"]
             self._recent.append({"round": current, "source": source, "text": text})
-            while self._recent and self._recent[0]["round"] < current - 1:
+            if self._recent_rounds is None:
+                self._recent[-1]["time"] = time.time()
+                return
+            while self._recent and self._recent[0]["round"] <= current - self._recent_rounds:
                 self._recent.popleft()
 
     def next_round(self, rounds: int) -> None:
@@ -152,7 +164,9 @@ class WorkerProgress:
             self._step_tick = time.monotonic()
             self._values.update(stage="request", label=None, rounds=rounds, call_id=None,
                                 step_started_at=now, last_activity=now, activity="request")
-            while self._recent and self._recent[0]["round"] < rounds - 1:
+            if self._recent_rounds is None:
+                return
+            while self._recent and self._recent[0]["round"] <= rounds - self._recent_rounds:
                 self._recent.popleft()
 
     def job_started(self, job_id: str, call_id: str) -> None:

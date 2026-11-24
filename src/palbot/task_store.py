@@ -796,6 +796,17 @@ class V1TaskStore(_TaskDatabase):
             run = self._run(db, run_id)
             return {"task": dict(self._task(db, run["task_id"])), "run": dict(run)}
 
+    def record_worker_process(self, run_id: str, *, nonce: str, pid: int) -> None:
+        """spawn 后先登记自己的子进程；停止先到时仍须追踪到确认退出。"""
+        with self._write() as db:
+            recorded = db.execute(
+                "UPDATE task_runs SET worker_pid=? WHERE run_id=? AND worker_nonce=?"
+                " AND status IN ('starting','stopping') AND worker_pid IS NULL",
+                (pid, run_id, nonce),
+            ).rowcount
+            if recorded != 1:
+                raise TaskStoreError("无法登记本班 Worker 子进程")
+
     def mark_run_started(self, run_id: str, *, nonce: str, pid: int) -> bool:
         """可信握手完成后检查放行闸门。停止事务若已提交则拒绝许可。"""
         if type(pid) is not int or pid <= 0 or not nonce:
@@ -803,7 +814,8 @@ class V1TaskStore(_TaskDatabase):
         with self._write() as db:
             return db.execute(
                 "UPDATE task_runs SET status='running',worker_pid=?,started_at=CURRENT_TIMESTAMP"
-                " WHERE run_id=? AND status='starting' AND worker_nonce=?", (pid, run_id, nonce),
+                " WHERE run_id=? AND status='starting' AND worker_nonce=?"
+                " AND (worker_pid IS NULL OR worker_pid=?)", (pid, run_id, nonce, pid),
             ).rowcount == 1
 
     @staticmethod
@@ -850,8 +862,14 @@ class V1TaskStore(_TaskDatabase):
             f" AND state IN {states} AND kind IN ('instruction','job_result')",
             ("handled" if status == "completed" else "interrupted", error_summary, run_id),
         )
-        if status == "failed" and (successor := self._queued(db, task_id)):
-            self._reuse_unread(db, task_id, successor)
+        if status == "failed":
+            db.execute(
+                "UPDATE agent_messages SET state='interrupted',error_summary=?"
+                " WHERE run_id=? AND kind='job_result' AND state='pending'",
+                (error_summary, run_id),
+            )
+            if successor := self._queued(db, task_id):
+                self._reuse_unread(db, task_id, successor)
         sub_id = self._task(db, task_id)["sub_id"]
         text = run["final_response"] if status == "completed" else (error_summary or "")
         return _insert_agent_message(
@@ -924,6 +942,45 @@ class V1TaskStore(_TaskDatabase):
                 "cancelled_run_ids": cancelled, "queued_run_id": self._queued(db, task_id),
             }
 
+    def active_worker_ids(self) -> set[str]:
+        """包括身份待核实的班次，调度直到停写前继续保留占用。"""
+        with self._database() as db:
+            return {row[0] for row in db.execute(
+                f"SELECT run_id FROM task_runs WHERE status IN ({ACTIVE_RUN_STATES})",
+            )}
+
+    def note_unconfirmed(self, run_id: str, detail: str) -> None:
+        """已保存的最终回复及停止意图仍可在之后核实结算。"""
+        with self._write() as db:
+            db.execute(
+                "UPDATE task_runs SET status=CASE WHEN status IN ('starting','running')"
+                " THEN 'unconfirmed' ELSE status END,error_summary=? WHERE run_id=?"
+                f" AND status IN ({ACTIVE_RUN_STATES})",
+                (detail, run_id),
+            )
+
+    def queue_reason(self, run_id: str) -> str | None:
+        with self._database() as db, db:
+            db.execute("BEGIN")
+            run = self._run(db, run_id)
+            if run["status"] != "queued":
+                return None
+            task = self._task(db, run["task_id"])
+            active = self._active(db, task["task_id"])
+            if active is not None:
+                return "previous_run"
+            if task["repo_key"] is not None and db.execute(
+                "SELECT 1 FROM task_runs r JOIN tasks t USING(task_id)"
+                f" WHERE r.status IN ({ACTIVE_RUN_STATES}) AND t.repo_key=? LIMIT 1",
+                (task["repo_key"],),
+            ).fetchone():
+                return "repository_busy"
+            if db.execute(
+                f"SELECT count(*) FROM task_runs WHERE status IN ({ACTIVE_RUN_STATES})",
+            ).fetchone()[0] >= WORKER_LIMIT:
+                return "capacity"
+        return None
+
     def get_run(self, run_id: str) -> dict:
         """读取单班事实，供可信生产者核对所属执行。"""
         with self._database() as db:
@@ -938,8 +995,13 @@ class V1TaskStore(_TaskDatabase):
                 "SELECT count(*) FROM agent_messages WHERE task_id=?"
                 " AND kind='instruction' AND state='pending'", (task_id,),
             ).fetchone()[0]
+            last_finished = db.execute(
+                "SELECT * FROM task_runs WHERE task_id=? AND finished_at IS NOT NULL"
+                " ORDER BY finished_at DESC,rowid DESC LIMIT 1", (task_id,),
+            ).fetchone()
             return {**dict(task), **self._task_runs(db, task_id),
-                    "pending_instruction_count": pending}
+                    "pending_instruction_count": pending,
+                    "last_finished_run": dict(last_finished) if last_finished else None}
 
     def _task_runs(self, db: sqlite3.Connection, task_id: str) -> dict:
         active = self._active(db, task_id)

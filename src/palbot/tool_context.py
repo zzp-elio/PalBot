@@ -44,6 +44,7 @@ class ToolContext:
     protected_paths: tuple[Path, ...] = ()
     skills_dir: Path | None = None
     role: Literal["worker"] = "worker"
+    inbox_v1: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -108,3 +109,5 @@ class WorkerToolHooks:
     authorize: Callable[[ToolContext, str, WorkerOperation, bool], str | None] | None = None
     before_effect: Callable[[ToolContext, WorkerOperation], bool] | None = None
     current_context: Callable[[ToolContext], ToolContext] | None = None
+    shell_rpc: Callable[[str, dict[str, Any], str], Any] | None = None
+    check_work: Callable[[WorkerOperation], None] | None = None

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import openai
 
@@ -31,7 +32,8 @@ from palbot.skills import default_skills_dir, format_skills_catalog, load_skills
 from palbot.stream import TurnAssembler
 from palbot.stt import Transcriber
 from palbot.task_messages import merge_inbox_user_items
-from palbot.tasks import TaskCoordinator
+from palbot.task_store import StopTarget
+from palbot.tasks import TaskCoordinator, V1TaskCoordinator
 from palbot.tool_context import ToolContext, WorkerApprovalPending, WorkerToolHooks
 from palbot.tools import (
     JOB_TOOLS,
@@ -43,6 +45,9 @@ from palbot.tools import (
     SEND_USER_MESSAGE,
     TOOL_HANDLERS,
     TOOLS,
+    V1_TASK_TOOL_NAMES,
+    V1_TASK_TOOLS,
+    V1_WORKER_TOOLS,
     WEB_FETCH,
     WEB_SEARCH,
     WORKER_TOOLS,
@@ -198,7 +203,7 @@ def run_tool(
     item,
     control: TurnControl | None = None,
     *,
-    jobs: ShellJobs,
+    jobs: ShellJobs | None,
     dotenv_data: Mapping[str, str | None] | None = None,
     sandbox_read_paths: tuple[str, ...] = (),
     session_path: Path | None = None,
@@ -206,12 +211,14 @@ def run_tool(
     deliver_file: FileDelivery | None = None,
     search: WebSearch | None = None,
     fetch: WebFetch | None = None,
-    tasks: TaskCoordinator | None = None,
+    tasks: TaskCoordinator | V1TaskCoordinator | None = None,
     worker: ToolContext | None = None,
     worker_hooks: WorkerToolHooks | None = None,
     on_result: Callable[[ToolResult], None] | None = None,
     input_attachments: tuple[str, ...] = (),
     question_replies: tuple[QuestionReply, ...] = (),
+    operation_id: str | None = None,
+    stop_targets: dict[str, StopTarget] | None = None,
 ) -> Any:
     """执行一个 function_call；任何错误都变成文本交还给模型，让它自己调整。"""
     with tool_context(getattr(item, "call_id", "")):
@@ -238,12 +245,17 @@ def run_tool(
                 return text
             return deliver_tool_output(
                 text, getattr(item, "call_id", "") or item.name, get_workspace().resolve(),
-                retained_paths=tasks.store.retained_paths if tasks is not None else None,
+                retained_paths=tasks.store.retained_paths if isinstance(tasks, TaskCoordinator)
+                else None,
             )
 
-        task_tool = tasks is not None and item.name in (
-            LIVE_TASK_TOOL_NAMES if tasks.dispatch is not None else SECRETARY_TASK_TOOL_NAMES
-        )
+        v1 = isinstance(tasks, V1TaskCoordinator)
+        task_names = ()
+        if v1:
+            task_names = V1_TASK_TOOL_NAMES
+        elif tasks is not None:
+            task_names = LIVE_TASK_TOOL_NAMES if tasks.dispatch else SECRETARY_TASK_TOOL_NAMES
+        task_tool = item.name in task_names
         if handler is None and not task_tool and worker is None:
             log_tool_call(logger, item.name, args)
             return finish(ToolResult(
@@ -275,6 +287,10 @@ def run_tool(
                     hooks=worker_hooks or WorkerToolHooks(), jobs=jobs, control=control,
                     session_path=session_path, sandbox_read_paths=sandbox_read_paths,
                 )
+            elif v1 and task_tool:
+                record = tasks.run_tool(item.name, args, operation_id=operation_id,
+                                        workspace=get_workspace(), stop_targets=stop_targets)
+                value = json.dumps(record, ensure_ascii=False)
             elif tasks is not None and task_tool:
                 if item.name == "delegate_task":
                     attachments = tasks.select_attachments(
@@ -461,7 +477,7 @@ def agent_loop(
     on_text: Callable[[str, str | None], None],
     on_delta: Callable[[str], None],
     *,
-    jobs: ShellJobs,
+    jobs: ShellJobs | None,
     cache_key: str,
     drain_steer: Callable[[], list[QueuedInput] | list[str]],
     on_reasoning_delta: Callable[[str], None] | None = None,
@@ -479,7 +495,7 @@ def agent_loop(
     deliver_file: FileDelivery | None = None,
     search: WebSearch | None = None,
     fetch: WebFetch | None = None,
-    tasks: TaskCoordinator | None = None,
+    tasks: TaskCoordinator | V1TaskCoordinator | None = None,
     worker: ToolContext | None = None,
     worker_hooks: WorkerToolHooks | None = None,
     before_request: Callable[[], None] | None = None,
@@ -514,11 +530,28 @@ def agent_loop(
     requests = request_history if request_history is not None else RequestHistory()
     instructions = build_system_prompt(dotenv_data) if worker is None else ""
     available_tools = TOOLS
-    if worker is not None:
+    if worker is not None and worker.inbox_v1:
+        available_tools = list(V1_WORKER_TOOLS)
+        instructions = (
+            "你是长期 Worker。先读任务目录的 AGENTS.md、PROGRESS.md 与当前任务卡。"
+            "修改普通文件或运行 Shell 前更新本班的进度标记及任务卡，结束时记录证据和阻碍。"
+            "后台作业的结果会进入本班 Inbox，无需轮询。结合追加要求继续，"
+            "遇到需秘书协助的阻碍就自然说明后结束。最终答复会交给秘书。"
+        )
+    elif worker is not None:
         available_tools = list(WORKER_TOOLS)
         instructions = (
             "你是 Worker，只通过 report_to_secretary 向秘书报告本任务。"
             "使用已提供的工具，不能代用户批准操作。"
+        )
+    elif isinstance(tasks, V1TaskCoordinator):
+        available_tools = [*TOOLS, *V1_TASK_TOOLS]
+        instructions += (
+            "\n短事直接处理，长期事务可派工；排队回执表示已受理。"
+            "先查原任务再追加，send_worker_message 会授权原 Worker 开工。"
+            "只要求先记下时，把要求留在会话。进度通过 get_task 查询。"
+            "按用户意思决定 stop_task_run 是否保留排队后继。"
+            "Worker 这班结束后，根据结果决定汇报、追问或继续。"
         )
     elif tasks is not None:
         available_tools = [*TOOLS, *(LIVE_TASK_TOOLS if tasks.dispatch else SECRETARY_TASK_TOOLS)]
@@ -559,6 +592,7 @@ def agent_loop(
             merge_inbox_user_items(previous), transcriber=transcriber, media_store=media_store,
         )
 
+    stop_targets: dict[str, StopTarget] = {}
     with _record_turn(model, requests) as turn:
         last_text = ""
         while True:
@@ -668,7 +702,7 @@ def agent_loop(
             # 没有工具调用说明本回合已结束，插话留在队列中作为下一回合用户输入。
             if not calls:
                 turn.outcome = "completed"
-                return last_text
+                return assembler.last_text or ""
 
             # 顺序执行工具，并处理执行中 Ctrl+C
             turn.phase = "tool"
@@ -680,6 +714,7 @@ def agent_loop(
                 for reply in entry.get("question_replies", ())
             )
             requirements_changed = False
+            operation_scope = uuid4().hex if isinstance(tasks, V1TaskCoordinator) else None
 
             def observe_result(result: ToolResult) -> None:
                 nonlocal requirements_changed
@@ -725,6 +760,9 @@ def agent_loop(
                         on_result=observe_result,
                         input_attachments=input_attachments() if input_attachments else (),
                         question_replies=question_replies,
+                        operation_id=(f"{operation_scope}:{call.call_id}"
+                                      if operation_scope else None),
+                        stop_targets=stop_targets,
                     ) if allowed else "该调用已有执行记录，未再次执行。"
                     output_item = {
                         "type": "function_call_output",
@@ -809,7 +847,7 @@ def step(
     on_text: Callable[[str, str | None], None],
     on_delta: Callable[[str], None],
     *,
-    jobs: ShellJobs,
+    jobs: ShellJobs | None,
     cache_key: str,
     attachments: list[Path | str] | None = None,
     drain_steer: Callable[[], list[QueuedInput] | list[str]] | None = None,

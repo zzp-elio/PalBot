@@ -6,12 +6,14 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
+from palbot.jobs import SharedShellJobs
 from palbot.task_outbox import OutboxPart
-from palbot.task_store import WORKER_LIMIT, TaskStoreError
-from palbot.tasks import TaskCoordinator
+from palbot.task_store import WORKER_LIMIT, StopTarget, TaskStoreError
+from palbot.tasks import TaskCoordinator, V1TaskCoordinator
 from palbot.tool_context import ToolContext, worker_environment
-from palbot.worker_runtime import WorkerSupervisor
+from palbot.worker_runtime import V1WorkerSupervisor, WorkerSupervisor
 
 logger = logging.getLogger(__name__)
 _COOLDOWN = 60.0
@@ -27,7 +29,8 @@ QUEUE_REASONS = {
 
 class TaskDispatch:
     def __init__(
-        self, tasks: TaskCoordinator, supervisor: WorkerSupervisor, *, model: str,
+        self, tasks: TaskCoordinator | V1TaskCoordinator, supervisor: WorkerSupervisor, *,
+        model: str,
         api_key: str, base_url: str, environment: Mapping[str, str],
         entrypoint: Sequence[str] = ("-m", "palbot.worker_main"),
         import_path: str | None = None, protected_paths: tuple[Path, ...] = (),
@@ -35,7 +38,7 @@ class TaskDispatch:
     ) -> None:
         self.tasks = tasks
         self._supervisors = (supervisor, *(
-            WorkerSupervisor(tasks, root=supervisor.root) for _ in range(WORKER_LIMIT - 1)
+            self._new_slot(supervisor) for _ in range(WORKER_LIMIT - 1)
         ))
         self._claim: tuple[str, WorkerSupervisor] | None = None
         self._schedule_lock = threading.Lock()
@@ -54,6 +57,9 @@ class TaskDispatch:
         self.stopping = threading.Event()
         self._thread = threading.Thread(target=self._run, name="palbot-task-dispatch", daemon=True)
         tasks.dispatch = self
+
+    def _new_slot(self, supervisor: WorkerSupervisor) -> WorkerSupervisor:
+        return WorkerSupervisor(self.tasks, root=supervisor.root)
 
     def start(self) -> None:
         """在 Runtime 启动后才扫描本代际的新意图。"""
@@ -125,19 +131,22 @@ class TaskDispatch:
         while not self.stopping.is_set():
             self.wake.clear()
             try:
-                self.tasks.approvals.expire_waiting()
-                self._reconcile_inactive()
-                now = self._clock()
-                if now >= self._next_job_sample:
-                    self._next_job_sample = now + 1
-                    for supervisor in self._supervisors:
-                        supervisor.sample_jobs()
+                self._maintain()
                 for _ in self._supervisors:
                     if not self.schedule_one():
                         break
             except Exception:
                 logger.warning("任务调度暂未完成", exc_info=True)
             self.wake.wait(0.2)
+
+    def _maintain(self) -> None:
+        self.tasks.approvals.expire_waiting()
+        self._reconcile_inactive()
+        now = self._clock()
+        if now >= self._next_job_sample:
+            self._next_job_sample = now + 1
+            for supervisor in self._supervisors:
+                supervisor.sample_jobs()
 
     def schedule_one(self) -> bool:
         """依资格选最早的一班，经耐久认领后才启动单班监督器。"""
@@ -200,6 +209,99 @@ class TaskDispatch:
         supervisor = self._owner(run_id)
         if supervisor is not None:
             supervisor.signal_pause(run_id)
+
+
+class V1TaskDispatch(TaskDispatch):
+    """重用五席调度循环，队列资格与停写事实由五表提供。"""
+
+    def __init__(
+        self, tasks: V1TaskCoordinator, jobs: SharedShellJobs, wake: Callable[[], None], *,
+        model: str, api_key: str, base_url: str, environment: Mapping[str, str],
+        entrypoint: Sequence[str] = ("-m", "palbot.worker_main"),
+        import_path: str | None = None, protected_paths: tuple[Path, ...] = (),
+    ) -> None:
+        self.jobs = jobs
+        self.wake_inbox = wake
+        slot = V1WorkerSupervisor(tasks, jobs, wake)
+        super().__init__(tasks, slot, model=model, api_key=api_key, base_url=base_url,
+                         environment=environment, entrypoint=entrypoint,
+                         import_path=import_path, protected_paths=protected_paths)
+        jobs.wake_worker = self.notify_input
+
+    def _new_slot(self, supervisor: WorkerSupervisor) -> V1WorkerSupervisor:
+        return V1WorkerSupervisor(self.tasks, self.jobs, self.wake_inbox, root=supervisor.root)
+
+    def start(self) -> None:
+        self.jobs.reconcile(recovery=True)
+        self._reconcile_inactive()
+        super().start()
+
+    def _maintain(self) -> None:
+        self.jobs.retry_exited()
+        self._reconcile_inactive()
+        now = self._clock()
+        if now >= self._next_job_sample:
+            self._next_job_sample = now + 1
+            self.jobs.reconcile()
+
+    def queue_reason(self, run_id: str) -> str | None:
+        return self.tasks.store.queue_reason(run_id)
+
+    def schedule_one(self) -> bool:
+        with self._schedule_lock:
+            if self.stopping.is_set():
+                return False
+            active = self.tasks.store.active_worker_ids()
+            slot = next((supervisor for supervisor in self._supervisors
+                         if supervisor.finished.is_set() and not supervisor.stopping.is_set()
+                         and supervisor.assigned_run_id not in active), None)
+            if slot is None:
+                return False
+            claimed = self.tasks.store.claim_next_run(
+                generation=self.tasks.generation, nonce=uuid4().hex,
+            )
+            if claimed is None:
+                return False
+            run_id = claimed["run"]["run_id"]
+            self._claim = (run_id, slot)
+            try:
+                slot.start_claimed(
+                    claimed, model=self.model, environment=self.environment,
+                    entrypoint=self.entrypoint, import_path=self.import_path,
+                    protected_paths=self.protected_paths,
+                )
+            finally:
+                self._claim = None
+            return True
+
+    def notify_input(self, run_id: str) -> None:
+        owner = self._owner(run_id)
+        if owner is not None:
+            owner.notify_input(run_id)
+        self.wake.set()
+
+    def request_stop(
+        self, task_id: str, *, cancel_queued: bool, target: StopTarget | None,
+    ) -> dict:
+        with self.jobs.permit_lock:
+            result = self.tasks.store.request_stop(
+                task_id, cancel_queued=cancel_queued, target=target,
+            )
+        if result["status"] == "stopping":
+            self.force_stop(task_id, result["run_id"])
+        self.wake.set()
+        self.wake_inbox()
+        return result
+
+    def live_progress(
+        self, run_id: str, *, include_recent: bool, include_output: bool,
+    ) -> dict | None:
+        owner = self._owner(run_id)
+        if owner is None:
+            return None
+        scene = owner.progress_view(run_id, include_recent=include_recent,
+                                    include_output=include_output)
+        return {**scene, "freshness": "live"} if scene else None
 
 
 class TaskNotifications:

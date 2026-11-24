@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from palbot.worker_protocol import receive
+from palbot.worker_protocol import receive, send
 
 
 def group_alive(group: int) -> bool:
@@ -53,10 +53,12 @@ def _stop_group() -> None:
     os.killpg(os.getpgrp(), signal.SIGKILL)
 
 
-def main(fd: int) -> int:
+def main(fd: int, nonce: str | None = None) -> int:
     signal.signal(signal.SIGTERM, _term)
     with socket.socket(fileno=fd) as lease:
         try:
+            if nonce is not None:
+                send(lease, {"pid": os.getpid(), "nonce": nonce})
             config = receive(lease)
         except EOFError:
             return 1
@@ -66,7 +68,7 @@ def main(fd: int) -> int:
             # 不传租约 FD，命令本身无法维持看守的连接。
             proc = subprocess.Popen(
                 config["args"], shell=config["shell"], cwd=config["cwd"],
-                stdin=subprocess.DEVNULL, close_fds=True,
+                stdin=subprocess.DEVNULL, close_fds=True, env=config.get("env"),
             )
             while True:
                 if select.select([lease], [], [], 0.05)[0]:
@@ -79,4 +81,4 @@ def main(fd: int) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(int(sys.argv[1])))
+    sys.exit(main(int(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else None))

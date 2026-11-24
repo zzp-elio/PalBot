@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -16,12 +17,14 @@ from typing import Any
 from palbot.agent import StreamIncompleteError, WorkerRunEnded, agent_loop
 from palbot.jobs import ShellJob, ShellJobs
 from palbot.logs import ToolResult
-from palbot.session import append_durable_item, load_history
+from palbot.session import append_durable_item, append_items, load_history
 from palbot.tool_context import ToolContext, WorkerApprovalPending, WorkerToolHooks
 from palbot.tools import _shell_secret_values, execute_worker_tool
 from palbot.turn_control import TurnControl, TurnInterrupted
 from palbot.worker_progress import ERROR_OUTCOMES, PREVIEW_BYTES, preview
 from palbot.worker_protocol import VERSION, receive, send
+
+logger = logging.getLogger(__name__)
 
 
 def _client() -> Any:
@@ -81,7 +84,7 @@ class Worker:
 
     def spawn_shell(
         self, args: Any, *, shell: bool, cwd: Path, env: dict, stdout: Any,
-        output: Path, job_id: str, owner: Any, call_id: str,
+        output: Path, job_id: str, owner: Any, call_id: str, command: str,
     ) -> tuple[subprocess.Popen, socket.socket]:
         if owner is None or owner.run_id != self.identity["run_id"]:
             raise ValueError("缺少受管作业属主")
@@ -172,6 +175,9 @@ class Worker:
             raw[name] = tuple(map(Path, raw.get(name, ())))
         worker = ToolContext(**raw)
         session = Path(start["session"])
+        if worker.inbox_v1:
+            self.run_inbox(start["model"], session, worker, client_factory)
+            return
         client = client_factory()
         history = load_history(session)
         index = 0
@@ -324,6 +330,89 @@ class Worker:
             if not self.closed.is_set():
                 self.rpc("exit", outcome=outcome, approval_id=self.terminal_approval,
                          result_ref=f"{worker.run_id}:item:{index}" if index else None)
+
+    def run_inbox(
+        self, model: str, session: Path, worker: ToolContext, client_factory: Callable[[], Any],
+    ) -> None:
+        history = load_history(session, durable=True)
+        seen = {identity for item in history if isinstance(identity := item.get("message_id"), str)}
+        current_call = ""
+        current_args = ""
+
+        def save(item: dict) -> None:
+            append_items(session, [item], durable=True)
+
+        def before_request() -> None:
+            self.before_request()
+            while batch := self.rpc("inbox"):
+                for item in batch:
+                    if item["message_id"] not in seen:
+                        seen.add(item["message_id"])
+                        history.append(item)
+
+        def shell_tool(tool: str, arguments: dict, call_id: str) -> ToolResult:
+            return ToolResult(**self.rpc("shell_tool", tool=tool, arguments=arguments,
+                                         call_id=call_id))
+
+        def document_gate(operation: Any) -> None:
+            self.rpc("document_gate", tool=operation.tool, arguments=operation.arguments)
+
+        def tool_started(call_id: str, tool: str, args: str) -> bool:
+            nonlocal current_call, current_args
+            current_call, current_args = call_id, args
+            self.rpc("progress", stage="tool", label=tool, call_id=call_id)
+            return True
+
+        hooks = WorkerToolHooks(shell_rpc=shell_tool, check_work=document_gate)
+        repaired = False
+        context = {
+            "role": "user",
+            "content": (
+                f"运行班次 {worker.run_id}。规范 {worker.task_dir / 'AGENTS.md'}；"
+                f"进度 {worker.task_dir / 'PROGRESS.md'}。"
+            ),
+            "input_source": "task_notification",
+        }
+        history.append(context)
+        try:
+            client = client_factory()
+            while True:
+                text = agent_loop(
+                    client, model, history, save, self.visible_text, self.visible_delta,
+                    jobs=None, cache_key=worker.sub_id, drain_steer=lambda: [],
+                    worker=worker, worker_hooks=hooks, control=self.control,
+                    session_path=session, before_request=before_request, before_effect=tool_started,
+                    on_tool_result=lambda result: self.tool_observed(
+                        current_call, current_args, result,
+                    ),
+                )
+                while True:
+                    self.control.raise_if_cancelled()
+                    self.changed.clear()
+                    result = self.rpc("final", text=text)
+                    action = result["action"]
+                    if action == "finish":
+                        return
+                    if action == "input":
+                        break
+                    if action == "repair":
+                        if repaired:
+                            self.rpc("exit", reason="正常结束所需的任务文档未补齐")
+                            return
+                        repaired = True
+                        item = {
+                            "role": "user", "content": result["message"],
+                            "input_source": "task_notification",
+                        }
+                        history.append(item)
+                        save(item)
+                        break
+                    self.changed.wait(0.25)
+        except (TurnInterrupted, EOFError):
+            return
+        except Exception as exc:
+            if not self.closed.is_set():
+                self.rpc("exit", reason=f"Worker 回合中断（{type(exc).__name__}）")
 
 
 def main(

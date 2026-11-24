@@ -10,7 +10,7 @@ import queue
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -23,7 +23,13 @@ from openai import OpenAI
 from palbot.agent import RequestHistory, StreamIncompleteError, agent_loop
 from palbot.config import load_config, load_environment
 from palbot.input import QuestionReply, QueuedInput, merge_queued_inputs
-from palbot.jobs import MAX_NOTIFICATION_WAKES, ShellJobs, TaskInbox, TaskNotification
+from palbot.jobs import (
+    MAX_NOTIFICATION_WAKES,
+    SharedShellJobs,
+    ShellJobs,
+    TaskInbox,
+    TaskNotification,
+)
 from palbot.logs import app_logging, event, setup_logging
 from palbot.media import DEFAULT_MEDIA_DIR, create_multimodal_message
 from palbot.output import RESULT_RETENTION_SECONDS, clean_tool_results, prepare_tmp_dir
@@ -31,9 +37,9 @@ from palbot.session import append_durable_item, append_items, load_history
 from palbot.skills import prepare_skills
 from palbot.stt import Transcriber, prepare_transcriber
 from palbot.task_messages import AgentInbox, AgentMessage, TurnReceipts
-from palbot.task_notifications import TaskDispatch, TaskNotifications
+from palbot.task_notifications import TaskDispatch, TaskNotifications, V1TaskDispatch
 from palbot.task_store import TaskStore, TaskStoreError
-from palbot.tasks import TaskCoordinator
+from palbot.tasks import TaskCoordinator, V1TaskCoordinator
 from palbot.tavily_search import make_tavily_search
 from palbot.telegram_inbox import TelegramInbox
 from palbot.tools import (
@@ -128,6 +134,8 @@ class Runtime:
         self.telegram_inbox = TelegramInbox(tasks.store) if tasks is not None else None
         self.workers = workers
         self.task_dispatch = task_dispatch
+        self.v1_dispatch: V1TaskDispatch | None = None
+        self.v1_tasks: V1TaskCoordinator | None = None
         self.task_notifications = (
             TaskNotifications(task_dispatch.tasks, session_path) if task_dispatch else None
         )
@@ -137,11 +145,6 @@ class Runtime:
         digest = hashlib.sha256(str(session_path).encode("utf-8")).hexdigest()
         self.cache_key = cache_key or f"palbot-{digest[:12]}"
         self.request_history = RequestHistory()
-        self.jobs = ShellJobs(
-            self.post_notification,
-            retained_paths=tasks.store.retained_paths if tasks is not None else frozenset,
-        )
-
         self._saved_count = len(history)
         self._snapshot_lock = threading.Lock()
         self._history_closed = False
@@ -154,12 +157,41 @@ class Runtime:
         self._inbox_cooldown_until = 0.0
         self._lock = threading.Lock()
         self._wake = threading.Event()
+        self.jobs = (
+            SharedShellJobs(agent_inbox.store, self.wake_inbox) if agent_inbox else
+            ShellJobs(self.post_notification,
+                      retained_paths=tasks.store.retained_paths if tasks else frozenset)
+        )
         self._thread = threading.Thread(target=self._run, name="palbot-runtime", daemon=True)
         self._closed = False
         self._control: TurnControl | None = None
         self._active_view: TurnView | None = None
         self._latest_view = TurnView()
         self._after_turn: Callable[[], None] | None = None
+
+    def connect_workers(
+        self, *, api_key: str, base_url: str, environment: Mapping[str, str],
+        entrypoint: Sequence[str] = ("-m", "palbot.worker_main"),
+        import_path: str | None = None, protected_paths: tuple[Path, ...] = (),
+    ) -> V1TaskCoordinator:
+        """在启动前把五表运行时接到真实 Worker 与唯一共享作业管理器。"""
+        if self.agent_inbox is None or self._thread.ident is not None or self.v1_dispatch:
+            raise ValueError("需在五表 Runtime 启动前装配 Worker")
+        store = self.agent_inbox.store
+        coordinator = V1TaskCoordinator(store)
+        assert isinstance(self.jobs, SharedShellJobs)
+        jobs = self.jobs
+        db_path = store.db_path.resolve()
+        protected = (self.session_path.resolve(), *(
+            db_path.with_name(db_path.name + suffix) for suffix in ("", "-wal", "-shm", "-journal")
+        ), *protected_paths)
+        self.v1_dispatch = V1TaskDispatch(
+            coordinator, jobs, self.wake_inbox, model=self.model, api_key=api_key,
+            base_url=base_url, environment=environment, entrypoint=entrypoint,
+            import_path=import_path, protected_paths=protected,
+        )
+        self.v1_tasks = coordinator
+        return coordinator
 
     def start(self, view: TurnView) -> None:
         """在入口就绪后启动唯一回合线程。"""
@@ -171,6 +203,8 @@ class Runtime:
                       count=interrupted)
             self._wake.set()
         self._latest_view = view
+        if self.v1_dispatch is not None:
+            self.v1_dispatch.start()
         set_approval_handler(self._approve)
         self._thread.start()
         if self.task_dispatch is not None:
@@ -191,14 +225,17 @@ class Runtime:
 
     def stop(self) -> None:
         """立即停收并请求中断，供界面退出时调用。"""
-        if self.task_dispatch is not None:
-            self.task_dispatch.stop()
+        dispatch = self.v1_dispatch or self.task_dispatch
+        if dispatch is not None:
+            dispatch.stop()
         elif self.workers is not None:
             self.workers.request_shutdown()
         with self._lock:
             self._closed = True
             self._wake.set()
         self.cancel()
+        if isinstance(self.jobs, SharedShellJobs):
+            self.jobs.request_shutdown()
 
     def close(self) -> None:
         """停止运行时、回收 ShellJobs，并等待回合结束。"""
@@ -214,8 +251,9 @@ class Runtime:
                 self._history_closed = True
             if get_approval_handler() == self._approve:
                 set_approval_handler(None)
-        if self.task_dispatch is not None:
-            self.task_dispatch.close()
+        dispatch = self.v1_dispatch or self.task_dispatch
+        if dispatch is not None:
+            dispatch.close()
         elif self.workers is not None:
             self.workers.close()
 
@@ -308,9 +346,8 @@ class Runtime:
 
     @property
     def task_handlers_stopped(self) -> bool:
-        return not self._thread.is_alive() and (
-            self.task_dispatch is None or self.task_dispatch.finished
-        )
+        dispatch = self.v1_dispatch or self.task_dispatch
+        return not self._thread.is_alive() and (dispatch is None or dispatch.finished)
 
     def cancel(self) -> bool:
         """请求中止当前回合，保留队列中的插话。"""
@@ -637,7 +674,7 @@ class Runtime:
                 deliver_file=view.deliver_file,
                 search=self.search,
                 fetch=self.fetch,
-                tasks=self.tasks,
+                tasks=self.v1_tasks or self.tasks,
                 before_request=before_request,
                 on_request_ready=receipts.request_ready if receipts else None,
                 before_effect=receipts.before_effect if receipts else None,
