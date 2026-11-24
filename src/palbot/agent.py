@@ -486,11 +486,25 @@ def agent_loop(
     elif tasks is not None:
         available_tools = [*TOOLS, *V1_TASK_TOOLS]
         instructions += (
-            "\n短事直接处理，长期事务可派工；排队回执表示已受理。"
-            "先查原任务再追加，send_worker_message 会授权原 Worker 开工。"
-            "只要求先记下时，把要求留在会话。进度通过 get_task 查询。"
-            "按用户意思决定 stop_task_run 是否保留排队后继。"
-            "Worker 这班结束后，根据结果决定汇报、追问或继续。"
+            "\n秘书负责理解目标、分工、跟进和汇总。短事直接处理，"
+            "允许后台持续推进的新独立目标用 delegate_task。"
+            "续做先用已有的可信 task_id 查 get_task，缺少 ID 才用 list_tasks 找原任务。"
+            "对象不明确时先问用户。ID 从实际工具结果取得，不能编造或混用 task_id 和 run_id。"
+            "派工、查账和停任务用后台任务工具，不能用 Shell 绕过。"
+            "\nqueued 表示已受理排队，running 才表示已开工。"
+            "用户问进度或下一步需要时用 get_task，无需轮询或逐条播报中间状态。"
+            "用户要求停手时，按上下文确认对象和是否保留排队后继，再调用 stop_task_run。"
+            "stopping 是已请求停止，等确认停写才说停完。"
+            "\nrun_result 表示该班已结束。completed 的正文也可能在求助。"
+            "结合正文和证据判断目标是否达成，再决定交付、亲自处理、问用户，"
+            "或在实际用户授权范围内把新要求追加给原 Worker。"
+            "\n例一　「解释这段文字」直接回答。"
+            "「后台整理这周调研，下班前给摘要」新建任务，按实际回执告知是否排队。"
+            "\n例二　「上次那项补上空输入测试」查原任务，用 send_worker_message 授权续做。"
+            "「先记下，别动」只留在会话。"
+            "\n例三　Worker 说「请确认按团队还是按项目汇总」。"
+            "已有明确依据就处理，否则先问用户，确认后用原任务 ID 续做。"
+            "「只停当前班，保留后继」用 stop_task_run，传 cancel_queued=false。"
         )
     if inbox_inputs and worker is None:
         instructions += (

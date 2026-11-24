@@ -1155,24 +1155,102 @@ def _tool(
     }
 
 
+_TASK_ID_DESCRIPTION = "必填。填实际工具返回的长期任务 task_id，班次 run_id 不能代用。"
+_TASK_INSTRUCTION_RECEIPT = (
+    "回执的 task_id、sub_id、run_id、message_id 分别是长期任务、固定 Worker、"
+    "指令归属班次和指令的 ID。status 是回执时点的班次状态。"
+    "blocked_by_run_id / blocked_by_status 如有值，是阻挡本任务排队班的活动班 ID 和状态。"
+    "如果返回 queue_reason，它可能是 previous_run（等本任务前班）、"
+    "repository_busy（等同仓任务）或 capacity（席位已满）。null 不代表已开工。"
+)
 V1_TASK_TOOLS = (
-    _tool("delegate_task", "把长期任务交给固定 Worker，并排队执行。", {
-        "title": "简洁名称", "description": "长期工作范围", "message": "完整本轮要求",
-    }, optional={"repo_path": {"type": "string", "description": "待修改的现有项目目录"}}),
-    _tool("send_worker_message", "追加指令或授权原 Worker 继续执行。", {
-        "task_id": "原任务 ID", "message": "本轮要求",
-    }),
-    _tool("list_tasks", "搜索已有任务。省略 query 列出最近登记的任务。", {}, optional={
-        "query": {"type": "string", "description": "字面搜索关键词"},
-        "offset": {"type": "integer", "description": "使用上次返回的 next_offset 翻页"},
-    }),
-    _tool("get_task", "读任务、近期进度及当前执行信息。", {"task_id": "任务 ID"}, optional={
-        "include_recent": {"type": "boolean", "description": "展开近期公开活动"},
-        "include_output": {"type": "boolean", "description": "展开所属作业的有界输出"},
-    }),
-    _tool("stop_task_run", "请求停止当前执行，按用户意图选择是否保留已排队后继。", {
-        "task_id": "任务 ID",
-    }, optional={"cancel_queued": {"type": "boolean", "description": "默认同时取消已排队后继"}}),
+    _tool(
+        "delegate_task",
+        "仅用于获准推进的新独立后台目标。登记长期任务、固定 Worker、首条指令及排队首班。"
+        "续做已有任务时用 send_worker_message。"
+        + _TASK_INSTRUCTION_RECEIPT
+        + "scheduler_ready 只说明执行协调器是否已连接。"
+        "false 时用 acknowledgement 说明目前只能登记。",
+        {
+            "title": "必填。非空短名称，便于用户和秘书以后查找。",
+            "description": "必填。写非空的长期目标和范围，供后续班次沿用。",
+            "message": (
+                "必填。写非空的首班可执行要求，附上必要背景、约束和预期成果。"
+                "Worker 看不到秘书完整会话。"
+            ),
+        },
+        optional={"repo_path": {
+            "type": "string",
+            "description": (
+                "可选，省略时不绑定现有项目。需要修改项目时填已存在且可访问的目录。"
+                "可填绝对路径，相对路径以秘书工作区为起点。"
+            ),
+        }},
+    ),
+    _tool(
+        "send_worker_message",
+        "获准追加、纠正或续做原任务时使用。此调用授权原 Worker 执行，只记下的事项留在会话。"
+        "指令归接收仍开放的 starting / running 班，否则复用或建立排队后继。"
+        "沿用原任务和 Worker，受理后按班次状态执行。" + _TASK_INSTRUCTION_RECEIPT,
+        {
+            "task_id": _TASK_ID_DESCRIPTION,
+            "message": "必填。写非空的本轮补充、纠正或续做要求，带上执行所需的背景和约束。",
+        },
+    ),
+    _tool(
+        "list_tasks",
+        "找已有任务或浏览最近登记的任务。只读返回 tasks 列表，含任务 ID 和班次概况。"
+        "next_offset 为 null 时没有下一页。需要当前进度或班次详情时用 get_task。",
+        {},
+        optional={
+            "query": {
+                "type": "string",
+                "description": (
+                    "可选，默认空字符串，按最近登记顺序列出。填标题或描述中的字面关键词，"
+                    "也可填完整 task_id 或 sub_id 以精确匹配。"
+                ),
+            },
+            "offset": {
+                "type": "integer",
+                "description": "可选，默认 0（第一页）。翻页时保持 query，用返回的 next_offset。",
+            },
+        },
+    ),
+    _tool(
+        "get_task",
+        "用已知 task_id 只读查询现状。active_run 是仍占有执行席位的班次，queued_run 是待执行班，"
+        "latest_run 按创建时间取最近班，last_finished_run 是最近已结束班。"
+        "pending_instruction_count 是待处理指令数。live_progress 是可用的当前现场，"
+        "progress_document 是进度文档预览。现场为快照，可能缺失，任务登记仍以返回的任务信息为准。",
+        {"task_id": _TASK_ID_DESCRIPTION},
+        optional={
+            "include_recent": {
+                "type": "boolean",
+                "description": "可选，默认 false。排查近况时传 true，展开当前班的近期公开活动。",
+            },
+            "include_output": {
+                "type": "boolean",
+                "description": (
+                    "可选，默认 false。排查作业时传 true，查看当前班所属作业的有界输出尾部。"
+                ),
+            },
+        },
+    ),
+    _tool(
+        "stop_task_run",
+        "用户要求停手时请求停止选中的班次及其受管作业，保留长期任务、历史和成果。"
+        "回执 run_id 是本次所选班次，无可停止班次时为 null。status 为 stopping 表示等待停写确认，"
+        "stopped 表示已停止，unconfirmed 表示停写待核实，not_running 表示无班次可停。"
+        "cancelled_run_ids 是已取消的排队班 ID 列表，queued_run_id 是仍在排队的班次 ID 或 null。",
+        {"task_id": _TASK_ID_DESCRIPTION},
+        optional={"cancel_queued": {
+            "type": "boolean",
+            "description": (
+                "可选，默认 true。有活动班时，同时取消当前已排队的后继。"
+                "传 false 停活动班并保留后继。只有排队班时，两种取值都取消该班。"
+            ),
+        }},
+    ),
 )
 V1_TASK_TOOL_NAMES = frozenset(tool["name"] for tool in V1_TASK_TOOLS)
 
