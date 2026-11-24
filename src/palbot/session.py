@@ -5,9 +5,11 @@ import json
 import logging
 import os
 import stat
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import BinaryIO
 
 from palbot.logs import event
 
@@ -49,11 +51,12 @@ def repair_unpaired_calls(
     return repaired
 
 
-def append_items(path: Path, items: list[dict]) -> None:
+def append_items(path: Path, items: list[dict], *, durable: bool = False) -> None:
     """追加写入若干 history 项到 JSONL 文件，每项附带当前时间戳。"""
     if not items:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
+    new_file = durable and not path.exists()
     with path.open("a", encoding="utf-8") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         for item in items:
@@ -66,6 +69,10 @@ def append_items(path: Path, items: list[dict]) -> None:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
             item["recorded_at"] = ts
         f.flush()
+        if durable:
+            os.fsync(f.fileno())
+            if new_file:
+                sync_directory(path.parent)
 
 
 def sync_directory(path: Path) -> None:
@@ -75,6 +82,30 @@ def sync_directory(path: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _durable_entries(file: BinaryIO) -> Iterator[dict]:
+    """在调用方的写锁内识别完整记录，修复仅可能在末尾的不完整行。"""
+    while line := file.readline():
+        if not line.strip():
+            continue
+        terminated = line.endswith(b"\n")
+        try:
+            entry = json.loads(line)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if not terminated:
+                file.truncate(file.tell() - len(line))
+                return
+            raise ValueError("会话包含损坏的完整行，保留现场待核对") from exc
+        if not isinstance(entry, dict) or (
+            entry.get("type") == "item" and not isinstance(entry.get("item"), dict)
+        ):
+            raise ValueError("会话包含无法识别的完整行，保留现场待核对")
+        yield entry
+        if not terminated:
+            # 旧文件可能最后一条完整但没有换行，保留记录并补好分隔。
+            file.write(b"\n")
+            return
 
 
 def append_durable_item(path: Path, item: dict) -> None:
@@ -88,30 +119,14 @@ def append_durable_item(path: Path, item: dict) -> None:
     with path.open("a+b") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         f.seek(0)
-        while line := f.readline():
-            final_without_newline = not line.endswith(b"\n")
-            if not line.strip():
-                continue
-            try:
-                entry = json.loads(line)
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                if final_without_newline:
-                    f.truncate(f.tell() - len(line))
-                    break
-                raise ValueError("会话包含损坏的完整行，保留现场待核对") from exc
-            if not isinstance(entry, dict):
-                raise ValueError("会话包含无法识别的完整行，保留现场待核对")
+        for entry in _durable_entries(f):
             existing = entry.get("item") if entry.get("type") == "item" else entry
-            if isinstance(existing, dict) and existing.get("message_id") == identity:
+            if existing.get("message_id") == identity:
                 existing = {key: value for key, value in existing.items() if key != "recorded_at"}
                 if existing != content or found:
                     raise ValueError("会话中的 message_id 重复或内容冲突")
                 found = True
                 item["recorded_at"] = entry.get("ts")
-            if final_without_newline:
-                # 旧文件可能最后一条完整但没有换行，保留记录并补好分隔。
-                f.write(b"\n")
-                break
         if not found:
             ts = datetime.now().astimezone().isoformat()
             entry = {"type": "item", "ts": ts, "item": content}
@@ -198,24 +213,32 @@ def read_history_readonly(path: Path) -> ReadonlyHistory:
     return ReadonlyHistory(tuple(history), bad_lines, partial_tail)
 
 
-def load_history(path: Path) -> list[dict]:
+def load_history(path: Path, *, durable: bool = False) -> list[dict]:
     """从 JSONL 读入新旧历史项，恢复记录时间并修复未配对工具调用。"""
     if not path.exists():
         event(logger, "session.repair", repaired_count=0)
         return []
-    history: list[dict] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            item = _history_item(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-        if item is not None:
-            history.append(item)
+    if durable:
+        with path.open("r+b") as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            history = [item for entry in _durable_entries(file)
+                       if (item := _history_item(entry)) is not None]
+            file.flush()
+            os.fsync(file.fileno())
+    else:
+        history = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = _history_item(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+            if item is not None:
+                history.append(item)
     repaired = repair_unpaired_calls(history)
     if repaired:
-        append_items(path, repaired)
+        append_items(path, repaired, durable=durable)
     event(logger, "session.repair", repaired_count=len(repaired))
     return history

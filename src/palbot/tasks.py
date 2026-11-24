@@ -10,7 +10,7 @@ from palbot.input import QuestionReply
 from palbot.task_artifacts import TaskArtifacts
 from palbot.task_messages import TaskMessages, insert_message
 from palbot.task_outbox import OutboxPart, TaskOutbox
-from palbot.task_store import TaskStore, TaskStoreError
+from palbot.task_store import StopTarget, TaskStore, TaskStoreError, V1TaskStore
 from palbot.tools import _shell_secret_values
 from palbot.worker_approvals import WorkerApprovals
 from palbot.worker_progress import preview
@@ -416,3 +416,53 @@ class TaskCoordinator:
         ) or len(set(indices)) != len(indices):
             raise TaskStoreError("附件编号须唯一且指向当前输入")
         return tuple(attachments[i-1] for i in sorted(indices))
+
+
+class V1TaskCoordinator:
+    """R2 五工具的数据侧。可信操作身份由后续工具接线注入。"""
+
+    def __init__(self, store: V1TaskStore) -> None:
+        self.store = store
+
+    def delegate_task(
+        self, title: str, description: str, message: str, repo_path: str | None = None, *,
+        operation_id: str, workspace: Path,
+    ) -> dict:
+        repo = None
+        if repo_path is not None:
+            if not isinstance(repo_path, str) or not repo_path.strip() or "\0" in repo_path:
+                raise TaskStoreError("repo_path 必须是合法的目录路径")
+            try:
+                repo = workspace / Path(repo_path.strip()).expanduser()
+            except RuntimeError as exc:
+                raise TaskStoreError("无法解析 repo_path") from exc
+        result = self.store.delegate(operation_id=operation_id, title=title,
+                                     description=description, message=message, repo_path=repo)
+        return {**result, "scheduler_ready": False, "acknowledgement": NOT_SCHEDULED}
+
+    def send_worker_message(self, task_id: str, message: str, *, operation_id: str) -> dict:
+        return self.store.send_worker_message(task_id, message, operation_id=operation_id)
+
+    def list_tasks(self, query: str = "", offset: int = 0) -> dict:
+        if not isinstance(query, str):
+            raise TaskStoreError("query 必须是文字")
+        if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
+            raise TaskStoreError("offset 必须是有效的非负整数")
+        return self.store.list_tasks(query.strip(), offset=offset)
+
+    def get_task(
+        self, task_id: str, include_recent: bool = False, include_output: bool = False,
+    ) -> dict:
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise TaskStoreError("task_id 必须是非空文字")
+        if any(type(flag) is not bool for flag in (include_recent, include_output)):
+            raise TaskStoreError("include_recent 和 include_output 必须是布尔值")
+        task = self.store.get_task(task_id)
+        if include_recent or include_output:
+            task["progress_available"] = False
+        return task
+
+    def stop_task_run(
+        self, task_id: str, cancel_queued: bool = True, *, target: StopTarget | None = None,
+    ) -> dict:
+        return self.store.request_stop(task_id, cancel_queued=cancel_queued, target=target)

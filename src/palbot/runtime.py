@@ -13,22 +13,24 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from openai import OpenAI
 
 from palbot.agent import RequestHistory, StreamIncompleteError, agent_loop
 from palbot.config import load_config, load_environment
 from palbot.input import QuestionReply, QueuedInput, merge_queued_inputs
-from palbot.jobs import ShellJobs, TaskInbox, TaskNotification
+from palbot.jobs import MAX_NOTIFICATION_WAKES, ShellJobs, TaskInbox, TaskNotification
 from palbot.logs import app_logging, event, setup_logging
 from palbot.media import DEFAULT_MEDIA_DIR, create_multimodal_message
 from palbot.output import RESULT_RETENTION_SECONDS, clean_tool_results, prepare_tmp_dir
 from palbot.session import append_durable_item, append_items, load_history
 from palbot.skills import prepare_skills
 from palbot.stt import Transcriber, prepare_transcriber
-from palbot.task_messages import TurnReceipts
+from palbot.task_messages import AgentInbox, AgentMessage, TurnReceipts
 from palbot.task_notifications import TaskDispatch, TaskNotifications
 from palbot.task_store import TaskStore, TaskStoreError
 from palbot.tasks import TaskCoordinator
@@ -56,6 +58,8 @@ from palbot.worker_runtime import WorkerSupervisor
 logger = logging.getLogger(__name__)
 
 APPROVAL_TIMEOUT = 300.0
+INBOX_POLL_INTERVAL = 0.5
+INBOX_COOLDOWN = 60.0
 
 
 def _ignore(*_args: object) -> None:
@@ -103,7 +107,13 @@ class Runtime:
         tasks: TaskCoordinator | None = None,
         workers: WorkerSupervisor | None = None,
         task_dispatch: TaskDispatch | None = None,
+        agent_inbox: AgentInbox | None = None,
     ) -> None:
+        if agent_inbox is not None and (
+            agent_inbox.recipient_id != "secretary"
+            or any(part is not None for part in (tasks, workers, task_dispatch))
+        ):
+            raise ValueError("五表秘书循环需要独立的 Secretary Inbox")
         self.client = client
         self.model = model
         self.session_path = session_path
@@ -137,6 +147,11 @@ class Runtime:
         self._history_closed = False
         self._input: queue.SimpleQueue[tuple[QueuedInput, TurnView]] = queue.SimpleQueue()
         self._inbox = TaskInbox()
+        self.agent_inbox = agent_inbox
+        self._processing: list[int] = []
+        self._inbox_history_ids = {item["message_id"] for item in history if "message_id" in item}
+        self._inbox_wakes = MAX_NOTIFICATION_WAKES
+        self._inbox_cooldown_until = 0.0
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._thread = threading.Thread(target=self._run, name="palbot-runtime", daemon=True)
@@ -148,6 +163,13 @@ class Runtime:
 
     def start(self, view: TurnView) -> None:
         """在入口就绪后启动唯一回合线程。"""
+        if self.agent_inbox is not None:
+            interrupted = self.agent_inbox.recover_interrupted()
+            self._mark_interrupted_history()
+            if interrupted:
+                event(logger, "inbox.recover_interrupted", level=logging.WARNING,
+                      count=interrupted)
+            self._wake.set()
         self._latest_view = view
         set_approval_handler(self._approve)
         self._thread.start()
@@ -200,6 +222,10 @@ class Runtime:
     @property
     def busy(self) -> bool:
         with self._lock:
+            if self.agent_inbox is not None:
+                return self._control is not None or (
+                    not self._closed and self.agent_inbox.has_pending_user()
+                )
             return self._control is not None or (not self._closed and not self._input.empty())
 
     @property
@@ -218,6 +244,10 @@ class Runtime:
         telegram_prepared: bool = False,
     ) -> bool:
         """提交用户输入，返回它是否在忙碌时作为插话排队。"""
+        if self.agent_inbox is not None:
+            if source_ids or question_reply is not None or telegram_prepared:
+                raise TaskStoreError("Telegram 入口尚未接入 V1 Inbox")
+            return self._submit_v1(text, view, attachments)
         with self._lock:
             if self._closed or self._after_turn is not None:
                 return False
@@ -238,6 +268,39 @@ class Runtime:
             self._input.put((item, view))
             self._wake.set()
             return queued
+
+    def _submit_v1(self, text: str, view: TurnView, attachments: list[Path] | None) -> bool:
+        if not text.strip() and not attachments:
+            return False
+        # 现有组装器把媒体放本地，消息表只保存原文与引用。
+        try:
+            item = create_multimodal_message(text.strip(), attachments=attachments)
+        except (ValueError, OSError) as exc:
+            view.notice(redact_shell_output(str(exc), self.dotenv_data))
+            return False
+        content = item["content"]
+        media = None
+        if isinstance(content, list):
+            media = [block for block in content if block["type"] != "input_text"]
+            content = "\n".join(block["text"] for block in content
+                                if block["type"] == "input_text")
+        try:
+            with self._lock:
+                if self._closed or self._after_turn is not None:
+                    return False
+                queued = self._control is not None or self.agent_inbox.has_pending_user()
+                self.agent_inbox.enqueue_user(f"tui:{uuid4().hex}", content, media=media)
+                self._latest_view = view
+                self.wake_inbox()
+                return queued
+        except (OSError, sqlite3.Error, TaskStoreError) as exc:
+            detail = redact_shell_output(str(exc), self.dotenv_data)
+            view.notice(f"输入未能登记。{detail}")
+            return False
+
+    def wake_inbox(self) -> None:
+        """生产者在事务提交后提示秘书检查持久输入。"""
+        self._wake.set()
 
     def wake_task_notifications(self) -> None:
         if self.task_notifications is not None and not self._closed:
@@ -302,8 +365,9 @@ class Runtime:
             if self._closed:
                 return
             view = self._latest_view
-            self._inbox.put(notice)
-            self._wake.set()
+            if self.agent_inbox is None:
+                self._inbox.put(notice)
+                self._wake.set()
         view.notification(notice)
 
     def _approve(self, request: ApprovalRequest) -> ApprovalDecision:
@@ -370,7 +434,7 @@ class Runtime:
                     else:
                         append_items(self.session_path, [item])
                 else:
-                    append_items(self.session_path, [item])
+                    append_items(self.session_path, [item], durable=self.agent_inbox is not None)
             except (OSError, sqlite3.Error, TaskStoreError):
                 del self.history[self._saved_count:]
                 raise
@@ -381,9 +445,64 @@ class Runtime:
         self.history.append(item)
         self._save(item)
 
+    def _pending_v1(self) -> list[AgentMessage]:
+        now = time.monotonic()
+        cooling = self._inbox_wakes == 0 and now < self._inbox_cooldown_until
+        return self.agent_inbox.pending(user_only=cooling)
+
+    def _accept_v1(self, messages: list[AgentMessage], view: TurnView, *, idle: bool) -> None:
+        if not messages:
+            return
+        items = []
+        for message in messages:
+            with self._snapshot_lock:
+                if self._history_closed:
+                    raise TurnInterrupted()
+                item = self.agent_inbox.write_history(self.session_path, message)
+                identity = item["message_id"]
+                if identity not in self._inbox_history_ids:
+                    self.history.append(item)
+                    self._inbox_history_ids.add(identity)
+                    self._saved_count = len(self.history)
+            items.append(item)
+        ids = [message.message_id for message in messages]
+        self.agent_inbox.claim(ids)
+        self._processing.extend(ids)
+        if any(message.kind == "user_input" for message in messages):
+            self._inbox_wakes = MAX_NOTIFICATION_WAKES
+        elif idle:
+            self._inbox_wakes = max(0, self._inbox_wakes - 1)
+            if self._inbox_wakes == 0:
+                self._inbox_cooldown_until = time.monotonic() + INBOX_COOLDOWN
+        for item in items:
+            view.user_item(item)
+
+    def _inject_v1(self, view: TurnView) -> None:
+        # before_request 在一整批工具结果闭合后执行。正常最终回复后留给下一回合。
+        self._accept_v1(self._pending_v1(), view, idle=False)
+
+    def _mark_interrupted_history(self) -> None:
+        interrupted = self.agent_inbox.interrupted_history_ids()
+        if interrupted:
+            with self._snapshot_lock:
+                for index, item in enumerate(self.history):
+                    if item.get("message_id") in interrupted:
+                        self.history[index] = {**item, "interrupted": True}
+
+    def _interrupt_v1(self, reason: str) -> None:
+        if self.agent_inbox is not None and self._processing:
+            try:
+                self.agent_inbox.finish(self._processing, error_summary=reason)
+                self._mark_interrupted_history()
+            except (sqlite3.Error, TaskStoreError):
+                event(logger, "inbox.interrupt_failed", level=logging.ERROR, exc_info=True,
+                      stack_only=True)
+
     def _run(self) -> None:
+        last_error = None
         while True:
-            self._wake.wait()
+            inbox = self.agent_inbox
+            self._wake.wait(INBOX_POLL_INTERVAL if inbox is not None else None)
             with self._lock:
                 if self._closed:
                     return
@@ -399,6 +518,19 @@ class Runtime:
                 self._control, self._active_view = control, view
 
             try:
+                if inbox is not None:
+                    if self.client is None or not (messages := self._pending_v1()):
+                        continue
+                    with self._lock:
+                        if self._closed:
+                            return
+                        view = self._latest_view
+                        control = TurnControl()
+                        self._control, self._active_view = control, view
+                    self._accept_v1(messages, view, idle=True)
+                    self._turn(view, control)
+                    last_error = None
+                    continue
                 self._turn_receipts = (
                     TurnReceipts(self.tasks.messages, telegram=True)
                     if self.tasks is not None and batch and (
@@ -421,13 +553,20 @@ class Runtime:
                         continue
                     self._turn(view, control)
             except TurnInterrupted:
+                self._interrupt_v1("秘书回合已取消")
                 view.notice("已中断本回合。")
             except StreamIncompleteError as exc:
+                self._interrupt_v1("模型响应未完整结束")
                 view.notice(redact_shell_output(str(exc), self.dotenv_data))
             except Exception as exc:
+                self._interrupt_v1(f"秘书回合异常：{type(exc).__name__}")
                 message = redact_shell_output(str(exc), self.dotenv_data)
-                view.notice(f"请求异常：{type(exc).__name__}: {message}")
+                error = f"请求异常：{type(exc).__name__}: {message}"
+                if inbox is None or error != last_error or self._processing:
+                    view.notice(error)
+                last_error = error
             finally:
+                self._processing.clear()
                 self._turn_receipts = None
                 with self._lock:
                     self._control = self._active_view = None
@@ -482,6 +621,9 @@ class Runtime:
                 final_text.append(text)
 
         receipts = self._turn_receipts
+        before_request = receipts.before_request if receipts else None
+        if self.agent_inbox is not None:
+            before_request = partial(self._inject_v1, view)
         try:
             agent_loop(
                 self.client, self.model, self.history, save, on_text, view.delta,
@@ -496,12 +638,13 @@ class Runtime:
                 search=self.search,
                 fetch=self.fetch,
                 tasks=self.tasks,
-                before_request=receipts.before_request if receipts else None,
+                before_request=before_request,
                 on_request_ready=receipts.request_ready if receipts else None,
                 before_effect=receipts.before_effect if receipts else None,
                 on_effect_saved=receipts.effect_saved if receipts else None,
                 input_attachments=lambda: tuple(self._task_attachments),
                 include_latest_question_replies=receipts is not None,
+                inbox_inputs=self.agent_inbox is not None,
             )
             if final_text and receipts is not None and view.enqueue_reply is not None:
                 view.enqueue_reply(receipts.identity, "\n\n".join(final_text))
@@ -517,6 +660,8 @@ class Runtime:
         else:
             if receipts:
                 receipts.finish(status="finished")
+            if self.agent_inbox is not None:
+                self.agent_inbox.finish(self._processing)
         if final_text:
             view.reply("\n\n".join(final_text))
 
