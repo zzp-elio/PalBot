@@ -15,9 +15,9 @@ import pytest
 from palbot import __main__, telegram, tui
 from palbot import runtime as runtime_module
 from palbot.runtime import TurnView
-from palbot.task_store import TaskStore
+from palbot.task_store import V1TaskStore
 from palbot.tools import get_workspace
-from tests.test_worker_loop import wait_for
+from tests.test_v1_worker import wait_for
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = "fake-key-082"
@@ -32,7 +32,7 @@ def fake_entrypoint(events: Path) -> None:
         connections.update(settings)
         return object()
 
-    close_store = TaskStore.close
+    close_store = V1TaskStore.close
 
     def record_store_close(store):
         assert events.with_suffix(".stopped").exists()
@@ -60,14 +60,14 @@ def fake_entrypoint(events: Path) -> None:
         try:
             yield SimpleNamespace(view=TurnView(), start=start), None
         finally:
-            dispatch = runtime.task_dispatch
-            assert dispatch.stopping.is_set() and not runtime.tasks.store._closed
+            dispatch = runtime.v1_dispatch
+            assert dispatch.stopping.is_set() and not runtime.v1_tasks.store._closed
             events.with_suffix(".stopped").touch()
 
     runtime_module.OpenAI = fake_client
     runtime_module.setup_logging = lambda *_a, **_kw: None
     runtime_module.make_tavily_search = lambda: None
-    TaskStore.close = record_store_close
+    V1TaskStore.close = record_store_close
     telegram.open_telegram = fake_telegram
     sys.argv = ["palbot", *sys.argv[2:]]
     __main__.main()

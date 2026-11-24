@@ -605,8 +605,7 @@ class ApprovalModal(ModalScreen[str]):
             )
             with Horizontal(id="approval-actions-row"):
                 yield Button(Text("允许本次 [y]"), variant="success", id="btn-allow-once")
-                if not self.request.worker_label:
-                    yield Button(Text("本会话允许 [a]"), variant="primary", id="btn-remember")
+                yield Button(Text("本会话允许 [a]"), variant="primary", id="btn-remember")
                 yield Button(Text("拒绝执行 [n]"), variant="error", id="btn-deny")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -621,8 +620,7 @@ class ApprovalModal(ModalScreen[str]):
         self.dismiss("once")
 
     def action_remember_session(self) -> None:
-        if not self.request.worker_label:
-            self.dismiss("session")
+        self.dismiss("session")
 
     def action_deny(self) -> None:
         self.dismiss("reject")
@@ -864,7 +862,9 @@ class PalBotApp(App):
 
     @on(TurnUpdate)
     def _apply_turn_update(self, update: TurnUpdate) -> None:
-        update.callback(*update.args)
+        # 回合线程可能在 Textual 已拆掉主界面后才交回完成事件。
+        if self.query("#status-bar"):
+            update.callback(*update.args)
 
     def on_unmount(self) -> None:
         self._discard_dictation()

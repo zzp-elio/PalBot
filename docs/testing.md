@@ -21,7 +21,7 @@
 
 ## 二、测试文件速查清单与防护场景
 
-全仓目前共 **21 个测试模块**，覆盖从底层协议到上层 CLI 与现代 TUI 的完整链路：
+以下模块覆盖从消息协议到 CLI、TUI 和后台任务的主要回归：
 
 | 测试文件 | 测试的核心内容 | 防范的真实翻车场景（痛感） |
 | :--- | :--- | :--- |
@@ -46,6 +46,9 @@
 | **`tests/test_tools_multimodal.py`** | 文件工具返回图片和音频、写入媒体存储 | 防止多模态读绕过权限或让会话膨胀。 |
 | **`tests/test_wire_multimodal.py`** | 将本地媒体引用装配成 API 输入 | 处理缺失附件并避免把本地字段发给 API。 |
 | **`tests/test_multimodal_dual_basket.py`** | 用户文字与附件独立暂存，提交时合并 | 防止多附件与正文串位或被提前发送。 |
+| **`tests/test_v1_store.py`、`test_v1_inbox.py`、`test_v1_runtime.py`** | 五表、统一 Inbox、秘书回合注入和历史 | 防止受理重复、消息错序和旧历史被当成新待办。 |
+| **`tests/test_v1_worker.py`、`test_v1_jobs.py`** | 真实临时 Worker/Shell、班次边界、共享管理和停写 | 防止并发重写、退出后留作业、重启误执行旧班。 |
+| **`tests/test_v1_entrypoints.py`、`test_v1_workflow.py`** | 生产装配、Telegram 游标与媒体、真实临时 Worker/Shell 全链 | 防止入口脱节、发送失败造成内部重放，以及卸载后更新状态栏。 |
 
 ---
 
@@ -70,4 +73,13 @@ uv run python scripts/check_tasks.py
 
 ```bash
 uv run --no-sync --offline --no-env-file pytest tests/test_entrypoint_signals.py tests/test_telegram.py tests/test_runtime.py tests/test_agent.py
+```
+
+### V1 后台任务隔离回归
+
+脚本使用已有 `.venv`，在源码副本、临时 HOME、任务库与会话中运行。Python 测试进程的 IP 网络、DNS、原工作区和真实 PalBot 私有目录访问受审计拦截。夹具只启动受控的 Worker 和 Shell，记录进程见证以供退出后核对。
+
+```sh
+sh scripts/test_background_workflow.sh
+sh scripts/test_background_workflow.sh tests
 ```

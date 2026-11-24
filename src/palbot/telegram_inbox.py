@@ -1,134 +1,101 @@
-"""用同一账本保存 Telegram 接收、准备及交接证据。"""
+"""Telegram 游标与统一 Inbox 之间的短事务。"""
 
 import json
+import sqlite3
 import time
-from pathlib import Path
-from typing import Any
+from dataclasses import dataclass
 
-from palbot.task_store import TaskStore
+from palbot.task_store import V1TaskStore, _insert_agent_message, _json_payload
+from palbot.tasks import V1TaskCoordinator
 
-# Telegram 长时间没有消息后可以重新分配 update_id。
 _CURSOR_MAX_AGE = 6 * 24 * 60 * 60
 
 
+@dataclass(frozen=True)
+class Receipt:
+    accepted: bool = False
+    stop: dict | None = None
+
+
+def _offset(cursor: sqlite3.Row | None, now: float) -> int | None:
+    if cursor is None:
+        return None
+    try:
+        age = now - float(cursor["last_update_at"])
+    except (TypeError, ValueError):
+        return None
+    return cursor["next_offset"] if 0 <= age < _CURSOR_MAX_AGE else None
+
+
 class TelegramInbox:
-    def __init__(self, store: TaskStore) -> None:
+    def __init__(self, store: V1TaskStore, tasks: V1TaskCoordinator | None = None) -> None:
         self.store = store
+        self.tasks = tasks
 
     def offset(self, scope: str) -> int | None:
         with self.store._database() as db:
-            row = db.execute("SELECT * FROM telegram_cursors WHERE scope=?", (scope,)).fetchone()
-        if row is not None and time.time() - row["recorded_at"] < _CURSOR_MAX_AGE:
-            return row["next_offset"]
-        return None
+            cursor = db.execute("SELECT * FROM telegram_cursors WHERE scope=?", (scope,)).fetchone()
+        return _offset(cursor, time.time())
 
-    def receive(self, scope: str, update_id: int, envelope: dict[str, Any] | None) -> bool:
-        """原子接受 envelope 和下次可确认的 offset。非 owner 只推进游标。"""
+    def receive(self, scope: str, update_id: int, envelope: dict | None) -> Receipt:
+        """顺序提交接收前缀。停止意图与控制去重在同一事务内持久化。"""
         now = time.time()
         with self.store._write() as db:
             cursor = db.execute("SELECT * FROM telegram_cursors WHERE scope=?", (scope,)).fetchone()
-            if cursor and now - cursor["recorded_at"] < _CURSOR_MAX_AGE:
-                if update_id < cursor["next_offset"]:
-                    return False
-            accepted = False
-            seen = db.execute(
-                "SELECT 1 FROM telegram_envelopes WHERE scope=? AND update_id=?",
-                (scope, update_id),
-            ).fetchone()
-            if envelope is not None and seen is None:
-                message_id = envelope.get("input_id")
-                if message_id is None or db.execute(
-                    "INSERT OR IGNORE INTO telegram_inputs(message_id) VALUES (?)", (message_id,),
-                ).rowcount:
-                    accepted = bool(db.execute(
-                        "INSERT OR IGNORE INTO telegram_envelopes"
-                        " (scope,update_id,message_id,envelope,state) VALUES (?,?,?,?,'accepted')",
-                        (scope, update_id, message_id, json.dumps(envelope, ensure_ascii=False)),
-                    ).rowcount)
+            if (offset := _offset(cursor, now)) is not None and update_id < offset:
+                return Receipt()
+            receipt = Receipt()
+            if envelope is not None:
+                key = f"tg:{scope}:{envelope['source_id']}"
+                previous = db.execute(
+                    "SELECT 1 FROM agent_messages WHERE dedupe_key=?", (key,),
+                ).fetchone()
+                if previous is None:
+                    control = envelope["kind"] == "control"
+                    initial = "preparing" if envelope["media"] else "pending"
+                    if control:
+                        initial = "handled"
+                    _insert_agent_message(
+                        db, dedupe_key=key, sender_id="user", recipient_id="secretary",
+                        kind="control" if control else "user_input", state=initial,
+                        content={"text": envelope["text"]},
+                        source_meta={"scope": scope, **envelope["meta"]},
+                    )
+                    receipt = Receipt(accepted=True)
+                    if target := envelope.get("stop"):
+                        result = (self.tasks.stop_from_channel(db, *target) if self.tasks
+                                  else {"status": "not_running"})
+                        receipt = Receipt(True, result)
             db.execute(
                 "INSERT INTO telegram_cursors VALUES (?,?,?) ON CONFLICT(scope) DO UPDATE SET"
-                " next_offset=excluded.next_offset,recorded_at=excluded.recorded_at",
+                " next_offset=excluded.next_offset,last_update_at=excluded.last_update_at",
                 (scope, update_id + 1, now),
             )
-            return accepted
+            return receipt
 
-    def contains(self, message_id: str) -> bool:
+    def preparing(self, scope: str) -> list[dict]:
         with self.store._database() as db:
-            return db.execute("SELECT 1 FROM telegram_envelopes WHERE message_id=?",
-                              (message_id,)).fetchone() is not None
+            rows = db.execute(
+                "SELECT message_id,content,source_meta FROM agent_messages WHERE"
+                " recipient_id='secretary' AND kind='user_input' AND state='preparing'"
+                " AND json_extract(source_meta,'$.scope')=? ORDER BY message_id", (scope,),
+            ).fetchall()
+        return [{"id": row["message_id"], **json.loads(row["content"]),
+                 **json.loads(row["source_meta"])} for row in rows]
 
-    def prepare(self, ids: tuple[str, ...], attachments: list[Path]) -> bool:
-        """整批媒体可用后一次公布，保留附件及输入顺序。"""
-        with self.store._write() as db:
-            for mid in ids:
-                row = db.execute("SELECT state FROM telegram_envelopes WHERE message_id=?",
-                                 (mid,)).fetchone()
-                if row is None or row[0] not in ("accepted", "preparing"):
-                    return False
-            db.executemany(
-                "UPDATE telegram_envelopes SET state='ready',attachments=? WHERE message_id=?",
-                [(json.dumps([str(path) for path in attachments]), mid) for mid in ids],
-            )
-            return True
-
-    def handoff(self, ids: tuple[str, ...]) -> bool:
-        """仅当前已经准备完成的输入可交给 Runtime 一次。"""
-        if not ids or len(ids) != len(set(ids)):
-            return False
-        with self.store._write() as db:
-            for mid in ids:
-                row = db.execute("SELECT state FROM telegram_envelopes WHERE message_id=?",
-                                 (mid,)).fetchone()
-                if row is None or row[0] != "ready":
-                    return False
-            db.executemany("UPDATE telegram_envelopes SET state='handed' WHERE message_id=?",
-                           [(mid,) for mid in ids])
-        return True
-
-    def mark(self, ids: tuple[str, ...], state: str, error: str | None = None) -> None:
+    def prepare(self, inputs: list[tuple[int, dict]], *, album_first: int | None = None) -> None:
+        """媒体已耐久保存后才公开整批，取消时不复活 failed 条目。"""
         with self.store._write() as db:
             db.executemany(
-                "UPDATE telegram_envelopes SET state=?,error=? WHERE message_id=?"
-                " AND state IN ('accepted','preparing','ready')",
-                [(state, error, mid) for mid in ids],
+                "UPDATE agent_messages SET state='pending',content=?,"
+                " source_meta=json_set(source_meta,'$.album_first',?)"
+                " WHERE message_id=? AND state='preparing'",
+                [(_json_payload(content), album_first, mid) for mid, content in inputs],
             )
 
-    def mark_callback(self, scope: str, update_id: int) -> None:
+    def fail(self, ids: list[int], reason: str) -> None:
         with self.store._write() as db:
-            db.execute(
-                "UPDATE telegram_envelopes SET state='handled'"
-                " WHERE scope=? AND update_id=? AND message_id IS NULL",
-                (scope, update_id),
+            db.executemany(
+                "UPDATE agent_messages SET state='failed',error_summary=?"
+                " WHERE message_id=? AND state='preparing'", [(reason, mid) for mid in ids],
             )
-
-    def clear_consumed_payloads(self) -> None:
-        """仅在处理回执和已同步历史均存在时，移除收件中的重复负载。"""
-        with self.store._write() as db:
-            db.execute(
-                "UPDATE telegram_envelopes SET state='handled',envelope='{}',attachments=NULL"
-                " WHERE message_id IN (SELECT i.message_id FROM telegram_inputs i"
-                " JOIN request_telegram_inputs q USING(message_id)"
-                " JOIN request_attempts r USING(attempt_id)"
-                " WHERE i.history_written_at IS NOT NULL AND r.handled_at IS NOT NULL)"
-                " AND (envelope!='{}' OR attachments IS NOT NULL)",
-            )
-            db.execute(
-                "UPDATE telegram_envelopes SET envelope='{}' WHERE state='handled'"
-                " AND message_id IS NULL AND envelope!='{}'",
-            )
-
-    def unhandled(self, scope: str, *, excluding: int | None = None) -> list[dict[str, Any]]:
-        with self.store._database() as db:
-            return [dict(row) for row in db.execute(
-                "SELECT e.update_id,e.message_id,e.envelope,e.state,e.error,"
-                " i.history_written_at,a.status AS request_status FROM telegram_envelopes e"
-                " JOIN telegram_inputs i USING(message_id)"
-                " LEFT JOIN request_attempts a ON a.rowid=(SELECT MAX(latest.rowid)"
-                " FROM request_telegram_inputs j JOIN request_attempts latest USING(attempt_id)"
-                " WHERE j.message_id=i.message_id)"
-                " WHERE e.scope=? AND (? IS NULL OR e.update_id!=?)"
-                " AND e.state!='handled' AND NOT EXISTS ("
-                " SELECT 1 FROM request_telegram_inputs h JOIN request_attempts r USING(attempt_id)"
-                " WHERE h.message_id=i.message_id AND r.handled_at IS NOT NULL)"
-                " ORDER BY e.rowid DESC LIMIT 20", (scope, excluding, excluding),
-            )]

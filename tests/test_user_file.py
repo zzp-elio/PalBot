@@ -22,6 +22,7 @@ from tests.test_runtime import turn, until
 from tests.test_telegram import attach_fake_bot, owner_update
 
 _LOCAL_ONLY = "当前入口不支持文件投递；未上传，文件仍在本机"
+_UNKNOWN = "Telegram 送达结果未知，请核对已发送的片段。"
 
 
 @pytest.fixture
@@ -121,11 +122,10 @@ def test_no_callback_does_not_apply_telegram_limits(workspace, shell_jobs):
         ("sample.png", False, 10, 0, "open", (), "未送达：无法访问"),
         ("sample.png", False, 10, 0, "dimensions", ("photo", "document"), "已送达。"),
         ("sample.png", False, 10, 0, "too_big", ("photo", "document"), "已送达。"),
-        ("sample.png", False, 10, 0, "fallback_failed", ("photo", "document"),
-         "未送达：文件上传失败"),
+        ("sample.png", False, 10, 0, "fallback_failed", ("photo",) + ("document",) * 3, _UNKNOWN),
         ("sample.png", False, 10, 0, "unknown", ("photo",), "未送达：文件上传失败"),
-        ("sample.png", False, 10, 0, "network", ("photo",), "未送达：文件上传失败"),
-        ("sample.png", False, 10, 0, "timed_out", ("photo",), "未送达：Telegram 文件上传超时"),
+        ("sample.png", False, 10, 0, "network", ("photo",) * 3, _UNKNOWN),
+        ("sample.png", False, 10, 0, "timed_out", ("photo",) * 3, _UNKNOWN),
         ("report.pdf", False, 10, 0, "no_confirmation", ("document",), "未送达：入口未确认"),
     ],
 )
@@ -142,14 +142,14 @@ def test_upload_routing_and_explicit_fallback(
     opened = []
 
     if problem == "open":
-        original_open = Path.open
+        original_open = telegram_module.read_regular
 
-        def open_file(self, *args, **kwargs):
-            if self == path:
+        def open_file(source):
+            if source == path:
                 raise PermissionError
-            return original_open(self, *args, **kwargs)
+            return original_open(source)
 
-        monkeypatch.setattr(Path, "open", open_file)
+        monkeypatch.setattr(telegram_module, "read_regular", open_file)
 
     async def drive():
         bot, adapter = attach_fake_bot(runtime)
@@ -164,6 +164,8 @@ def test_upload_routing_and_explicit_fallback(
             stream = file.input_file_content
             opened.append(stream)
             assert stream.read(7) == b"fixture"
+            if problem == "network" and len(seen) == 1:
+                path.write_bytes(b"changed after snapshot")
             if kind == "photo" and problem:
                 raise {
                     "dimensions": BadRequest("Bad Request: PHOTO_INVALID_DIMENSIONS"),
@@ -198,6 +200,8 @@ def test_upload_routing_and_explicit_fallback(
         assert result.startswith(expected)
         assert tuple(seen) == attempts
         assert all(stream.closed for stream in opened)
+        assert all(Path(stream.name) != path and not Path(stream.name).exists()
+                   for stream in opened)
 
     try:
         asyncio.run(drive())
@@ -290,7 +294,7 @@ def test_file_waits_for_current_entrance_and_preserves_tool_pair(case, workspace
             expected = {
                 "success": "已送达。",
                 "cancel": "未送达：回合已取消。",
-                "timeout": "未送达：等待文件投递确认超时。",
+                "timeout": _UNKNOWN,
                 "no_callback": _LOCAL_ONLY,
             }
             assert output["output"] == expected[case]

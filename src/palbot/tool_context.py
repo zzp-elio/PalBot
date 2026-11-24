@@ -36,24 +36,20 @@ class ToolContext:
     sub_id: str
     run_id: str
     task_dir: Path
-    policy_revision: str
     repo_path: Path | None = None
     permission_mode: Literal["manual", "default", "turbo"] = "turbo"
     sandbox_terminal: bool = False
-    attachment_paths: tuple[Path, ...] = ()
     protected_paths: tuple[Path, ...] = ()
     skills_dir: Path | None = None
     role: Literal["worker"] = "worker"
-    inbox_v1: bool = False
 
     def __post_init__(self) -> None:
         if (
-            self.role != "worker" or not all((self.task_id, self.sub_id, self.run_id,
-                                              self.policy_revision))
+            self.role != "worker" or not all((self.task_id, self.sub_id, self.run_id))
             or self.permission_mode not in ("manual", "default", "turbo")
         ):
             raise ValueError("Worker 上下文缺少可信身份或权限策略")
-        paths = (self.task_dir, *self.attachment_paths, *self.protected_paths)
+        paths = (self.task_dir, *self.protected_paths)
         paths += tuple(path for path in (self.repo_path, self.skills_dir) if path is not None)
         if not all(path.is_absolute() for path in paths):
             raise ValueError("Worker 路径须由后端提供绝对路径")
@@ -94,20 +90,7 @@ class WorkerOperation:
         return json.loads(self.params)
 
 
-class WorkerApprovalPending(Exception):
-    """本班须停止发起新操作，交给执行器收尾审批。"""
-
-    def __init__(self, request_id: str) -> None:
-        self.request_id = request_id
-        super().__init__(f"操作需要单次审批，已保存请求 {request_id}。")
-
-
 @dataclass(frozen=True)
 class WorkerToolHooks:
-    # 这些回调只由可信执行器提供，分别连接协调器和当前策略。
-    report: Callable[[ToolContext, str, dict[str, Any]], dict[str, Any]] | None = None
-    authorize: Callable[[ToolContext, str, WorkerOperation, bool], str | None] | None = None
-    before_effect: Callable[[ToolContext, WorkerOperation], bool] | None = None
-    current_context: Callable[[ToolContext], ToolContext] | None = None
     shell_rpc: Callable[[str, dict[str, Any], str], Any] | None = None
     check_work: Callable[[WorkerOperation], None] | None = None

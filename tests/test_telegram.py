@@ -27,8 +27,8 @@ from palbot.logs import setup_logging
 from palbot.runtime import Runtime, TurnView
 from palbot.security import SessionApprovals
 from palbot.session import load_history
-from palbot.task_store import TaskStore
-from palbot.tasks import TaskCoordinator
+from palbot.task_messages import AgentInbox
+from palbot.task_store import V1TaskStore
 from palbot.telegram import TelegramConfig, TelegramEntrance, load_telegram_config
 from palbot.tui import PalBotApp, SystemNoticeCard
 from tests.test_runtime import reply, turn, until
@@ -308,7 +308,7 @@ def test_telegram_headless_approval(decision, tmp_path, monkeypatch):
             if decision in ("timeout", "cancel"):
                 assert not any("审批已" in text for text in bot.texts)
             if decision == "send_error":
-                assert errors == ["Telegram 发送失败（网络连接失败）。"]
+                assert len(errors) == 1 and "送达结果未知" in errors[0]
                 assert _FAKE_TOKEN not in " ".join(errors)
             if decision == "session":
                 await adapter.on_message(owner_update("再来一次"), None)
@@ -346,7 +346,7 @@ def test_long_reply_and_send_failure_keep_jsonl(tmp_path, caplog):
             bot.failure = lambda msg: msg["text"] == text[:4096]
             await adapter.on_message(owner_update("发送失败"), None)
             await until(lambda: bool(errors))
-            assert "发送失败" in errors[0] and "网络连接失败" in errors[0]
+            assert "发送失败" in errors[0] and "送达结果未知" in errors[0]
             entries = load_history(runtime.session_path)
             assert entries[-2]["content"] == "发送失败"
             assert entries[-1]["content"][0]["text"] == text
@@ -509,8 +509,8 @@ def test_startup_failure_keeps_token_out_of_diagnostics(monkeypatch, tmp_path, c
 
 @pytest.fixture
 def telegram_tasks(tmp_path):
-    with closing(TaskStore(tmp_path / "ledger" / "tasks.sqlite", tmp_path / "tasks")) as store:
-        yield TaskCoordinator(store)
+    with closing(V1TaskStore(tmp_path / "ledger" / "tasks.sqlite", tmp_path / "tasks")) as store:
+        yield AgentInbox(store)
 
 
 @pytest.mark.parametrize("menu_fails", [False, True])
@@ -560,7 +560,7 @@ def test_real_ptb_polling_retries_and_confirms_offsets(
     monkeypatch.setattr(HTTPXRequest, "do_request", request)
     runtime = Runtime(
         SimpleNamespace(responses=SimpleNamespace(create=lambda **_: turn(reply("轮询成功")))),
-        "fake", tmp_path / "main.jsonl", [], tasks=telegram_tasks,
+        "fake", tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks,
     )
     adapter = TelegramEntrance(TelegramConfig(_FAKE_TOKEN, _OWNER), runtime, reports.append)
     runtime.start(adapter.view)
@@ -575,7 +575,6 @@ def test_real_ptb_polling_retries_and_confirms_offsets(
     assert set(menu) == {"commands"}
     assert [entry["command"] for entry in menu["commands"]] == [
         "mode", "turbo", "default", "manual", "sandbox", "cancel", "start", "help",
-        "inbox", "outbox",
     ]
     assert ("Telegram 命令菜单登记失败" in caplog.text) == menu_fails
     assert _FAKE_TOKEN not in caplog.text
@@ -610,7 +609,7 @@ def test_start_and_help_stay_local(tmp_path, monkeypatch):
 
 
 def test_exit_cancels_inflight_typing(tmp_path, monkeypatch, telegram_tasks):
-    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [], tasks=telegram_tasks)
+    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
     app = FakeApplication()
     install_fake_application(monkeypatch, app)
     typing = threading.Event()
@@ -769,13 +768,20 @@ def test_formatted_send_retries_only_explicit_entity_rejection(tmp_path, error, 
             return error if message.get("entities") else None
 
         bot.failure = fail_rendered
-        assert await adapter._send_user_message("**正文**", None) is fallback
+        unknown = isinstance(error, NetworkError) and not isinstance(error, BadRequest)
+        if unknown:
+            with pytest.raises(telegram_module.FileDeliveryError, match="送达结果未知"):
+                await adapter._send_user_message("**正文**", None)
+        else:
+            assert await adapter._send_user_message("**正文**", None) is fallback
         assert attempts[0]["text"] == "正文" and len(attempts[0]["entities"]) == 1
         if fallback:
             assert len(attempts) == 2 and bot.texts == ["**正文**"]
             assert "entities" not in attempts[1] and not reports
         else:
-            assert len(attempts) == 1 and not bot.sent and len(reports) == 1
+            assert len(attempts) == (3 if unknown else 1)
+            assert not bot.sent and len(reports) == 1
+            assert all(attempt.get("entities") for attempt in attempts)
         assert all("parse_mode" not in msg for msg in attempts)
 
     asyncio.run(drive())

@@ -72,6 +72,26 @@ class WorkerModel:
                     "run_shell", command=f"touch {shlex.quote(str(self.fixture / 'forbidden'))}",
                 ))
             return self.plan(task_dir)
+        if mode == "workflow":
+            flag = shlex.quote(str(self.fixture / "release-first"))
+            if "已确认范围" in content:
+                if self.round == 2:
+                    witness = shlex.quote(str(self.fixture / "successor-shell"))
+                    return turn(call("run_shell", command=(
+                        f"printf 'started' > {witness}; "
+                        "while :; do sleep 0.05; done"
+                    ), background=True))
+                return turn(reply("等待停止"))
+            if self.round == 2:
+                artifact = shlex.quote(str(task_dir / "draft.txt"))
+                return turn(call("run_shell", command=(
+                    f"printf '初稿' > {artifact}; "
+                    f"while [ ! -e {flag} ]; do sleep 0.05; done"
+                ), background=True))
+            if self.round == 3:
+                return turn(reply("等待初稿完成"))
+            assert "job_result" in content
+            return turn(reply("初稿已保存，请确认调研范围。"))
         if mode == "empty" and self.round == 2:
             return self.plan(task_dir)
         if mode == "empty":
@@ -122,9 +142,12 @@ class WorkerModel:
 def fixture_entrypoint(fixture):
     fd, ctl, run, nonce = sys.argv[1:5]
     root = Path(fixture)
-    if json.loads((root / "scenario.json").read_text())["mode"] == "before_permit":
+    mode = json.loads((root / "scenario.json").read_text())["mode"]
+    if mode == "before_permit":
         (root / f"{run}.hello-wait").touch()
         wait_for(lambda: (root / f"{run}.allow-hello").exists(), timeout=7)
+    if mode == "wrong_nonce":
+        nonce = "wrong"
     main(int(fd), int(ctl), run, nonce, client_factory=lambda: WorkerModel(Path(fixture), run))
 
 
@@ -378,6 +401,14 @@ def test_stop_before_hello_never_releases_model_permission(tmp_path):
             (tmp_path / f"{run_id}.allow-hello").touch()
         wait_for(lambda: run_status(store, run_id, "stopped"))
         assert not (tmp_path / f"{run_id}.requests").exists()
+
+
+def test_wrong_nonce_never_gets_execution_permit(tmp_path):
+    with runtime_for(tmp_path, "wrong_nonce") as (store, tasks, _runtime, _replies, _view):
+        run_id = delegate(tasks, tmp_path)["run_id"]
+        run = wait_for(lambda: run_status(store, run_id, "failed"))
+        assert "Worker 身份确认失败" in run["error_summary"]
+        assert run["worker_stop_confirmed"] and not (tmp_path / f"{run_id}.requests").exists()
 
 
 def crash_fixture(root):

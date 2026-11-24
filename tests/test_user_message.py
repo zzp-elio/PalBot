@@ -225,8 +225,8 @@ def test_telegram_delivery_waits_and_preserves_tool_pair(case, tmp_path, monkeyp
             assert before[1]["call_id"] == before[2]["call_id"]
             expected = {
                 "success": "已送达。",
-                "partial_failure": "未送达：入口未确认",
-                "timeout": "未送达：等待入口确认超时",
+                "partial_failure": "Telegram 送达结果未知",
+                "timeout": "Telegram 送达结果未知",
                 "cancel": "未送达：回合已取消",
                 "no_entrance": "未送达：当前回合没有",
             }[case]

@@ -147,8 +147,16 @@ def _validate(path: Path, kind: str) -> Path:
 
 async def receive_attachments(bot: Bot, messages: list[Message]) -> list[Path]:
     """先完整下载、验证整批，再返回可通过现有附件篮提交的入库路径。"""
-    items = [_attachment(message) for message in messages]
-    if messages[0].media_group_id and (
+    return await download_attachments(
+        bot, [media_descriptor(message) for message in messages],
+        album=bool(messages[0].media_group_id),
+    )
+
+
+async def download_attachments(bot: Bot, descriptors: list[dict], *, album: bool) -> list[Path]:
+    """用保存的媒体描述恢复准备，远端下载地址只留在当前请求。"""
+    items = [_Attachment(**descriptor) for descriptor in descriptors]
+    if album and (
         len(items) > _ALBUM_LIMIT or any(item.kind != "image" for item in items)
     ):
         raise MediaRejected("相册仅支持最多 10 张图片。")

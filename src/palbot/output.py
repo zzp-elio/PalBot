@@ -8,9 +8,10 @@ import re
 import stat
 import tempfile
 import time
-from collections.abc import Callable, Collection
-from contextlib import suppress
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import BinaryIO
 
 logger = logging.getLogger(__name__)
 MAX_OUTPUT_CHARS = 10_000
@@ -135,3 +136,25 @@ def deliver_tool_output(
     head = available * 4 // 10
     tail = available - head
     return text[:head] + marker.format(len(text) - available) + text[-tail:] + footer
+
+
+@contextmanager
+def read_regular(path: Path) -> Iterator[BinaryIO]:
+    """逐层打开规范路径，避免目录在校验后被替换为符号链接。"""
+    if not path.is_absolute() or ".." in path.parts:
+        raise OSError("需要规范的绝对文件路径")
+    folder_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, folder_flags)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, folder_flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path.name, flags, dir_fd=fd), "rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError("需要普通文件，且不能是硬链接")
+            yield file
+    finally:
+        os.close(fd)

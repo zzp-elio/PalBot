@@ -21,9 +21,8 @@ import logging
 import queue
 import sys
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -126,45 +125,25 @@ def input_reader(q: queue.Queue) -> None:
             break
 
 
-@dataclass(frozen=True)
-class QuestionReply:
-    task_id: str
-    question_id: str
-    text: str
-
-
 @dataclass
 class QueuedInput:
     text: str
     attachments: list[Path] = field(default_factory=list)
-    source_message_ids: list[str] = field(default_factory=list)
-    question_replies: list[QuestionReply] = field(default_factory=list)
-
-    def add_metadata(self, item: dict[str, Any]) -> None:
-        """让合并后的会话项仍可区分引用对应的原始输入。"""
-        if self.source_message_ids:
-            item["source_message_ids"] = self.source_message_ids
-        if self.question_replies:
-            item["question_replies"] = [asdict(reply) for reply in self.question_replies]
 
 
 def merge_queued_inputs(items: Iterable[QueuedInput | str]) -> QueuedInput:
-    """把同一批输入合成一条消息，分别保留文字和附件的顺序。"""
-    texts: list[str] = []
-    attachments: list[Path] = []
-    source_message_ids: list[str] = []
-    question_replies: list[QuestionReply] = []
+    """合并待输入文字和附件，分别保留各自顺序。"""
+    texts = []
+    attachments = []
     for item in items:
         if isinstance(item, QueuedInput):
             attachments.extend(item.attachments)
-            source_message_ids.extend(item.source_message_ids)
-            question_replies.extend(item.question_replies)
             text = item.text
         else:
             text = item
         if text:
             texts.append(text)
-    return QueuedInput("\n".join(texts), attachments, source_message_ids, question_replies)
+    return QueuedInput("\n".join(texts), attachments)
 
 
 def drain_queue_steer(q: queue.Queue[QueuedInput | str | None]) -> tuple[list[QueuedInput], bool]:

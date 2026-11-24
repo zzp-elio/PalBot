@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 # 若发给 API，OpenAI 网关会报 400 Extra inputs are not permitted。
 LOCAL_KEYS: tuple[str, ...] = (
     "interrupted", "input_source", "recorded_at", "message_id", "source_message_ids",
-    "question_replies",
+    "question_replies", "telegram_reply",
 )
 
 
@@ -279,6 +279,13 @@ def to_wire(
         out["content"] = _hydrate_content_blocks(
             content, store, transcriber, user_message=out.get("role") == "user",
         )
+
+    if out.get("role") == "user" and (quote := item.get("telegram_reply")):
+        context = f"[Telegram 引用 #{quote['message_id']}] {quote['text']}"
+        if isinstance(out.get("content"), list):
+            out["content"].append({"type": "input_text", "text": context})
+        else:
+            out["content"] = f"{context}\n{out['content']}"
 
     if out.get("role") == "user" and item.get("input_source") != "task_notification":
         prefix = format_recorded_time(item.get("recorded_at"))

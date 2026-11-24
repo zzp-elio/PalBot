@@ -147,7 +147,7 @@ def recording_runtime(tmp_path, transcriber=None, *, tasks=None):
 
     client = SimpleNamespace(responses=SimpleNamespace(create=create))
     runtime = Runtime(
-        client, "fake", tmp_path / "main.jsonl", [], transcriber=transcriber, tasks=tasks,
+        client, "fake", tmp_path / "main.jsonl", [], transcriber=transcriber, agent_inbox=tasks,
     )
     return runtime, seen
 
@@ -203,15 +203,18 @@ def test_album_and_late_member_keep_caption_order_and_refresh(tmp_path, download
 
 
 @pytest.mark.parametrize("kind", ["photo", "image_document", "voice", "audio", "audio_document"])
-def test_shared_wire_handles_supported_media(kind, tmp_path, downloads, monkeypatch):
+def test_shared_wire_handles_supported_media(kind, tmp_path, downloads, telegram_tasks):
     fixture = png("red") if kind in ("photo", "image_document") else (
         opus() if kind in ("voice", "audio_document") else wav()
     )
     downloads.files["one"] = fixture
-    fake_stt = SimpleNamespace(transcribe=lambda _media_id, path: (
-        "离线转写样本" if path.read_bytes() == fixture else "", ""
-    ))
-    runtime, seen = recording_runtime(tmp_path, fake_stt)
+    fake_stt = SimpleNamespace(
+        unavailable_reason=lambda: None,
+        transcribe=lambda _media_id, path: (
+            "离线转写样本" if path.read_bytes() == fixture else "", "",
+        ),
+    )
+    runtime, seen = recording_runtime(tmp_path, fake_stt, tasks=telegram_tasks)
     fields = {
         "photo": {"photo": photo("one")},
         "image_document": {"document": file_data(
@@ -349,7 +352,9 @@ def test_cancel_input_clears_album_and_partial_download(phase, tmp_path, downloa
     assert not list(downloads.directory.iterdir())
 
 
-def test_album_and_following_text_keep_order_in_busy_interjection(tmp_path, downloads, monkeypatch):
+def test_album_and_following_text_keep_order_in_busy_interjection(
+    tmp_path, downloads, monkeypatch, telegram_tasks,
+):
     downloads.files.update(first=png("red"), second=png("green"))
     release = threading.Event()
     entered = threading.Event()
@@ -368,23 +373,24 @@ def test_album_and_following_text_keep_order_in_busy_interjection(tmp_path, down
         return turn(reply("已看完"))
 
     client = SimpleNamespace(responses=SimpleNamespace(create=create))
-    runtime = Runtime(client, "fake", tmp_path / "main.jsonl", [])
+    runtime = Runtime(client, "fake", tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
 
     async def drive():
         bot, adapter = attach_fake_bot(runtime)
         setup(bot)
         runtime.start(adapter.view)
         try:
-            await adapter.on_message(owner_update("开始"), None)
+            await adapter.on_message(media_update(10, text="开始"), None)
             await until(entered.is_set)
             await adapter.on_message(
-                media_update(1, photo=photo("first"), media_group_id="a", caption="看图"), None,
+                media_update(11, photo=photo("first"), media_group_id="a", caption="第一张"), None,
             )
-            await adapter.on_message(owner_update("再看测试"), None)
+            await adapter.on_message(media_update(12, text="再看测试"), None)
+            assert not telegram_tasks.pending()
             await adapter.on_message(
-                media_update(2, photo=photo("second"), media_group_id="a"), None,
+                media_update(13, photo=photo("second"), media_group_id="a", caption="第二张"), None,
             )
-            await until(lambda: runtime._input.qsize() == 2)
+            await until(lambda: len(telegram_tasks.pending()) == 3)
             release.set()
             await until(lambda: len(requests) == 2 and not runtime.busy)
         finally:
@@ -395,7 +401,7 @@ def test_album_and_following_text_keep_order_in_busy_interjection(tmp_path, down
     user = requests[1]["input"][-1]
     assert user["role"] == "user"
     assert sum(part["type"] == "input_image" for part in user["content"]) == 2
-    assert any(part.get("text") == "看图\n再看测试" for part in user["content"])
+    assert any(part.get("text") == "第一张\n第二张\n再看测试" for part in user["content"])
 
 
 def test_exit_cancels_download_and_closes_staging(tmp_path, downloads, monkeypatch, telegram_tasks):

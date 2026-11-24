@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from palbot.task_messages import AgentInbox
-from palbot.task_store import TaskStore, TaskStoreError, V1TaskStore
+from palbot.task_store import TaskStoreError, V1TaskStore
 from palbot.tasks import V1TaskCoordinator
 
 
@@ -54,12 +54,14 @@ def test_new_schema_is_exact_and_reopens(store):
 
 
 def test_wrong_schema_is_rejected_without_overwrite(tmp_path):
-    legacy = TaskStore(tmp_path / "old.sqlite", tmp_path / "old-tasks")
-    legacy.close()
-    before = legacy.db_path.read_bytes()
+    legacy = tmp_path / "old.sqlite"
+    with sqlite3.connect(legacy) as db:
+        db.execute("CREATE TABLE tasks (task_id TEXT PRIMARY KEY, status TEXT)")
+        db.execute("PRAGMA user_version=9")
+    before = legacy.read_bytes()
     with pytest.raises(TaskStoreError, match="不支持"):
-        V1TaskStore(legacy.db_path, tmp_path / "new-tasks")
-    assert legacy.db_path.read_bytes() == before
+        V1TaskStore(legacy, tmp_path / "new-tasks")
+    assert legacy.read_bytes() == before
     assert not (tmp_path / "old.sqlite.backups").exists()
 
     v1 = V1TaskStore(tmp_path / "bad.sqlite", tmp_path / "new-tasks")

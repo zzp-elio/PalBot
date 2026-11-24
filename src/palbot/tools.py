@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import codecs
 import ipaddress
-import json
 import logging
 import os
 import re
@@ -39,7 +38,6 @@ from palbot.skills import default_skills_dir
 from palbot.tool_context import (
     WORKER_FILE_TOOLS,
     ToolContext,
-    WorkerApprovalPending,
     WorkerOperation,
     WorkerToolHooks,
     worker_environment,
@@ -183,12 +181,9 @@ class ApprovalRequest:
 
     tool: Literal["run_shell", "read_file", "write_file", "edit_file", "web_search", "web_fetch"]
     resource: str
-    worker_label: str | None = None
-
     @property
     def display(self) -> str:
-        operation = self.resource if self.tool == "run_shell" else f"{self.tool} {self.resource}"
-        return f"Worker {self.worker_label}\n{operation}" if self.worker_label else operation
+        return self.resource if self.tool == "run_shell" else f"{self.tool} {self.resource}"
 
 
 ApprovalDecision = Literal["once", "session", "reject"]
@@ -196,8 +191,6 @@ ApprovalDecision = Literal["once", "session", "reject"]
 
 def approval_session_description(request: ApprovalRequest) -> str:
     """说明此次授权在会话内的匹配范围。"""
-    if request.worker_label:
-        return "这次批准仅适用于当前请求的原操作。"
     if request.tool == "run_shell":
         return "本次会话内不再询问这条完整命令（参数有变化时按当前模式重新判断，重启后失效）。"
     if request.tool == "web_search":
@@ -376,32 +369,27 @@ def _worker_path(path: str, action: str, worker: ToolContext) -> Path:
     # 即使绑定范围很宽，私有账本、其它任务和会话仍不得经文件工具打开。
     task_root = worker.task_dir.parent
     excluded = any(resolved.is_relative_to(p.resolve()) for p in worker.protected_paths)
-    private_media = home / "media"
-    attachment = resolved in worker.attachment_paths
     in_skills = worker.skills_dir is not None and resolved.is_relative_to(worker.skills_dir)
     if resolved.is_relative_to(home) and not own:
-        shared_read = (
-            (attachment and resolved.is_relative_to(private_media))
-            or (in_skills and resolved.is_relative_to(home / "skills"))
-        )
+        shared_read = in_skills and resolved.is_relative_to(home / "skills")
         if action != "read_file" or not shared_read:
             raise ToolPermissionError("权限拒绝：受保护的后端路径")
     own_result = (
-        worker.inbox_v1 and action == "read_file"
+        action == "read_file"
         and resolved.parent == worker.task_dir / ".palbot" / "tool-results"
         and resolved.suffix == ".txt"
     )
     if excluded or (resolved.is_relative_to(worker.task_dir / ".palbot") and not own_result) or (
-        resolved.is_relative_to(worker.workspace / ".palbot") and not attachment and not own_result
+        resolved.is_relative_to(worker.workspace / ".palbot") and not own_result
     ) or (resolved.is_relative_to(task_root) and not own):
         raise ToolPermissionError("权限拒绝：路径不属于本任务")
-    if attachment or in_skills:
+    if in_skills:
         if action == "read_file":
             if not resolved.is_file() or resolved.stat().st_nlink != 1:
                 raise ToolPermissionError("权限拒绝：附件与技能须为普通文件")
             return resolved
         raise ToolPermissionError("权限拒绝：附件与技能只读")
-    if not own and not (worker.inbox_v1 and action == "read_file") and (
+    if not own and action != "read_file" and (
         resolved.is_relative_to(home) or not resolved.is_relative_to(worker.workspace)
     ):
         raise ToolPermissionError("权限拒绝：路径不属于本任务")
@@ -757,16 +745,15 @@ def _shell_output_reader(values: dict[str, str]) -> Callable[..., str]:
     lookahead = max((len(value.encode("utf-8", errors="replace")) for value in values), default=1)
 
     def read_output(path: Path, expected: tuple[int, int] | None = None) -> str:
-        from palbot.task_artifacts import _read_regular
-        from palbot.task_store import TaskStoreError
+        from palbot.output import read_regular
 
         try:
-            with _read_regular(path) as stream:
+            with read_regular(path) as stream:
                 info = os.fstat(stream.fileno())
                 if expected is not None and (info.st_dev, info.st_ino) != expected:
                     return "作业输出已被替换"
                 raw = stream.read(MAX_SHELL_OUTPUT_BYTES + max(1, lookahead))
-        except (OSError, TaskStoreError):
+        except OSError:
             return "无法读取任务输出"
         if len(raw) <= MAX_SHELL_OUTPUT_BYTES:
             return _redact_shell_values(raw.decode("utf-8", errors="replace"), values)
@@ -1168,59 +1155,6 @@ def _tool(
     }
 
 
-SECRETARY_TASK_TOOLS = (
-    _tool(
-        "delegate_task",
-        "登记一件新的长任务和固定负责人。当前只登记，尚未接通后台执行。",
-        {"title": "简短任务标题", "goal": "完整目标与首条要求"},
-        optional={"repo_path": {
-            "type": "string", "description": "仅在目标是修改已有项目时提供该项目的目录路径",
-        }},
-    ),
-    _tool(
-        "list_tasks",
-        "按任务标题、原目标或 ID 查找原任务。空 query 列出最近登记的任务。",
-        {},
-        optional={
-            "query": {"type": "string", "description": "字面搜索关键词，省略表示全部"},
-            "offset": {"type": "integer", "description": "下一页使用上次返回的 next_offset"},
-        },
-    ),
-    _tool("get_task", "查询已有任务、原负责人及这班的登记状态。", {"task_id": "任务 ID"}),
-)
-SECRETARY_TASK_TOOL_NAMES = frozenset(tool["name"] for tool in SECRETARY_TASK_TOOLS)
-LIVE_TASK_TOOLS = (
-    _tool("delegate_task", "登记新长任务并排队，握手后才能说正在做。", {
-        "title": "简短任务标题", "goal": "完整目标与首条要求",
-    }, optional={
-        "repo_path": {"type": "string", "description": "仅修改已有项目时提供目录"},
-        "attachment_indices": {"type": "array", "items": {"type": "integer"}},
-    }),
-    *SECRETARY_TASK_TOOLS[1:],
-    _tool("get_worker_progress", "只读查询工人现场；按 Sub-ID 查询，也接受原任务 ID。",
-          {}, optional={
-              "sub_id": {"type": "string", "description": "固定工人 Sub-ID"},
-              "task_id": {"type": "string", "description": "兼容的原任务 ID"},
-              "run_id": {"type": "string", "description": "可选，核对当前班次 ID"},
-              "include_recent": {"type": "boolean", "description": "展开最近两轮公开摘要"},
-              "include_output": {"type": "boolean", "description": "展开当前所属 Shell 输出尾部"},
-          }),
-    _tool("send_worker_message", "保存要求，不因空闲留言而开工。",
-          {"task_id": "任务 ID", "message": "这次补充"}, optional={
-              "attachment_indices": {"type": "array", "items": {"type": "integer"}},
-          }),
-    _tool("control_task", "继续、协作暂停、收起或回答原问题。", {
-        "task_id": "任务 ID", "action": "continue、pause、close 或 answer",
-    }, optional={
-        "message": {"type": "string"}, "question_id": {"type": "string"},
-        "attachment_indices": {"type": "array", "items": {"type": "integer"}},
-    }),
-    _tool("send_task_delivery", "安排发送已交付的固定版本成果。", {
-        "task_id": "任务 ID", "delivery_id": "固定交付 ID", "artifact_id": "该版成果 ID",
-    }),
-)
-LIVE_TASK_TOOL_NAMES = frozenset(tool["name"] for tool in LIVE_TASK_TOOLS)
-
 V1_TASK_TOOLS = (
     _tool("delegate_task", "把长期任务交给固定 Worker，并排队执行。", {
         "title": "简洁名称", "description": "长期工作范围", "message": "完整本轮要求",
@@ -1228,7 +1162,10 @@ V1_TASK_TOOLS = (
     _tool("send_worker_message", "追加指令或授权原 Worker 继续执行。", {
         "task_id": "原任务 ID", "message": "本轮要求",
     }),
-    SECRETARY_TASK_TOOLS[1],
+    _tool("list_tasks", "搜索已有任务。省略 query 列出最近登记的任务。", {}, optional={
+        "query": {"type": "string", "description": "字面搜索关键词"},
+        "offset": {"type": "integer", "description": "使用上次返回的 next_offset 翻页"},
+    }),
     _tool("get_task", "读任务、近期进度及当前执行信息。", {"task_id": "任务 ID"}, optional={
         "include_recent": {"type": "boolean", "description": "展开近期公开活动"},
         "include_output": {"type": "boolean", "description": "展开所属作业的有界输出"},
@@ -1363,22 +1300,8 @@ TOOLS = [
     ),
 ]
 
-REPORT_TO_SECRETARY = "report_to_secretary"
-WORKER_TOOL_NAMES = WORKER_FILE_TOOLS | frozenset((
-    "run_shell", *JOB_TOOLS, REPORT_TO_SECRETARY,
-))
-V1_WORKER_TOOLS = tuple(
-    tool for tool in TOOLS if tool["name"] in WORKER_TOOL_NAMES
-)
-WORKER_TOOLS = (
-    *V1_WORKER_TOOLS,
-    _tool(
-        REPORT_TO_SECRETARY,
-        "向秘书提交本任务的进展、问题、交付或停手报告。",
-        {"kind": "note、question、delivery 或 stopped", "text": "报告正文"},
-        optional={"artifact_refs": {"type": "array", "items": {"type": "string"}}},
-    ),
-)
+WORKER_TOOL_NAMES = WORKER_FILE_TOOLS | frozenset(("run_shell", *JOB_TOOLS))
+V1_WORKER_TOOLS = tuple(tool for tool in TOOLS if tool["name"] in WORKER_TOOL_NAMES)
 
 
 def execute_worker_tool(
@@ -1388,42 +1311,8 @@ def execute_worker_tool(
 ) -> Any:
     """在可信身份内验证模型参数，再复用现有工具实现。"""
     # 这些关键字只供程序注入，禁止通过模型调用伪造。
-    if (name not in WORKER_TOOL_NAMES or not call_id
-            or (worker.inbox_v1 and name == REPORT_TO_SECRETARY)):
+    if name not in WORKER_TOOL_NAMES or not call_id:
         raise ToolPermissionError("权限拒绝：当前 Worker 无权使用该工具")
-    if hooks.current_context is not None:
-        current = hooks.current_context(worker)
-        if current.owner != worker.owner or current.workspace != worker.workspace or (
-            current.task_dir != worker.task_dir
-        ):
-            raise ToolPermissionError("权限拒绝：Worker 身份或工作路径已变化")
-        worker = current
-    if name == REPORT_TO_SECRETARY:
-        kind = arguments.get("kind")
-        text = arguments.get("text")
-        refs = arguments.get("artifact_refs", [])
-        if (
-            set(arguments) - {"kind", "text", "artifact_refs"}
-            or kind not in ("note", "question", "delivery", "stopped")
-            or not isinstance(text, str) or not isinstance(refs, list)
-            or not all(isinstance(ref, str) for ref in refs)
-        ):
-            raise ValueError("报告只能提供 kind、text 和 artifact_refs")
-        if hooks.report is None:
-            raise ToolPermissionError("权限拒绝：秘书收件接口尚未接通")
-        operation = WorkerOperation.from_arguments(name, arguments)
-        ready = not (
-            kind in ("delivery", "question") and hooks.before_effect is not None
-            and not hooks.before_effect(worker, operation)
-        )
-        result = hooks.report(worker, call_id, arguments) if ready else {"deferred": True}
-        if result.get("deferred"):
-            return ToolResult(
-                "有新要求待重判，未发送报告。请按收到的材料或停手指示重新判断。",
-                outcome="cancelled", error_code="requirements_changed", executed=False,
-            )
-        return json.dumps(result, ensure_ascii=False)
-
     if hooks.shell_rpc is not None and name in ("run_shell", *JOB_TOOLS):
         return hooks.shell_rpc(name, arguments, call_id)
 
@@ -1466,25 +1355,17 @@ def execute_worker_tool(
         params["path"] = resource
 
     verdict = worker.evaluator().evaluate(name, resource)
-    if verdict == PermissionEffect.DENY:
+    if verdict != PermissionEffect.ALLOW:
         _log_permission(name, verdict, mode=worker.permission_mode)
-        raise ToolPermissionError("权限拒绝：操作触及安全底线")
-    operation = WorkerOperation.from_arguments(name, params)
+        raise ToolPermissionError("权限拒绝：操作触及安全底线或未获授权")
     if hooks.check_work is not None and name != "read_file":
-        hooks.check_work(operation)
-    needs_approval = verdict == PermissionEffect.ASK
-    if needs_approval and hooks.authorize is None:
-        raise ToolPermissionError("权限拒绝：单次审批接口尚未接通")
-    if hooks.authorize is not None:
-        request_id = hooks.authorize(worker, call_id, operation, needs_approval)
-        if request_id is not None:
-            raise WorkerApprovalPending(request_id)
-    _log_permission(name, verdict, "once" if needs_approval else "-", mode=worker.permission_mode)
+        hooks.check_work(WorkerOperation.from_arguments(name, params))
+    _log_permission(name, verdict, mode=worker.permission_mode)
     if control is not None:
         control.raise_if_cancelled()
     if name == "run_shell":
         return run_shell(
-            **params, worker=worker, approved=needs_approval, call_id=call_id, jobs=jobs,
-            control=control, session_path=session_path, sandbox_read_paths=sandbox_read_paths,
+            **params, worker=worker, call_id=call_id, jobs=jobs, control=control,
+            session_path=session_path, sandbox_read_paths=sandbox_read_paths,
         )
-    return TOOL_HANDLERS[name](**params, worker=worker, approved=needs_approval)
+    return TOOL_HANDLERS[name](**params, worker=worker)

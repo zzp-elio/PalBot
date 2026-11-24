@@ -174,9 +174,12 @@ def test_cli_exit_stops_background_process(workspace, monkeypatch):
     def agent(*_args, jobs, **_kwargs):
         if pids:
             return
-        tools.run_shell("echo PID=$$; exec sleep 30", background=True, jobs=jobs)
-        wait_until(lambda: "PID=" in jobs.output("1"))
-        pids.append(pid_from_output(jobs.output("1")))
+        result = tools.run_shell("echo PID=$$; exec sleep 30", background=True, jobs=jobs)
+        match = re.search(r"#([a-f0-9]+) 已转后台", result.text)
+        assert match and result.outcome == "background", result
+        job_id = match.group(1)
+        wait_until(lambda: "PID=" in jobs.output(job_id))
+        pids.append(pid_from_output(jobs.output(job_id)))
         ready.set()
 
     monkeypatch.setattr(cli, "input_reader", read)
