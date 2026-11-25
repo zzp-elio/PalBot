@@ -34,7 +34,7 @@ from palbot.stt import Transcriber
 from palbot.task_messages import merge_inbox_user_items
 from palbot.task_store import StopTarget
 from palbot.tasks import V1TaskCoordinator
-from palbot.tool_context import ToolContext, WorkerToolHooks
+from palbot.tool_context import WORKER_FILE_TOOLS, ToolContext, WorkerToolHooks
 from palbot.tools import (
     JOB_TOOLS,
     SEND_USER_FILE,
@@ -270,7 +270,10 @@ def run_tool(
                 value = handler(
                     **args, control=control, dotenv_data=dotenv_data,
                     sandbox_read_paths=sandbox_read_paths, session_path=session_path, jobs=jobs,
+                    task_files=tasks.task_files if tasks is not None else None,
                 )
+            elif tasks is not None and item.name in WORKER_FILE_TOOLS:
+                value = handler(**args, task_files=tasks.task_files)
             elif item.name == SEND_USER_MESSAGE:
                 value = (
                     handler(**args, deliver=deliver_message, control=control)
@@ -491,11 +494,18 @@ def agent_loop(
             "允许后台持续推进的新独立目标用 delegate_task。"
             "新分配环境时省略 repo_path，一次提交长期约定 agents_md、"
             "初始进度 progress_md 和首卡正文 message。"
-            "明确使用已有目录时传 repo_path，message 写开工要求，省略两个初始化字段。"
+            "明确使用已有目录时传 repo_path，message 写开工要求。"
+            "两个初始化正文字段可省略，误传时会忽略，已有文件保持原样。"
             "以回执的 workspace_path 为工作目录，task_dir 为该任务的材料目录。"
-            "续做先用已有的可信 task_id 查 get_task，缺少 ID 才用 list_tasks 找原任务。"
+            "已知可信 task_id 就用原任务，缺少 ID 才用 list_tasks 找原任务。"
+            "需要现状或目录时用 get_task。"
             "对象不明确时先问用户。ID 从实际工具结果取得，不能编造或混用 task_id 和 run_id。"
-            "派工、查账和停任务用后台任务工具，不能用 Shell 绕过。"
+            "\n任务工具负责派工和控制班次。"
+            "用 read_file 或 run_shell 按需核对真实进度、成果或 diff，"
+            "用 write_file 补独立材料、用 edit_file 精确修正。给出实际绝对路径，"
+            "文件与 Shell 仍受当前权限和沙箱约束。不要直接改账本或换工具绕过拒绝。"
+            "运行中补不冲突的材料或提醒可直接 send_worker_message；冲突文件优先让 Worker 改。"
+            "确需亲改时先协调，确认同工作区相关班次停写后再改。"
             "\nqueued 表示已受理排队，running 才表示已开工。"
             "用户问进度或下一步需要时用 get_task，无需轮询或逐条播报中间状态。"
             "用户要求停手时，按上下文确认对象和是否保留排队后继，再调用 stop_task_run。"
@@ -503,13 +513,11 @@ def agent_loop(
             "\nrun_result 表示该班已结束。completed 的正文也可能在求助。"
             "结合正文和证据判断目标是否达成，再决定交付、亲自处理、问用户，"
             "或在实际用户授权范围内把新要求追加给原 Worker。"
-            "\n例一　「解释这段文字」直接回答。"
-            "「后台整理这周调研，下班前给摘要」写好初始正文再派工，按实际回执告知是否排队。"
-            "\n例二　「上次那项补上空输入测试」查原任务，用 send_worker_message 授权续做。"
-            "「先记下，别动」只留在会话。"
-            "\n例三　Worker 说「请确认按团队还是按项目汇总」。"
-            "已有明确依据就处理，否则先问用户，确认后用原任务 ID 续做。"
-            "「只停当前班，保留后继」用 stop_task_run，传 cancel_queued=false。"
+            "\n例一　「后台整理这周调研」写好初始正文再派工。结果回到秘书后，"
+            "按回执路径核对摘要和来源，再交付或要求原任务补证据。"
+            "\n例二　Worker 缺一份已有依据。查真实 task_dir，另写参考材料，"
+            "用 send_worker_message 授权续做，交代材料的实际路径。Worker 在原工作目录继续。"
+            "「先记下，别动」只留在会话。需要用户决定才追问。"
         )
     if inbox_inputs and worker is None:
         instructions += (

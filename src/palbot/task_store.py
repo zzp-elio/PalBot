@@ -291,14 +291,14 @@ class V1TaskStore:
             raise TaskStoreError("title、description 和 message 必须是非空文字")
         requested_repo = os.path.abspath(repo_path) if repo_path is not None else None
         meta = {"operation": "delegate", "requested_repo_path": requested_repo}
+        # 已有目录的正文不参与去重，也不传给目录初始化。
         for field, body in (("agents_md", agents_md), ("progress_md", progress_md)):
             if body is None:
                 continue
             if not isinstance(body, str):
                 raise TaskStoreError(f"{field} 必须是字符串")
-            if repo_path is not None:
-                raise TaskStoreError(f"指定已有目录 repo_path 时不能传 {field}")
-            meta[field] = body
+            if repo_path is None:
+                meta[field] = body
         # 重试原调用时即使绑定目录后来移走，也应返回已提交的事实。
         with self._database() as db, db:
             db.execute("BEGIN")
@@ -317,7 +317,7 @@ class V1TaskStore:
             try:
                 create_task_directory(
                     task_dir, title, description, message, initialize=repo_path is None,
-                    agents_md=agents_md, progress_md=progress_md,
+                    agents_md=meta.get("agents_md"), progress_md=meta.get("progress_md"),
                 )
             except (OSError, RuntimeError, UnicodeError) as exc:
                 raise TaskStoreError(f"无法初始化任务目录 {task_dir}：{exc}") from exc
@@ -575,6 +575,13 @@ class V1TaskStore:
         """读取单班事实，供可信生产者核对所属执行。"""
         with self._database() as db:
             return dict(self._run(db, run_id))
+
+    def is_task_directory(self, directory: Path) -> bool:
+        """按已登记的材料目录精确判断，避免把其他私有目录视为任务目录。"""
+        with self._database() as db:
+            return db.execute(
+                "SELECT 1 FROM tasks WHERE task_dir=?", (str(directory),),
+            ).fetchone() is not None
 
     def get_task(self, task_id: str) -> dict:
         """只读获取任务、活动班、排队班及最近班。"""

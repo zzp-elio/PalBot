@@ -159,9 +159,11 @@ class Runtime:
         if self.agent_inbox is None or self._thread.ident is not None or self.v1_dispatch:
             raise ValueError("需在五表 Runtime 启动前装配 Worker")
         store = self.agent_inbox.store
-        coordinator = V1TaskCoordinator(store)
         assert isinstance(self.jobs, SharedShellJobs)
         jobs = self.jobs
+        coordinator = V1TaskCoordinator(
+            store, protected_paths=(self.session_path, jobs.root, *protected_paths),
+        )
         db_path = store.db_path.resolve()
         protected = (self.session_path.resolve(), *(
             db_path.with_name(db_path.name + suffix) for suffix in ("", "-wal", "-shm", "-journal")

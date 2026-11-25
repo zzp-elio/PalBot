@@ -171,24 +171,54 @@ def test_directory_write_failure_is_visible_without_queue_or_overwrite(store, mo
     assert original.read_text() == "原有文件" and counts(store) == (0, 0, 0)
 
 
-@pytest.mark.parametrize("option", ["agents_md", "progress_md"])
-def test_existing_directory_rejects_initialization_fields(store, tmp_path, option):
+@pytest.mark.parametrize("custom_docs", [False, True])
+def test_existing_directory_ignores_initialization_fields(store, tmp_path, custom_docs):
     external = tmp_path / "existing"
     external.mkdir()
-    custom = external / "AGENTS.md"
-    custom.write_text("用户已有规则")
+    original = {"AGENTS.md": b"custom rules\r\n", "PROGRESS.md": b"custom progress\n"} if (
+        custom_docs
+    ) else {}
+    for name, body in original.items():
+        (external / name).write_bytes(body)
     tasks = V1TaskCoordinator(store)
-    with pytest.raises(TaskStoreError, match=f"已有目录 repo_path 时不能传 {option}"):
-        tasks.delegate_task("检查", "工作范围", "开工要求", "existing",
-                            operation_id="one", workspace=tmp_path, **{option: ""})
-    assert counts(store) == (0, 0, 0) and not store.task_root.exists()
-    assert list(external.iterdir()) == [custom] and custom.read_text() == "用户已有规则"
+    arguments = dict(title="检查", description="工作范围", message="开工要求", repo_path="existing")
+    context = dict(operation_id="one", workspace=tmp_path, stop_targets=None)
+    record = tasks.run_tool("delegate_task", {
+        **arguments, "agents_md": "误传的工作约定", "progress_md": "误传的进度",
+    }, **context)
+    assert record["status"] == "queued"
+    assert record["workspace_path"] == str(external.resolve())
+    assert not list(Path(record["task_dir"]).iterdir())
+    assert {path.name for path in external.iterdir()} == original.keys()
+    assert all((external / name).read_bytes() == body for name, body in original.items())
+    assert tasks.run_tool("delegate_task", arguments, **context) == record
+    assert counts(store) == (1, 1, 1)
 
 
-def test_new_instruction_and_final_boundary_pick_the_correct_run(store, tmp_path):
-    record = delegate(store)
+@pytest.mark.parametrize("field, value", [("agents_md", None), ("progress_md", 42)])
+def test_existing_directory_still_validates_initialization_argument_types(
+    store, tmp_path, field, value,
+):
+    tasks = V1TaskCoordinator(store)
+    with pytest.raises(TaskStoreError, match=f"{field} 必须是字符串"):
+        tasks.run_tool(
+            "delegate_task",
+            {"title": "检查", "description": "工作范围", "message": "开工",
+             "repo_path": str(tmp_path), field: value},
+            operation_id="bad", workspace=tmp_path, stop_targets=None,
+        )
+    assert counts(store) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_new_instruction_and_final_boundary_pick_the_correct_run(store, tmp_path, existing):
+    project = tmp_path / "project"
+    if existing:
+        project.mkdir()
+    record = delegate(store, repo_path=project if existing else None)
     run_id, task_id = record["run_id"], record["task_id"]
-    assert store.send_worker_message(task_id, "排队追加", operation_id="queued")["run_id"] == run_id
+    queued = store.send_worker_message(task_id, "排队追加", operation_id="queued")
+    assert queued["run_id"] == run_id
     start(store, record)
     worker = AgentInbox(store, f"worker:{record['sub_id']}", run_id=run_id)
     earlier = store.send_worker_message(task_id, "补充", operation_id="early")
@@ -203,6 +233,9 @@ def test_new_instruction_and_final_boundary_pick_the_correct_run(store, tmp_path
     assert late["run_id"] != run_id
     assert late["status"] == "queued"
     assert late["blocked_by_run_id"] == run_id
+    for receipt in (queued, earlier, late, store.get_task(task_id)):
+        for key in ("task_id", "sub_id", "task_dir", "workspace_path"):
+            assert receipt[key] == record[key]
     assert store.send_worker_message(task_id, "晚到", operation_id="late") == late
     with pytest.raises(TaskStoreError, match="不同参数"):
         store.send_worker_message(task_id, "其他文字", operation_id="late")

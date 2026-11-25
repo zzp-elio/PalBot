@@ -295,10 +295,10 @@ _SHELL_STARTUP_FILES = (
 )
 
 
-def _is_private_write_path(resolved: Path) -> bool:
+def _is_private_write_path(resolved: Path, *, task_material: bool) -> bool:
     return (
         resolved.name.casefold() in _SHELL_STARTUP_FILES
-        or resolved.is_relative_to((Path.home() / ".palbot").resolve())
+        or (not task_material and resolved.is_relative_to((Path.home() / ".palbot").resolve()))
     )
 
 
@@ -414,7 +414,9 @@ class ToolPolicyEvaluator:
         )
         return any(rgx.search(cmd) for rgx in SENSITIVE_COMMAND_REGEXES)
 
-    def evaluate(self, tool_name: str, resource: str) -> PermissionEffect:
+    def evaluate(
+        self, tool_name: str, resource: str, *, task_material: bool = False,
+    ) -> PermissionEffect:
         """核心统一评估函数。"""
         segments: list[str] | None = None
         words: list[list[str]] | None = None
@@ -483,7 +485,8 @@ class ToolPolicyEvaluator:
         if tool_name in ("read_file", "write_file", "edit_file"):
             action = "read" if tool_name == "read_file" else "edit"
             needs_approval = self.mode == "manual" or (
-                self.mode == "default" and action == "edit" and _is_private_write_path(resolved)
+                self.mode == "default" and action == "edit"
+                and _is_private_write_path(resolved, task_material=task_material)
             )
             if not needs_approval or self.memory.is_path_allowed(action, str(resolved)):
                 return PermissionEffect.ALLOW

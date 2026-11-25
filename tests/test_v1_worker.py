@@ -16,6 +16,7 @@ import pytest
 from openai.types.responses import ResponseFunctionToolCall
 
 from palbot import tools
+from palbot.agent import run_tool
 from palbot.runtime import Runtime, TurnView
 from palbot.session import load_history
 from palbot.task_messages import AgentInbox
@@ -74,6 +75,8 @@ class WorkerModel:
         assert location["agents_path"] == str(workspace / "AGENTS.md")
         data = json.loads((self.fixture / "scenario.json").read_text())
         mode = data["mode"]
+        if mode == "supervisor_material":
+            return self.material_work(request, task_dir, workspace)
         if mode in ("without_documents", "existing_workspace", "legacy_workspace"):
             return self.workspace_work(
                 request, workspace, remove_documents=mode == "without_documents",
@@ -163,6 +166,26 @@ class WorkerModel:
         assert len(outputs) == 3 and outputs[1] == "相对路径输出"
         assert outputs[2] == f"exit_code: 0\n{workspace}\n"
         return turn(reply("请秘书提供第二份材料。"))
+
+    def material_work(self, request, task_dir, workspace):
+        source = task_dir / "materials" / "reference.txt"
+        assert workspace == task_dir
+        if "后完成摘要" not in json.dumps(request["input"], ensure_ascii=False):
+            if self.round == 1:
+                return turn(call("write_file", path="draft.txt", content="第一班草稿"),
+                            call("read_file", path=str(source)))
+            assert self.round == 2 and "文件不存在" in request["input"][-1]["output"]
+            return turn(reply("草稿已写，缺第二份材料。"))
+        if self.round == 1:
+            return turn(call("read_file", path=str(source)),
+                        call("write_file", path="summary.txt", content="续班产物"),
+                        call("run_shell", command="pwd; cat summary.txt"))
+        assert self.round == 2
+        outputs = [item["output"] for item in request["input"][-3:]]
+        assert outputs[0] == "核实后的材料"
+        assert f"已写入 {workspace / 'summary.txt'}" in outputs[1]
+        assert outputs[2] == f"exit_code: 0\n{workspace}\n续班产物"
+        return turn(reply("已使用补充材料，摘要可以核对。"))
 
     def plan(self, task_dir):
         return turn(
@@ -297,9 +320,98 @@ def test_real_worker_and_shared_shell_return_to_secretary(tmp_path, monkeypatch)
         assert len(list((tmp_path / "workers").glob("*.jsonl"))) == 1
 
 
+def test_secretary_checks_and_repairs_original_task_with_real_worker(tmp_path, monkeypatch):
+    root = Path.home() / ".palbot"
+    monkeypatch.setattr(tools, "_WORKSPACE", tmp_path)
+    monkeypatch.setattr(tools, "_PERMISSION_MODE", "default")
+    monkeypatch.setattr(tools, "_SANDBOX_TERMINAL", False)
+    approvals = []
+    monkeypatch.setattr(tools, "_APPROVAL_HANDLER", lambda req: approvals.append(req) or "reject")
+
+    class Secretary:
+        def __init__(self):
+            self.responses = self
+            self.step = 0
+
+        def create(self, **request):
+            self.step += 1
+            last = request["input"][-1]
+            if self.step == 1:
+                return turn(call("delegate_task", title="核对材料", description="整理两份材料",
+                                 message="先做草稿"))
+            if self.step == 2:
+                self.first = json.loads(last["output"])
+                assert self.first["status"] == "queued"
+                return turn(reply("已受理"))
+            if self.step == 3:
+                assert "run_result" in str(last) and "缺第二份材料" in str(last)
+                return turn(call("get_task", task_id=self.first["task_id"]))
+            if self.step == 4:
+                task = json.loads(last["output"])
+                self.task_dir = Path(task["task_dir"])
+                assert task["workspace_path"] == self.first["workspace_path"]
+                self.material = self.task_dir / "materials" / "reference.txt"
+                return turn(call("read_file", path=str(self.task_dir / "draft.txt")))
+            if self.step == 5:
+                assert last["output"] == "第一班草稿"
+                return turn(call("write_file", path=str(self.material), content="待核实的材料"))
+            if self.step == 6:
+                assert "已写入" in last["output"]
+                return turn(call(
+                    "edit_file", path=str(self.material), old_text="待核实", new_text="核实后",
+                ))
+            if self.step == 7:
+                assert "已修改" in last["output"]
+                return turn(call("run_shell", command=f"cat {shlex.quote(str(self.material))}"))
+            if self.step == 8:
+                assert last["output"] == "exit_code: 0\n核实后的材料"
+                return turn(call("send_worker_message", task_id=self.first["task_id"],
+                                 message=f"读 {self.material} 后完成摘要。"))
+            if self.step == 9:
+                self.next = json.loads(next(
+                    item["output"] for item in reversed(request["input"])
+                    if item.get("type") == "function_call_output"
+                ))
+                assert self.next["status"] == "queued"
+                for field in ("task_id", "sub_id", "task_dir", "workspace_path"):
+                    assert self.next[field] == self.first[field]
+                return turn(reply("已补材料并受理续做"))
+            if self.step == 10:
+                assert "run_result" in str(last) and "已使用补充材料" in str(last)
+                return turn(call("read_file", path=str(self.task_dir / "summary.txt")))
+            assert self.step == 11 and last["output"] == "续班产物"
+            return turn(reply("已核对摘要"))
+
+    secretary = Secretary()
+    with runtime_for(root, "supervisor_material", secretary) as (store, _, runtime, replies, view):
+        runtime.submit("整理材料，缺资料就补上并继续", view)
+        assert [replies.get(timeout=12) for _ in range(3)] == [
+            "已受理", "已补材料并受理续做", "已核对摘要",
+        ]
+        first_run, next_run = secretary.first["run_id"], secretary.next["run_id"]
+        assert first_run != next_run
+        assert [store.get_run(run)["status"] for run in (first_run, next_run)] == [
+            "completed", "completed",
+        ]
+        [history] = (root / "workers").glob("*.jsonl")
+        assert history.stem == secretary.first["sub_id"]
+        recorded = history.read_text()
+        assert "草稿已写，缺第二份材料" in recorded and "已使用补充材料" in recorded
+        assert "先做草稿" in recorded and "后完成摘要" in recorded
+        assert all(run in (root / f"{run}.requests").read_text() for run in (first_run, next_run))
+        assert (secretary.task_dir / "draft.txt").read_text() == "第一班草稿"
+        assert (secretary.task_dir / "summary.txt").read_text() == "续班产物"
+        assert not approvals
+
+
 def test_before_and_after_final_boundary_use_actual_worker(tmp_path, monkeypatch):
     entered, release = threading.Event(), threading.Event()
     real_reap = V1WorkerSupervisor._reap_worker
+    root = Path.home() / ".palbot"
+    monkeypatch.setattr(tools, "_WORKSPACE", tmp_path)
+    monkeypatch.setattr(tools, "_PERMISSION_MODE", "default")
+    monkeypatch.setattr(tools, "_SANDBOX_TERMINAL", False)
+    monkeypatch.setattr(tools, "_APPROVAL_HANDLER", lambda _: "reject")
 
     def blocked_reap(process):
         entered.set()
@@ -307,21 +419,29 @@ def test_before_and_after_final_boundary_use_actual_worker(tmp_path, monkeypatch
         real_reap(process)
 
     monkeypatch.setattr(V1WorkerSupervisor, "_reap_worker", staticmethod(blocked_reap))
-    with runtime_for(tmp_path, "hold_final") as (store, tasks, runtime, replies, view):
+    with runtime_for(root, "hold_final") as (store, tasks, runtime, replies, view):
         first = delegate(tasks, tmp_path)
         run_id = first["run_id"]
         try:
-            wait_for(lambda: (tmp_path / f"{run_id}.barrier").exists())
+            wait_for(lambda: (root / f"{run_id}.barrier").exists())
             runtime.submit("后台运行时可聊天", view)
             assert replies.get(timeout=8) == "在线"
-            early = tasks.send_worker_message(first["task_id"], "中途追加", operation_id="a")
+            note = Path(first["task_dir"]) / "supplement.txt"
+            written = run_tool(
+                call("write_file", path=str(note), content="独立补充材料"),
+                jobs=runtime.jobs, tasks=tasks,
+            )
+            assert "已写入" in written and note.read_text() == "独立补充材料"
+            early = tasks.send_worker_message(
+                first["task_id"], f"中途追加 {note}", operation_id="a",
+            )
             assert early["run_id"] == run_id
-            (tmp_path / f"{run_id}.release").touch()
+            (root / f"{run_id}.release").touch()
             assert entered.wait(12)
             assert store.get_run(run_id)["final_response"] == "已看到中途追加"
             late = tasks.send_worker_message(first["task_id"], "收尾后追加", operation_id="b")
             assert late["run_id"] != run_id and store.get_run(late["run_id"])["status"] == "queued"
-            (tmp_path / f"{late['run_id']}.release").touch()
+            (root / f"{late['run_id']}.release").touch()
         finally:
             release.set()
         wait_for(lambda: run_status(store, run_id, "completed"))
@@ -414,7 +534,14 @@ def test_work_in_real_workspace_without_document_gate(tmp_path, scenario):
 
     mode = "existing_workspace" if external else "without_documents"
     with runtime_for(tmp_path, mode) as (store, tasks, _runtime, replies, _view):
-        receipt = delegate(tasks, tmp_path, repo_path=str(external) if external else None)
+        if external is None:
+            receipt = delegate(tasks, tmp_path)
+        else:
+            receipt = tasks.delegate_task(
+                "delegate", "长期交代", "开始任务", str(external),
+                agents_md="误传的约定", progress_md="误传的进度",
+                operation_id="delegate", workspace=tmp_path,
+            )
         task_dir = Path(receipt["task_dir"])
         workspace = Path(receipt["workspace_path"])
         run_id = receipt["run_id"]

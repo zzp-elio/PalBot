@@ -10,7 +10,10 @@ from pathlib import Path
 
 import pytest
 
+from palbot.agent import run_tool
 from palbot.skills import default_skills_dir
+from palbot.task_store import V1TaskStore
+from palbot.tasks import V1TaskCoordinator
 from palbot.tools import (
     ApprovalRequest,
     ToolPermissionError,
@@ -32,6 +35,7 @@ from palbot.tools import (
     write_file,
 )
 from palbot.turn_control import TurnControl, TurnInterrupted
+from tests.test_worker_tools import call
 
 
 def test_write_then_read(tmp_path, monkeypatch):
@@ -606,4 +610,96 @@ def test_user_approves_in_manual_mode_but_sandbox_denies(tmp_path):
         set_sandbox_terminal(False)
         set_permission_mode("default")
         set_approval_handler(None)
+
+
+def test_secretary_task_material_scope_preserves_approval_and_private_boundaries(
+    tmp_path, monkeypatch, shell_jobs,
+):
+    work = tmp_path / "secretary"
+    work.mkdir()
+    monkeypatch.setattr("palbot.tools._WORKSPACE", work)
+    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
+    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "default")
+    private = Path.home() / ".palbot"
+    history = tmp_path / "private-state" / "custom-history.jsonl"
+    history.parent.mkdir()
+    history.write_text("独立会话")
+    requests = []
+
+    def reject(request):
+        requests.append(request)
+        return "reject"
+
+    monkeypatch.setattr("palbot.tools._APPROVAL_HANDLER", reject)
+    store = V1TaskStore(tmp_path / "custom.sqlite", private / "tasks")
+    try:
+        tasks = V1TaskCoordinator(store, protected_paths=(history,))
+        task = tasks.delegate_task(
+            "整理", "业务文件", "首轮", operation_id="first", workspace=work,
+        )
+        root = Path(task["task_dir"])
+        note = root / "notes.txt"
+
+        def invoke(name, **args):
+            return run_tool(call(name, **args), jobs=shell_jobs, tasks=tasks, session_path=history)
+
+        assert "首轮" in invoke("read_file", path=str(root / "PROGRESS.md"))
+        assert "已写入" in invoke("write_file", path=str(note), content="原材料")
+        assert "已修改" in invoke("edit_file", path=str(note), old_text="原", new_text="新")
+        assert invoke("run_shell", command=f"cat {shlex.quote(str(note))}") == (
+            "exit_code: 0\n新材料"
+        )
+        assert not requests
+
+        work_other = private / "unregistered"
+        (work_other / "draft").mkdir(parents=True)
+        tasks.delegate_task("已有项目", "权限保持", "检查", repo_path=str(work_other),
+                            operation_id="existing", workspace=work)
+        orphan = private / "tasks" / "orphan"
+        orphan.mkdir()
+        for path in ((work_other / "draft" / "one.txt"), orphan / "one.txt", root / ".zshrc"):
+            assert "用户拒绝" in invoke("write_file", path=str(path), content="不应写入")
+            assert not path.exists()
+        assert len(requests) == 3
+
+        internal = root / ".palbot" / "state.txt"
+        worker_history = store.db_path.parent / "workers" / "other.jsonl"
+        for path in (internal, worker_history, private / "config.toml", private / "palbot.lock",
+                     root / ".env.local", root / "token.pem", root / ".git" / ".env.example"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("受保护")
+        symlink = root / "history-alias.txt"
+        symlink.symlink_to(history)
+        hardlink = root / "history-hardlink.txt"
+        os.link(history, hardlink)
+        for path in (internal, worker_history, private / "config.toml", private / "palbot.lock",
+                     root / ".env.local", root / "token.pem", root / ".git" / ".env.example",
+                     history, store.db_path, symlink, hardlink):
+            assert "权限拒绝" in invoke("read_file", path=str(path))
+            assert "权限拒绝" in invoke("write_file", path=str(path), content="不应写入")
+            assert "权限拒绝" in invoke("run_shell", command=f"cat {shlex.quote(str(path))}")
+        assert "权限拒绝" in invoke("run_shell", command='cat "$HOME/.palbot/config.toml"')
+        assert "权限拒绝" in invoke(
+            "run_shell", command=f"cd {shlex.quote(str(root))}; cat .palbot/state.txt",
+        )
+        assert "权限拒绝" in invoke(
+            "run_shell", command=f"echo blocked>{shlex.quote(str(internal))}",
+        )
+        assert len(requests) == 3 and history.read_text() == "独立会话"
+
+        monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "manual")
+        assert "用户拒绝" in invoke("edit_file", path=str(note), old_text="新", new_text="绕过")
+        assert "用户拒绝" in invoke("run_shell", command=f"cat {shlex.quote(str(note))}")
+        assert len(requests) == 5
+
+        monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "default")
+        monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", True)
+        assert "沙箱拦截" in invoke("read_file", path=str(note))
+        assert "沙箱拦截" in invoke("write_file", path=str(note), content="绕过")
+        assert "新材料" not in invoke("run_shell", command=f"cat {shlex.quote(str(note))}")
+        monkeypatch.setattr("palbot.tools.is_seatbelt_available", lambda: False)
+        assert "Seatbelt 不可用" in invoke("run_shell", command="pwd")
+        assert note.read_text() == "新材料"
+    finally:
+        store.close()
 

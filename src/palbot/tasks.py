@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from palbot.task_store import StopTarget, TaskStoreError, V1TaskStore
+from palbot.tool_context import TaskFileScope
 from palbot.tools import _shell_secret_values
 from palbot.worker_progress import preview
 
@@ -15,30 +16,42 @@ if TYPE_CHECKING:
 NOT_SCHEDULED = "已登记，本阶段尚未接通后台执行。"
 
 
+def _repo_argument(repo_path: str | None, workspace: Path) -> Path | None:
+    if repo_path is None:
+        return None
+    if not isinstance(repo_path, str) or not repo_path.strip() or "\0" in repo_path:
+        raise TaskStoreError("repo_path 必须是合法的目录路径")
+    try:
+        return workspace / Path(repo_path.strip()).expanduser()
+    except RuntimeError as exc:
+        raise TaskStoreError("无法解析 repo_path") from exc
+
+
 class V1TaskCoordinator:
     """R2 五工具协调器。可信调用身份由秘书循环注入。"""
 
-    def __init__(self, store: V1TaskStore) -> None:
+    def __init__(self, store: V1TaskStore, *, protected_paths: tuple[Path, ...] = ()) -> None:
         self.store = store
         self.generation = uuid4().hex
         self.dispatch: V1TaskDispatch | None = None
+        db_path = store.db_path.resolve()
+        self.task_files = TaskFileScope(
+            store.task_root, store.is_task_directory, (
+                *(db_path.with_name(db_path.name + suffix)
+                  for suffix in ("", "-wal", "-shm", "-journal", ".backups")),
+                db_path.parent / "workers", *protected_paths,
+            ),
+        )
 
     def delegate_task(
         self, title: str, description: str, message: str, repo_path: str | None = None, *,
         agents_md: str | None = None, progress_md: str | None = None,
         operation_id: str, workspace: Path,
     ) -> dict:
-        repo = None
-        if repo_path is not None:
-            if not isinstance(repo_path, str) or not repo_path.strip() or "\0" in repo_path:
-                raise TaskStoreError("repo_path 必须是合法的目录路径")
-            try:
-                repo = workspace / Path(repo_path.strip()).expanduser()
-            except RuntimeError as exc:
-                raise TaskStoreError("无法解析 repo_path") from exc
         result = self.store.delegate(
             operation_id=operation_id, title=title, description=description, message=message,
-            repo_path=repo, agents_md=agents_md, progress_md=progress_md,
+            repo_path=_repo_argument(repo_path, workspace),
+            agents_md=agents_md, progress_md=progress_md,
         )
         if self.dispatch is None:
             return {**result, "scheduler_ready": False, "acknowledgement": NOT_SCHEDULED}

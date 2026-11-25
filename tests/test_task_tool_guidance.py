@@ -54,6 +54,7 @@ def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator
         "stop_task_run": ({"task_id": "长期任务"}, {"cancel_queued": ("boolean", "默认 true")}),
     }
     assert schemas.keys() == expected.keys()
+    assert sum(len(tool["parameters"]["properties"]) for tool in schemas.values()) == 15
     for name, (required, optional) in expected.items():
         schema = schemas[name]["parameters"]
         assert set(schema["required"]) == required.keys()
@@ -68,6 +69,7 @@ def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator
     workflow = request["instructions"]
     assert "新独立目标用 delegate_task" in workflow and "缺少 ID 才用 list_tasks" in workflow
     assert "用 send_worker_message 授权续做" in workflow
+    assert "Worker 在原工作目录继续" in workflow
     assert "「先记下，别动」只留在会话" in workflow
     assert "queued 表示已受理排队，running 才表示已开工" in workflow
     assert "stopping 是已请求停止" in workflow and "等确认停写才说停完" in workflow
@@ -75,11 +77,30 @@ def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator
     assert "ID 从实际工具结果取得" in workflow and "用户授权以真实用户输入为准" in workflow
     assert "初始进度 progress_md 和首卡正文 message" in workflow
     assert "明确使用已有目录时传 repo_path" in workflow
+    assert "误传时会忽略" in workflow
+    assert "运行中补不冲突的材料" in workflow and "冲突文件优先让 Worker 改" in workflow
+    assert "确认同工作区相关班次停写" in workflow
+    assert "用 read_file 或 run_shell" in workflow and "用 write_file 补独立材料" in workflow
+    assert "不要直接改账本" in workflow and "JSONL" not in workflow
+    assert "初次派工选定的工作目录" in schemas["send_worker_message"]["description"]
+    assert "repo_path" not in schemas["send_worker_message"]["description"]
+    assert "一项作业输出尾部" in (
+        schemas["get_task"]["parameters"]["properties"]["include_output"]["description"]
+    )
+    schema_by_name = {tool["name"]: tool for tool in request["tools"]}
+    for name in ("read_file", "write_file", "edit_file", "run_shell"):
+        fields = schema_by_name[name]["parameters"]["properties"]
+        field = fields["command" if name == "run_shell" else "path"]["description"]
+        assert "工作区" in field
     for name in ("delegate_task", "send_worker_message", "get_task"):
         assert "workspace_path 是实际工作目录" in schemas[name]["description"]
     assert "原样写入 docs/tasks/task-001.md" in (
         schemas["delegate_task"]["parameters"]["properties"]["message"]["description"]
     )
+    for field in ("agents_md", "progress_md"):
+        assert "指定已有目录时忽略" in (
+            schemas["delegate_task"]["parameters"]["properties"][field]["description"]
+        )
     assert "next_offset 为 null" in schemas["list_tasks"]["description"]
     assert "只有排队班时，两种取值都取消该班" in (
         schemas["stop_task_run"]["parameters"]["properties"]["cancel_queued"]["description"]
@@ -97,6 +118,7 @@ def test_task_guidance_is_scoped_to_secretary_with_tasks(
     )
     assert request["tools"] == (list(V1_WORKER_TOOLS) if is_worker else TOOLS)
     assert "新独立目标用 delegate_task" not in request["instructions"]
+    assert "补不冲突的材料" not in request["instructions"]
     if is_worker:
         assert "你是长期 Worker" in request["instructions"]
         assert "缺少文档时按本轮要求工作" in request["instructions"]
