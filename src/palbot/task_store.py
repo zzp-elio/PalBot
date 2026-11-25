@@ -583,6 +583,13 @@ class V1TaskStore:
                 "SELECT 1 FROM tasks WHERE task_dir=?", (str(directory),),
             ).fetchone() is not None
 
+    def is_registered_worker(self, sub_id: str) -> bool:
+        """核实会话文件名对应已登记的固定 Worker。"""
+        with self._database() as db:
+            return db.execute(
+                "SELECT 1 FROM tasks WHERE sub_id=?", (sub_id,),
+            ).fetchone() is not None
+
     def get_task(self, task_id: str) -> dict:
         """只读获取任务、活动班、排队班及最近班。"""
         with self._database() as db, db:

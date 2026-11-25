@@ -5,15 +5,20 @@ import json
 import logging
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO
 
-from palbot.logs import event
+from palbot.logs import event, format_tool_args, redact_log_text
+from palbot.output import read_regular
 
 logger = logging.getLogger(__name__)
+
+_WORKER_HISTORY_BYTES = 64 * 1024
+_WORKER_HISTORY_PAGE = 20
+_WORKER_HISTORY_ITEM_CHARS = 400
 
 
 def parse_recorded_at(value: object) -> datetime | None:
@@ -159,6 +164,95 @@ def _history_item(entry: object) -> dict | None:
     if parse_recorded_at(ts) is not None:
         item["recorded_at"] = ts
     return item
+
+
+def _public_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        part["text"] for part in content
+        if isinstance(part, dict) and part.get("type") in ("input_text", "output_text", "text")
+        and isinstance(part.get("text"), str)
+    )
+
+
+def _public_history_line(item: dict, redact: Callable[[str], str]) -> str | None:
+    kind, role = item.get("type"), item.get("role")
+    call_id = item.get("call_id")
+    tag = f" [{call_id}]" if isinstance(call_id, str) else ""
+    if kind == "function_call":
+        name = item.get("name")
+        if not isinstance(name, str):
+            return None
+        try:
+            arguments = json.loads(item.get("arguments", "{}"))
+        except (ValueError, TypeError, RecursionError):
+            arguments = None
+        # Worker 工具的公开参数都是标量，不转发未知的嵌套对象或模型扩展字段。
+        args = {
+            key: redact(value) if isinstance(value, str) else value
+            for key, value in arguments.items()
+            if key not in ("reasoning", "encrypted_content")
+            and type(value) in (str, int, float, bool, type(None))
+        } if isinstance(arguments, dict) else {}
+        line = f"工具调用{tag} {name} {format_tool_args(args)}"
+    elif kind == "function_call_output":
+        if not (text := _public_text(item.get("output"))):
+            return None
+        line = f"工具结果{tag} {text}"
+    elif kind in (None, "message") and role in ("user", "assistant"):
+        if not (text := _public_text(item.get("content"))):
+            return None
+        label = "输入" if role == "user" else "Worker"
+        line = f"{label} {text}"
+    else:
+        return None
+    if timestamp := item.get("recorded_at"):
+        line = f"{timestamp} {line}"
+    clean = redact_log_text(redact(line)).encode("utf-8", errors="replace").decode("utf-8")
+    limit = _WORKER_HISTORY_ITEM_CHARS
+    return clean if len(clean) <= limit else clean[:limit - 1] + "…"
+
+
+def read_worker_history(
+    path: Path, offset: int, limit: int, *, redact: Callable[[str], str],
+) -> str:
+    """读取现有会话的有界公开尾段，页内按记录顺序展示。"""
+    try:
+        with read_regular(path) as file:
+            size = os.fstat(file.fileno()).st_size
+            start = max(0, size - _WORKER_HISTORY_BYTES)
+            file.seek(max(0, start - 1))
+            last = file.read(size - start + bool(start))
+    except FileNotFoundError:
+        return "Worker 会话尚未创建或已不可用。"
+    except OSError:
+        return "Worker 会话不可读取，需要由后台提供的普通会话文件。"
+
+    lines = last.split(b"\n")[:-1]
+    if start:
+        # 前置一字节只用于识别左侧边界，第一段从不当作完整记录解析。
+        lines = lines[1:]
+    public = []
+    for raw in lines:
+        try:
+            item = _history_item(json.loads(raw))
+            line = _public_history_line(item, redact) if item is not None else None
+        except (ValueError, RecursionError):
+            continue
+        if line is not None:
+            public.append(line)
+
+    count = min(limit, _WORKER_HISTORY_PAGE)
+    page = public[::-1][offset - 1:offset - 1 + count]
+    if not page:
+        return "此会话尾段没有可显示的公开记录。"
+    heading = "Worker 公开会话尾段（此页按记录先后排列，可能跨班次）"
+    if offset - 1 + len(page) < len(public):
+        heading += f"\n可用 offset={offset + len(page)} 查看窗口内更早的公开记录。"
+    return "\n".join([heading, *reversed(page)])
 
 
 @dataclass(frozen=True)

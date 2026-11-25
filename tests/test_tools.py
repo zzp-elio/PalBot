@@ -703,3 +703,81 @@ def test_secretary_task_material_scope_preserves_approval_and_private_boundaries
     finally:
         store.close()
 
+
+def test_secretary_worker_history_path_grants_only_the_public_read_view(
+    tmp_path, monkeypatch, shell_jobs,
+):
+    history_root = tmp_path / "sessions"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr("palbot.tools._WORKSPACE", workspace)
+    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "default")
+    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
+    monkeypatch.setattr("palbot.tools._APPROVAL_HANDLER", lambda _: "reject")
+    store = V1TaskStore(tmp_path / "v1.sqlite", tmp_path / "task-files")
+    try:
+        tasks = V1TaskCoordinator(store, history_root=history_root)
+        receipt = tasks.delegate_task("整理", "工作范围", "开工", operation_id="first",
+                                      workspace=workspace, repo_path=str(workspace))
+        task_id = receipt["task_id"]
+        info = tasks.get_task(task_id)
+        path = Path(info["history_path"])
+        assert path == history_root / f"{receipt['sub_id']}.jsonl"
+        assert not info["history_available"] and info["queued_run"]["run_id"] == receipt["run_id"]
+
+        deliveries = []
+
+        def invoke(name, **args):
+            return run_tool(
+                call(name, **args), jobs=shell_jobs, tasks=tasks,
+                deliver_file=lambda file, _: deliveries.append(file),
+                dotenv_data={"FIXTURE_API_KEY": "fixture-secret-from-dotenv"},
+            )
+
+        assert "尚未创建" in invoke("read_file", path=str(path))
+        assert not history_root.exists()
+        assert not list(Path(receipt["task_dir"]).iterdir()) and not list(workspace.iterdir())
+        history_root.mkdir()
+        body = b'{"role":"user","content":"public fixture-secret-from-dotenv"}\n'
+        path.write_bytes(body)
+        assert tasks.get_task(task_id)["history_available"]
+        visible = invoke("read_file", path=str(path))
+        assert "输入 public" in visible and "fixture-secret-from-dotenv" not in visible
+        assert "[已隐藏:FIXTURE_API_KEY]" in visible
+
+        other = history_root / "unregistered.jsonl"
+        other.write_bytes(body)
+        old_root = store.db_path.parent / "workers"
+        old_root.mkdir()
+        old_path = old_root / path.name
+        old_path.write_bytes(body)
+        alias = workspace / "shortcut.jsonl"
+        alias.symlink_to(path)
+        for blocked in (other, old_path, alias, history_root):
+            assert "权限拒绝" in invoke("read_file", path=str(blocked))
+        assert "权限拒绝" in invoke("write_file", path=str(path), content="overwrite")
+        assert "权限拒绝" in invoke("edit_file", path=str(path), old_text="public", new_text="")
+        assert "权限拒绝" in invoke("run_shell", command=f"cat {shlex.quote(str(path))}")
+        assert "权限拒绝" in invoke("run_shell", command=f"rm {shlex.quote(str(path))}")
+        assert "权限拒绝" in invoke("send_user_file", path=str(path))
+        assert not deliveries and path.read_bytes() == body
+
+        monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "manual")
+        assert "用户拒绝" in invoke("read_file", path=str(path))
+        monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "default")
+        monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", True)
+        assert "沙箱拦截" in invoke("read_file", path=str(path))
+        monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
+
+        path.unlink()
+        path.symlink_to(other)
+        assert not tasks.get_task(task_id)["history_available"]
+        assert "权限拒绝" in invoke("read_file", path=str(path))
+        path.unlink()
+        os.link(other, path)
+        assert not tasks.get_task(task_id)["history_available"]
+        assert "不可读取" in invoke("read_file", path=str(path))
+        assert other.read_bytes() == body
+    finally:
+        store.close()
+

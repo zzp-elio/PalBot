@@ -154,6 +154,7 @@ class Runtime:
         self, *, api_key: str, base_url: str, environment: Mapping[str, str],
         entrypoint: Sequence[str] = ("-m", "palbot.worker_main"),
         import_path: str | None = None, protected_paths: tuple[Path, ...] = (),
+        history_root: Path | None = None,
     ) -> V1TaskCoordinator:
         """在启动前把五表运行时接到真实 Worker 与唯一共享作业管理器。"""
         if self.agent_inbox is None or self._thread.ident is not None or self.v1_dispatch:
@@ -163,6 +164,7 @@ class Runtime:
         jobs = self.jobs
         coordinator = V1TaskCoordinator(
             store, protected_paths=(self.session_path, jobs.root, *protected_paths),
+            history_root=history_root,
         )
         db_path = store.db_path.resolve()
         protected = (self.session_path.resolve(), *(

@@ -185,7 +185,7 @@ class WorkerModel:
         assert outputs[0] == "核实后的材料"
         assert f"已写入 {workspace / 'summary.txt'}" in outputs[1]
         assert outputs[2] == f"exit_code: 0\n{workspace}\n续班产物"
-        return turn(reply("已使用补充材料，摘要可以核对。"))
+        return turn(reply("已使用补充材料，摘要可以核对。" + "补充细节" * 400))
 
     def plan(self, task_dir):
         return turn(
@@ -220,7 +220,7 @@ def fixture_entrypoint(fixture):
 
 
 @contextmanager
-def runtime_for(folder, mode, client=None):
+def runtime_for(folder, mode, client=None, *, history_root=None):
     folder = folder.resolve()
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "scenario.json").write_text(json.dumps({"mode": mode}))
@@ -247,6 +247,7 @@ def runtime_for(folder, mode, client=None):
         api_key="fake-local-test", base_url="http://never-used.invalid",
         environment=os.environ, entrypoint=entrypoint,
         import_path=os.environ["PYTHONPATH"],
+        history_root=history_root,
     )
     responses = queue.Queue()
     view = TurnView(reply=responses.put)
@@ -322,6 +323,7 @@ def test_real_worker_and_shared_shell_return_to_secretary(tmp_path, monkeypatch)
 
 def test_secretary_checks_and_repairs_original_task_with_real_worker(tmp_path, monkeypatch):
     root = Path.home() / ".palbot"
+    history_root = tmp_path / "worker-sessions"
     monkeypatch.setattr(tools, "_WORKSPACE", tmp_path)
     monkeypatch.setattr(tools, "_PERMISSION_MODE", "default")
     monkeypatch.setattr(tools, "_SANDBOX_TERMINAL", False)
@@ -350,9 +352,15 @@ def test_secretary_checks_and_repairs_original_task_with_real_worker(tmp_path, m
                 task = json.loads(last["output"])
                 self.task_dir = Path(task["task_dir"])
                 assert task["workspace_path"] == self.first["workspace_path"]
+                assert task["history_available"]
+                self.history_path = task["history_path"]
                 self.material = self.task_dir / "materials" / "reference.txt"
-                return turn(call("read_file", path=str(self.task_dir / "draft.txt")))
+                return turn(call("read_file", path=self.history_path),
+                            call("read_file", path=str(self.task_dir / "draft.txt")))
             if self.step == 5:
+                evidence = request["input"][-2]["output"]
+                assert "公开会话尾段" in evidence and "草稿已写，缺第二份材料" in evidence
+                assert "工具调用" in evidence and "工具结果" in evidence
                 assert last["output"] == "第一班草稿"
                 return turn(call("write_file", path=str(self.material), content="待核实的材料"))
             if self.step == 6:
@@ -378,12 +386,17 @@ def test_secretary_checks_and_repairs_original_task_with_real_worker(tmp_path, m
                 return turn(reply("已补材料并受理续做"))
             if self.step == 10:
                 assert "run_result" in str(last) and "已使用补充材料" in str(last)
-                return turn(call("read_file", path=str(self.task_dir / "summary.txt")))
+                return turn(call("read_file", path=self.history_path),
+                            call("read_file", path=str(self.task_dir / "summary.txt")))
             assert self.step == 11 and last["output"] == "续班产物"
+            evidence = request["input"][-2]["output"]
+            assert "草稿已写，缺第二份材料" in evidence and "已使用补充材料" in evidence
             return turn(reply("已核对摘要"))
 
     secretary = Secretary()
-    with runtime_for(root, "supervisor_material", secretary) as (store, _, runtime, replies, view):
+    with runtime_for(root, "supervisor_material", secretary, history_root=history_root) as (
+        store, tasks, runtime, replies, view,
+    ):
         runtime.submit("整理材料，缺资料就补上并继续", view)
         assert [replies.get(timeout=12) for _ in range(3)] == [
             "已受理", "已补材料并受理续做", "已核对摘要",
@@ -393,8 +406,14 @@ def test_secretary_checks_and_repairs_original_task_with_real_worker(tmp_path, m
         assert [store.get_run(run)["status"] for run in (first_run, next_run)] == [
             "completed", "completed",
         ]
-        [history] = (root / "workers").glob("*.jsonl")
+        [history] = history_root.glob("*.jsonl")
         assert history.stem == secretary.first["sub_id"]
+        assert secretary.history_path == str(history)
+        detail = tasks.get_task(secretary.first["task_id"])
+        final = detail["last_finished_run"]
+        assert final["final_response_truncated"] and final["history_path"] == detail["history_path"]
+        assert len(final["final_response"].encode()) <= 4096
+        assert detail["live_progress"] is None
         recorded = history.read_text()
         assert "草稿已写，缺第二份材料" in recorded and "已使用补充材料" in recorded
         assert "先做草稿" in recorded and "后完成摘要" in recorded

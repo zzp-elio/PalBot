@@ -65,8 +65,9 @@ class V1WorkerSupervisor:
         self._control: socket.socket | None = None
         self._stop = Event()
         self._context: ToolContext | None = None
-        directory = root or self.store.db_path.parent / "workers"
-        self.root = directory.parent.resolve() / directory.name
+        self.root = tasks.task_files.history_root if root is None else (
+            root.parent.resolve() / root.name
+        )
         self.jobs = jobs
         self.wake = wake
         self._scene = WorkerProgress()
@@ -150,7 +151,10 @@ class V1WorkerSupervisor:
         worker = ToolContext(
             task["task_id"], task["sub_id"], run["run_id"], Path(task["task_dir"]),
             repo_path=Path(task["repo_path"]) if task["repo_path"] else None,
-            protected_paths=(*protected_paths, self.root, self.jobs.root),
+            protected_paths=(
+                *protected_paths, self.root, self.jobs.root,
+                self.store.db_path.parent.resolve() / "workers",
+            ),
         )
         with self.lock:
             if not self.finished.is_set():

@@ -81,13 +81,21 @@ def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator
     assert "运行中补不冲突的材料" in workflow and "冲突文件优先让 Worker 改" in workflow
     assert "确认同工作区相关班次停写" in workflow
     assert "用 read_file 或 run_shell" in workflow and "用 write_file 补独立材料" in workflow
-    assert "不要直接改账本" in workflow and "JSONL" not in workflow
+    assert "不要直接改账本" in workflow and "已落盘的公开 JSONL" in workflow
+    assert "文件可能不增长" in workflow
     assert "初次派工选定的工作目录" in schemas["send_worker_message"]["description"]
     assert "repo_path" not in schemas["send_worker_message"]["description"]
     assert "一项作业输出尾部" in (
         schemas["get_task"]["parameters"]["properties"]["include_output"]["description"]
     )
     schema_by_name = {tool["name"]: tool for tool in request["tools"]}
+    history_tool = schema_by_name["read_file"]
+    assert "有限公开会话尾段" in history_tool["description"]
+    assert "history_path" in history_tool["parameters"]["properties"]["path"]["description"]
+    assert "尾段最新公开记录" in (
+        history_tool["parameters"]["properties"]["offset"]["description"]
+    )
+    assert "history_available" in schemas["get_task"]["description"]
     for name in ("read_file", "write_file", "edit_file", "run_shell"):
         fields = schema_by_name[name]["parameters"]["properties"]
         field = fields["command" if name == "run_shell" else "path"]["description"]
@@ -119,6 +127,8 @@ def test_task_guidance_is_scoped_to_secretary_with_tasks(
     assert request["tools"] == (list(V1_WORKER_TOOLS) if is_worker else TOOLS)
     assert "新独立目标用 delegate_task" not in request["instructions"]
     assert "补不冲突的材料" not in request["instructions"]
+    assert "history_path" not in request["instructions"]
+    assert all("history_path" not in tool["description"] for tool in request["tools"])
     if is_worker:
         assert "你是长期 Worker" in request["instructions"]
         assert "缺少文档时按本轮要求工作" in request["instructions"]

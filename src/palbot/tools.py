@@ -314,6 +314,7 @@ def safe_path(
     worker: ToolContext | None = None,
     approved: bool = False,
     task_files: TaskFileScope | None = None,
+    public_history: bool = False,
 ) -> Path:
     """校验路径合法性，严格遵循双层正交架构：
     第一层：应用层 Mode（manual / default / turbo 模式匹配与人机审批，与工作区无关）；
@@ -335,7 +336,7 @@ def safe_path(
     resolved = target.resolve()
     task_material = False
     if task_files is not None:
-        denied, task_material = task_files.inspect(target, resolved)
+        denied, task_material = task_files.inspect(target, resolved, public_history=public_history)
         if denied:
             raise ToolPermissionError("权限拒绝：禁止访问后台私有路径或非普通任务材料")
 
@@ -407,6 +408,7 @@ def _worker_path(path: str, action: str, worker: ToolContext) -> Path:
 def send_user_file(
     path: str, caption: str = "", as_document: bool = False,
     *, deliver: FileDelivery | None, control: TurnControl | None,
+    task_files: TaskFileScope | None = None,
 ) -> ToolResult:
     """检查现有文件的读取权限，由当前入口负责投递和确认。"""
     if not isinstance(path, str) or not path.strip() or "://" in path or "\x00" in path:
@@ -422,7 +424,7 @@ def send_user_file(
     try:
         if control is not None:
             control.raise_if_cancelled()
-        full = safe_path(path, action="read_file")
+        full = safe_path(path, action="read_file", task_files=task_files)
         if not stat.S_ISREG(full.stat().st_mode):
             return ToolResult(
                 "未送达：目标不是普通文件。", outcome="invalid", error_code="not_a_file",
@@ -532,11 +534,24 @@ def read_file(
     path: str, offset: int = 1, limit: int = DEFAULT_READ_LINES,
     *, worker: ToolContext | None = None, approved: bool = False,
     task_files: TaskFileScope | None = None,
+    history_redact: Callable[[str], str] | None = None,
 ) -> str | list[dict[str, Any]]:
+    public_history = (
+        worker is None and task_files is not None and task_files.is_task_history(Path(path))
+    )
     full = safe_path(
         path, action="read_file", worker=worker, approved=approved, task_files=task_files,
+        public_history=public_history,
     )
     begin_tool_execution(logger, tool="read_file")
+    if public_history:
+        from palbot.session import read_worker_history
+
+        if type(offset) is not int or offset < 1 or type(limit) is not int or limit < 1:
+            raise ValueError("offset 和 limit 必须是大于 0 的整数")
+        return read_worker_history(
+            full, offset, limit, redact=history_redact or redact_shell_output,
+        )
     if not full.is_file():
         if not full.exists() and full.parent == get_workspace().resolve() / RESULT_DIR:
             return (
@@ -1289,18 +1304,23 @@ V1_TASK_TOOLS = (
         "latest_run 按创建时间取最近班，last_finished_run 是最近已结束班。"
         "task_dir 是任务材料目录，workspace_path 是实际工作目录。"
         "按实际问题用这些路径核对相关材料、成果或修改。"
+        "history_path 是本任务的可信 Worker 会话路径。history_available 为 false 时会话当前不可用。"
+        "需要补充证据时把该路径交给 read_file，查询本身不会读取会话正文。"
         "pending_instruction_count 是待处理指令数。live_progress 是可用的当前现场，"
         "progress_document 只预览任务目录的 PROGRESS.md。缺文档仍可查询班次，现场是快照。",
         {"task_id": _TASK_ID_DESCRIPTION},
         optional={
             "include_recent": {
                 "type": "boolean",
-                "description": "可选，默认 false。排查近况时传 true，展开当前班的近期公开活动。",
+                "description": (
+                    "可选，默认 false（最多 8 条）。传 true 将当前班公开活动展开到最多 20 条。"
+                ),
             },
             "include_output": {
                 "type": "boolean",
                 "description": (
                     "可选，默认 false。排查作业时传 true，预览当前班可用的一项作业输出尾部。"
+                    "需要其他作业的详情，可请 Worker 查看并回报。"
                 ),
             },
         },
@@ -1324,21 +1344,32 @@ V1_TASK_TOOLS = (
 V1_TASK_TOOL_NAMES = frozenset(tool["name"] for tool in V1_TASK_TOOLS)
 
 
+def _read_file_tool(*, public_history: bool = False) -> dict:
+    description = (
+        "读取指定路径的代码、文本、图片或音频。检查成果或进度时读取相关文件。"
+        "大文本文件和已保存的工具输出用 offset/limit 分段读。"
+    )
+    path = "文件路径。相对路径以当前执行工作区为准，也可填可信根目录下的绝对路径。"
+    offset = "起始行号，从 1 开始，默认 1。"
+    limit = "最多读取行数，默认 2000。"
+    if public_history:
+        description += "传 get_task 返回的 history_path 时，仅显示本任务的有限公开会话尾段。"
+        path += "查看会话时原样填 history_path。"
+        offset += "公开会话从尾段最新公开记录数起。"
+        limit += "公开会话每页最多 20 条，可按返回提示继续读更早记录。"
+    return _tool(
+        "read_file",
+        description,
+        {"path": path},
+        optional={
+            "offset": {"type": "integer", "description": offset},
+            "limit": {"type": "integer", "description": limit},
+        },
+    )
+
 
 TOOLS = [
-    _tool(
-        "read_file",
-        (
-            "读取指定路径的文件内容，支持代码/文本文件、"
-            "图片文件（png, jpg, webp 等）与音频文件（wav, mp3, m4a 等）。"
-            "检查成果或进度时读取相关文件。大文本文件和已保存的工具输出用 offset/limit 分段读。"
-        ),
-        {"path": "文件路径。相对路径以当前执行工作区为准，也可填可信根目录下的绝对路径。"},
-        optional={
-            "offset": {"type": "integer", "description": "起始行号，从 1 开始，默认 1"},
-            "limit": {"type": "integer", "description": "最多读取行数，默认 2000"},
-        },
-    ),
+    _read_file_tool(),
     _tool(
         "write_file",
         "创建或覆盖文本文件，适合补独立材料；可能与他人同时编辑的文件应先协调。"
@@ -1455,6 +1486,10 @@ TOOLS = [
     ),
 ]
 
+V1_SECRETARY_TOOLS = [
+    _read_file_tool(public_history=True) if tool["name"] == "read_file" else tool
+    for tool in TOOLS
+] + list(V1_TASK_TOOLS)
 WORKER_TOOL_NAMES = WORKER_FILE_TOOLS | frozenset(("run_shell", *JOB_TOOLS))
 V1_WORKER_TOOLS = tuple(tool for tool in TOOLS if tool["name"] in WORKER_TOOL_NAMES)
 
@@ -1490,7 +1525,7 @@ def execute_worker_tool(
         resource = params["command"]
     else:
         handler = TOOL_HANDLERS[name]
-        internal = {"worker", "approved", "task_files"}
+        internal = {"worker", "approved", "task_files", "history_redact"}
         if set(arguments) & internal:
             raise ValueError("文件工具不接受执行上下文字段")
         bound = signature(handler).bind(**arguments)

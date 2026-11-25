@@ -15,7 +15,7 @@ _SYSTEM_ENV = frozenset((
 ))
 _MODEL_ENV = frozenset(("PALBOT_API_KEY", "PALBOT_BASE_URL", "PALBOT_MODEL"))
 _PRIVATE_BACKEND_PATHS = (
-    "config.toml", "main.jsonl", "workers", "logs", "palbot.lock",
+    "config.toml", "main.jsonl", "logs", "palbot.lock",
     "tasks-v1.sqlite", "tasks-v1.sqlite-wal", "tasks-v1.sqlite-shm",
     "tasks-v1.sqlite-journal", "tasks-v1.sqlite.backups",
 )
@@ -29,16 +29,29 @@ def worker_environment(parent: Mapping[str, str], *, include_model: bool = False
 
 @dataclass(frozen=True)
 class TaskFileScope:
-    """秘书材料访问的可信范围，由后台协调器提供。"""
+    """秘书材料和会话访问的可信范围，由后台协调器提供。"""
 
     task_root: Path
     is_registered: Callable[[Path], bool]
     protected_paths: tuple[Path, ...]
+    history_root: Path
+    is_registered_worker: Callable[[str], bool]
 
-    def inspect(self, target: Path, resolved: Path) -> tuple[bool, bool]:
+    def is_task_history(self, path: Path) -> bool:
+        """仅识别 get_task 返回的同形绝对路径，不跟随别名。"""
+        return (
+            path.parent == self.history_root and path.suffix == ".jsonl"
+            and self.is_registered_worker(path.stem)
+        )
+
+    def inspect(
+        self, target: Path, resolved: Path, *, public_history: bool = False,
+    ) -> tuple[bool, bool]:
         """返回是否明确拒绝和是否为已登记普通材料，原始路径和解析结果都须合规。"""
         private = Path.home() / ".palbot"
         protected = (*self.protected_paths, *(private / name for name in _PRIVATE_BACKEND_PATHS))
+        if not public_history or target != resolved:
+            protected += (self.history_root, private / "workers")
         original = Path(os.path.abspath(target))
         # 只在拒绝判定中忽略大小写，保护常见的大小写不敏感卷。
         boundaries = tuple(Path(str(p).casefold()) for path in protected

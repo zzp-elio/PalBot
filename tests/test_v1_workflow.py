@@ -69,6 +69,7 @@ def test_tui_and_telegram_share_production_runtime_and_real_worker(tmp_path, mon
             store = runtime.agent_inbox.store
             runtime.submit("请派工", view)
             await until(lambda: local == ["已登记调研"], timeout=10)
+            local_request = secretary.requests[0]
             task = tasks.get_task(secretary.task_id)
             task_id, sub_id = task["task_id"], task["sub_id"]
             original_run = task["latest_run"]["run_id"]
@@ -79,6 +80,16 @@ def test_tui_and_telegram_share_production_runtime_and_real_worker(tmp_path, mon
                 assert store.get_run(original_run)["status"] == "running"
                 await adapter.on_message(incoming(21, "闲聊"), None)
                 await until(lambda: "秘书仍在线" in bot.texts)
+                telegram_request = secretary.requests[-1]
+                assert "闲聊" in str(telegram_request["input"][-1])
+                for model_request in (local_request, telegram_request):
+                    assert "已落盘的公开 JSONL" in model_request["instructions"]
+                    exposed = {tool["name"]: tool for tool in model_request["tools"]}
+                    assert "history_path" in exposed["read_file"]["description"]
+                    assert "history_available" in exposed["get_task"]["description"]
+                    assert exposed["send_worker_message"]["parameters"]["required"] == [
+                        "task_id", "message",
+                    ]
                 assert store.get_run(original_run)["status"] == "running"
             finally:
                 (fixture / "release-first").touch()

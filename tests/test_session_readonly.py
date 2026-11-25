@@ -100,6 +100,61 @@ def test_reader_distinguishes_missing_unreadable_and_nonregular(tmp_path, monkey
     assert "fixture permission denied" in snapshot.error and not snapshot.missing
 
 
+def test_worker_history_is_bounded_readonly_and_only_projects_public_records(tmp_path, monkeypatch):
+    path = tmp_path / "worker.jsonl"
+    first = {"role": "user", "content": "第一班指令"}
+    call = {
+        "type": "function_call", "name": "run_shell", "call_id": "c1",
+        "arguments": '{"command":"cat draft.txt", "token":"synthetic-key",'
+                     '"encrypted_content":"hidden-arg"}',
+    }
+    output = {
+        "type": "function_call_output", "call_id": "c1", "output": "结果 synthetic-key",
+    }
+    later = {
+        "role": "assistant", "type": "message", "encrypted_content": "hidden-extra",
+        "content": [{"type": "output_text", "text": "第二班结果"},
+                    {"type": "reasoning", "text": "hidden-block"}],
+    }
+    rows = (first, call, output, {"type": "reasoning", "summary": "hidden-reason",
+                                  "role": "assistant", "content": "hidden-content"}, later)
+    assert not path.exists()
+    with path.open("wb") as file:
+        file.write(b'{"role":"user","content":"OUTSIDE-TAIL"}\n')
+        file.write(b"x" * 70_000 + b"\n")
+        for row in rows:
+            entry = {"type": "item", "ts": "2026-11-25T02:00:00+00:00", "item": row}
+            file.write((json.dumps(entry, ensure_ascii=False) + "\n").encode())
+        file.write(b'bad json\n{"role":"assistant","content":"waiting-newline"}')
+    before = fingerprint(path)
+    for writer in ("append_items", "append_durable_item", "repair_unpaired_calls", "load_history"):
+        monkeypatch.setattr(session, writer, forbid)
+
+    def redact(text):
+        return text.replace("synthetic-key", "[fixture-redacted]")
+
+    with path.open("ab") as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        newest = session.read_worker_history(path, 1, 2, redact=redact)
+        older = session.read_worker_history(path, 3, 20, redact=redact)
+    assert newest.index("工具结果 [c1]") < newest.index("第二班结果")
+    assert "offset=3" in newest and "[fixture-redacted]" in newest
+    assert older.index("第一班指令") < older.index("工具调用 [c1]")
+    assert "2026-11-25T02:00:00+00:00" in older and "cat draft.txt" in older
+    for forbidden in ("OUTSIDE-TAIL", "waiting-newline", "hidden-", "synthetic-key", "bad json"):
+        assert forbidden not in newest + older
+    assert fingerprint(path) == before
+
+    with path.open("wb") as file:
+        for index in range(25):
+            data = {"role": "user", "content": f"记录 {index:02d} " + "长" * 700}
+            file.write((json.dumps(data, ensure_ascii=False) + "\n").encode())
+    page = session.read_worker_history(path, 1, 2000, redact=redact)
+    assert len(page) <= 8200 and page.count("输入 记录") == 20
+    assert "记录 05" in page and "记录 04" not in page
+    assert "offset=21" in page
+
+
 def test_history_path_ignores_environment_and_uses_current_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PALBOT_SESSION_PATH", str(tmp_path / "other.jsonl"))

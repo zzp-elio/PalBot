@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from palbot.output import read_regular
 from palbot.task_store import StopTarget, TaskStoreError, V1TaskStore
 from palbot.tool_context import TaskFileScope
 from palbot.tools import _shell_secret_values
@@ -30,17 +31,28 @@ def _repo_argument(repo_path: str | None, workspace: Path) -> Path | None:
 class V1TaskCoordinator:
     """R2 五工具协调器。可信调用身份由秘书循环注入。"""
 
-    def __init__(self, store: V1TaskStore, *, protected_paths: tuple[Path, ...] = ()) -> None:
+    def __init__(
+        self, store: V1TaskStore, *, protected_paths: tuple[Path, ...] = (),
+        history_root: Path | None = None,
+    ) -> None:
         self.store = store
         self.generation = uuid4().hex
         self.dispatch: V1TaskDispatch | None = None
         db_path = store.db_path.resolve()
+        # 保留根的最后一段，读取和监督器均可拒绝被重定向的历史目录。
+        default_root = db_path.parent / "workers"
+        root = history_root or default_root
+        root = root.parent.resolve() / root.name
+        if root != default_root:
+            protected_paths += (default_root,)
         self.task_files = TaskFileScope(
             store.task_root, store.is_task_directory, (
                 *(db_path.with_name(db_path.name + suffix)
                   for suffix in ("", "-wal", "-shm", "-journal", ".backups")),
-                db_path.parent / "workers", *protected_paths,
+                *protected_paths,
             ),
+            history_root=root,
+            is_registered_worker=store.is_registered_worker,
         )
 
     def delegate_task(
@@ -88,6 +100,16 @@ class V1TaskCoordinator:
         if any(type(flag) is not bool for flag in (include_recent, include_output)):
             raise TaskStoreError("include_recent 和 include_output 必须是布尔值")
         task = self.store.get_task(task_id)
+        history = self.task_files.history_root / f"{task['sub_id']}.jsonl"
+        task["history_path"], task["history_available"] = None, False
+        if history.parent == self.task_files.history_root and "\0" not in history.name:
+            task["history_path"] = str(history)
+            try:
+                with read_regular(history):
+                    task["history_available"] = True
+            except OSError:
+                # 查询保留班次事实，也不创建尚未落盘的 Worker 会话。
+                pass
         if self.dispatch is None:
             if include_recent or include_output:
                 task["progress_available"] = False
@@ -108,9 +130,7 @@ class V1TaskCoordinator:
                 run["final_response"] = preview(response, secrets, 4096)
                 if len(response.encode()) > 4096:
                     run["final_response_truncated"] = True
-                    run["history_path"] = str(
-                        self.store.db_path.parent.resolve() / "workers" / f"{task['sub_id']}.jsonl",
-                    )
+                    run["history_path"] = task["history_path"]
         return {**task, "live_progress": live, "progress_document": read_worker_progress(
             Path(task["task_dir"]), secrets,
         )}
