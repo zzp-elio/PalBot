@@ -83,6 +83,11 @@ class Worker:
     def visible_text(self, text: str, _phase: str | None) -> None:
         self.rpc("visible_text", text=preview(text, self._preview_secrets, 1024))
 
+    def reasoning_summary(self, text: str) -> None:
+        """只转发完成项的公开摘要，避免混入流式推理增量。"""
+        if text.strip():
+            self.rpc("reasoning_summary", text=preview(text, self._preview_secrets))
+
     def tool_observed(self, call_id: str, args: str, result: ToolResult) -> None:
         text = result.text if isinstance(result.text, str) else ""
         raw = text.encode("utf-8", errors="replace")
@@ -133,12 +138,18 @@ class Worker:
             return ToolResult(**self.rpc("shell_tool", tool=tool, arguments=arguments,
                                          call_id=call_id))
 
+        def web_tool(tool: str, arguments: dict, call_id: str) -> ToolResult:
+            return ToolResult(**self.rpc("web_tool", tool=tool, arguments=arguments,
+                                         call_id=call_id))
+
         def tool_started(call_id: str, tool: str, args: str) -> None:
             nonlocal current_call, current_args
             current_call, current_args = call_id, args
             self.rpc("progress", stage="tool", label=tool, call_id=call_id)
 
-        hooks = WorkerToolHooks(shell_rpc=shell_tool, write_permit=lambda: self.rpc("write_permit"))
+        hooks = WorkerToolHooks(
+            shell_rpc=shell_tool, web_rpc=web_tool, write_permit=lambda: self.rpc("write_permit"),
+        )
         location = {
             "task_id": worker.task_id, "sub_id": worker.sub_id, "run_id": worker.run_id,
             "workspace_path": str(worker.workspace), "task_dir": str(worker.task_dir),
@@ -161,6 +172,7 @@ class Worker:
                     jobs=None, cache_key=worker.sub_id, drain_steer=lambda: [],
                     worker=worker, worker_hooks=hooks, control=self.control,
                     session_path=session, before_request=before_request, on_tool_start=tool_started,
+                    on_reasoning_summary=self.reasoning_summary,
                     on_tool_result=lambda result: self.tool_observed(
                         current_call, current_args, result,
                     ),

@@ -9,14 +9,19 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from httpx2 import Request, Response
+from openai import BadRequestError
 
 from palbot.agent import agent_loop, run_tool
+from palbot.session import append_items, load_history
 from palbot.task_store import V1TaskStore
 from palbot.tasks import V1TaskCoordinator
 from palbot.tool_context import ToolContext
 from palbot.tools import TOOLS, V1_WORKER_TOOLS
 from tests.test_agent import FakeClient
+from tests.test_runtime import turn
 from tests.test_v1_runtime import answer
+from tests.test_worker_tools import call
 
 
 @pytest.fixture
@@ -52,6 +57,10 @@ def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator
                 "task_md": ("string", "原样写入 docs/tasks/task-001.md"),
             },
         ),
+        "update_task": ({"task_id": "长期任务"}, {
+            "title": ("string", "省略时保留原值"),
+            "description": ("string", "省略时保留原值"),
+        }),
         "send_worker_message": ({"task_id": "长期任务", "message": "本轮"}, {}),
         "list_tasks": ({}, {
             "query": ("string", "默认空字符串"), "offset": ("integer", "默认 0"),
@@ -63,7 +72,7 @@ def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator
         "stop_task_run": ({"task_id": "长期任务"}, {"cancel_queued": ("boolean", "默认 true")}),
     }
     assert schemas.keys() == expected.keys()
-    assert sum(len(tool["parameters"]["properties"]) for tool in schemas.values()) == 16
+    assert sum(len(tool["parameters"]["properties"]) for tool in schemas.values()) == 19
     for name, (required, optional) in expected.items():
         schema = schemas[name]["parameters"]
         assert set(schema["required"]) == required.keys()
@@ -76,6 +85,14 @@ def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator
             assert field["type"] == kind and default in field["description"]
 
     workflow = request["instructions"]
+    assert "近期后台任务：" not in workflow
+    assert "先用 send_user_message 具体说明已收到和下一步" in workflow
+    delivery = next(tool for tool in request["tools"] if tool["name"] == "send_user_message")
+    assert delivery["parameters"]["required"] == ["text"]
+    for wording in ("下一步查什么", "空泛", "未送达", "历史只保留工具调用和结果"):
+        assert wording in delivery["description"]
+    assert "用 update_task 修改已有任务的标题或说明" in workflow
+    assert "列表和查询立即可见" in schemas["update_task"]["description"]
     assert "新独立目标用 delegate_task" in workflow and "缺少 ID 才用 list_tasks" in workflow
     assert "用 send_worker_message 授权续做" in workflow
     assert "Worker 在原工作目录继续" in workflow
@@ -105,6 +122,9 @@ def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator
         history_tool["parameters"]["properties"]["offset"]["description"]
     )
     assert "history_available" in schemas["get_task"]["description"]
+    assert "source=reasoning_summary" in schemas["get_task"]["description"]
+    assert "不含隐藏推理和加密内容" in schemas["get_task"]["description"]
+    assert "公开推理摘要，视作有界进度线索" in workflow
     for name in ("read_file", "write_file", "edit_file", "run_shell"):
         fields = schema_by_name[name]["parameters"]["properties"]
         field = fields["command" if name == "run_shell" else "path"]["description"]
@@ -217,6 +237,116 @@ def test_official_delegate_examples_match_the_model_instructions(
     assert json.loads(row["content"]) == {"text": message}
 
 
+def recent_rows(request):
+    marker = "近期后台任务："
+    if marker not in request["instructions"]:
+        return []
+    lines = request["instructions"].split(marker, 1)[1].splitlines()[1:]
+    return [json.loads(line) for line in lines]
+
+
+def test_secretary_requests_show_five_tasks_by_activity_with_actual_run_states(
+    task_coordinator, shell_jobs, tmp_path,
+):
+    store = task_coordinator.store
+    long = "  查阅\n 两份\t材料 " + "甲" * 100 + "尾端标记"
+    receipts = [store.delegate(
+        operation_id=f"t{i}", title=f"任务{i}", description=long if i == 0 else "对照说明",
+        message="开工", repo_path=tmp_path,
+    ) for i in range(5)]
+    task_ids = [receipt["task_id"] for receipt in receipts]
+    run_ids = [receipt["run_id"] for receipt in receipts]
+    store.update_task(task_ids[0], operation_id="rename", title="新标题")
+    with store._write() as db:
+        db.execute("UPDATE agent_messages SET created_at='2000-01-01'")
+        db.execute("UPDATE task_runs SET created_at='2000-01-01'")
+        dates = [(f"2000-01-0{i + 1}", task_id) for i, task_id in enumerate(task_ids)]
+        db.executemany("UPDATE tasks SET created_at=? WHERE task_id=?", dates)
+        db.execute("UPDATE agent_messages SET created_at='2000-01-12' WHERE task_id=?",
+                   (task_ids[0],))
+        db.execute(
+            "UPDATE task_runs SET status='starting',worker_stop_confirmed=0,created_at='2000-01-10'"
+            " WHERE run_id=?", (run_ids[0],),
+        )
+        db.execute(
+            "INSERT INTO task_runs(run_id,task_id,status,created_at)"
+            " VALUES('successor',?,'queued','2000-01-11')", (task_ids[0],),
+        )
+        db.execute(
+            "UPDATE task_runs SET status='failed',started_at='2000-01-03',finished_at='2000-01-10'"
+            " WHERE run_id=?", (run_ids[1],),
+        )
+        db.execute("UPDATE task_runs SET created_at='2000-01-09' WHERE run_id=?", (run_ids[2],))
+        db.execute(
+            "UPDATE task_runs SET status='running',started_at='2000-01-08',worker_stop_confirmed=0"
+            " WHERE run_id=?", (run_ids[3],),
+        )
+        db.execute(
+            "INSERT INTO tasks(task_id,sub_id,title,description,task_dir,created_at)"
+            " VALUES('no-run','sub-6','无班任务','对照说明',?,'2000-01-07')",
+            (str(tmp_path / "t6"),),
+        )
+    request = request_from(FakeClient([answer("收到")]), shell_jobs, tasks=task_coordinator)
+    rows = recent_rows(request)
+    assert [row["task_id"] for row in rows] == task_ids[:4] + ["no-run"]
+    assert [row["status"] for row in rows] == [
+        "starting", "failed", "queued", "running", "尚无班次",
+    ]
+    assert set(rows[0]) == {"task_id", "title", "status", "description"}
+    assert rows[0]["title"] == "新标题"
+    normalized = " ".join(long.split())
+    assert rows[0]["description"] == normalized[:80] + "…"
+    assert "尾端标记" not in request["instructions"]
+    worker = ToolContext("task", "sub", "run", tmp_path)
+    worker_request = request_from(
+        FakeClient([answer("结束")]), shell_jobs, tasks=task_coordinator, worker=worker,
+    )
+    assert not recent_rows(worker_request)
+    assert "send_user_message" not in worker_request["instructions"]
+
+
+def test_recent_tasks_refresh_for_tool_loop_and_retry_without_history_item(
+    task_coordinator, shell_jobs, tmp_path,
+):
+    store = task_coordinator.store
+    receipt = store.delegate(operation_id="initial", title="夹具任务", description="后续要查",
+                             message="开工", repo_path=tmp_path)
+    task_id, run_id = receipt["task_id"], receipt["run_id"]
+    requests = []
+
+    def create(**request):
+        requests.append(request)
+        if len(requests) == 1:
+            store.claim_next_run(generation="fixture", nonce="refresh")
+            assert store.mark_run_started(run_id, nonce="refresh", pid=100)
+            return turn(call("get_task", task_id=task_id))
+        if len(requests) == 2:
+            assert store.request_stop(task_id)["status"] == "stopping"
+            raise BadRequestError(
+                "fixture",
+                response=Response(400, request=Request("POST", "https://example.invalid")),
+                body={"code": "invalid_encrypted_content"},
+            )
+        return turn()
+
+    path = tmp_path / "secretary.jsonl"
+    history = [{"role": "user", "content": "汇总进展"}]
+    append_items(path, history)
+    agent_loop(
+        SimpleNamespace(responses=SimpleNamespace(create=create)), "fake", history,
+        lambda item: append_items(path, [item]), lambda *_: None, lambda _: None,
+        cache_key="fixture", jobs=shell_jobs, drain_steer=list, tasks=task_coordinator,
+    )
+    assert [recent_rows(request)[0]["status"] for request in requests] == [
+        "queued", "running", "stopping",
+    ]
+    assert json.loads(requests[1]["input"][-1]["output"])["active_run"]["status"] == "running"
+    assert "近期后台任务：" not in path.read_text()
+    saved = load_history(path, durable=True)
+    assert [item["content"] for item in saved if item.get("role") == "user"] == ["汇总进展"]
+    assert not any(item.get("role") == "assistant" for item in saved)
+
+
 @pytest.mark.parametrize("is_worker", [False, True])
 def test_task_guidance_is_scoped_to_secretary_with_tasks(
     is_worker, task_coordinator, tmp_path, shell_jobs,
@@ -227,6 +357,7 @@ def test_task_guidance_is_scoped_to_secretary_with_tasks(
         tasks=task_coordinator if is_worker else None,
     )
     assert request["tools"] == (list(V1_WORKER_TOOLS) if is_worker else TOOLS)
+    assert "update_task" not in {tool["name"] for tool in request["tools"]}
     assert "新独立目标用 delegate_task" not in request["instructions"]
     assert "#### 例A" not in request["instructions"]
     assert "补不冲突的材料" not in request["instructions"]

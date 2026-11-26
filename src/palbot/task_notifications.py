@@ -11,6 +11,7 @@ from palbot.jobs import SharedShellJobs
 from palbot.task_store import WORKER_LIMIT, StopTarget, TaskStoreError
 from palbot.tasks import V1TaskCoordinator
 from palbot.tool_context import worker_environment
+from palbot.tools import WebFetch, WebSearch
 from palbot.worker_runtime import V1WorkerSupervisor
 
 logger = logging.getLogger(__name__)
@@ -30,12 +31,14 @@ class V1TaskDispatch:
         model: str, api_key: str, base_url: str, environment: Mapping[str, str],
         entrypoint: Sequence[str] = ("-m", "palbot.worker_main"),
         import_path: str | None = None, protected_paths: tuple[Path, ...] = (),
+        search: WebSearch | None = None, fetch: WebFetch | None = None,
     ) -> None:
         self.jobs = jobs
         self.wake_inbox = wake
         self.tasks = tasks
         self._supervisors = tuple(
-            V1WorkerSupervisor(tasks, jobs, wake) for _ in range(WORKER_LIMIT)
+            V1WorkerSupervisor(tasks, jobs, wake, search=search, fetch=fetch)
+            for _ in range(WORKER_LIMIT)
         )
         self._claim: tuple[str, V1WorkerSupervisor] | None = None
         self._schedule_lock = threading.Lock()

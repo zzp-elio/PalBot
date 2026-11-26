@@ -934,20 +934,24 @@ def run_shell(
 
 
 
-def _require_web_search_permission(query: str) -> None:
-    """网络搜索会把查询交给第三方，default 与 manual 都需审批。"""
-    evaluator = ToolPolicyEvaluator(
+def _require_web_permission(
+    tool: str, resource: str, denied: str, worker: ToolContext | None,
+) -> None:
+    """秘书沿用会话审批，Worker 按自身权限评估且不会请求用户授权。"""
+    evaluator = worker.evaluator() if worker is not None else ToolPolicyEvaluator(
         mode=_PERMISSION_MODE,
         workspace=get_workspace(),
         memory=_APPROVAL_MEMORY,
     )
-    verdict = evaluator.evaluate(WEB_SEARCH, query)
-    if verdict != PermissionEffect.ASK:
-        _log_permission(WEB_SEARCH, verdict)
-    if verdict == PermissionEffect.DENY:
-        raise ToolPermissionError("权限拒绝：不允许这次网络搜索")
+    verdict = evaluator.evaluate(tool, resource)
+    if worker is not None or verdict != PermissionEffect.ASK:
+        _log_permission(tool, verdict, mode=evaluator.mode)
+    if verdict == PermissionEffect.DENY or (
+        worker is not None and verdict != PermissionEffect.ALLOW
+    ):
+        raise ToolPermissionError(denied)
     if verdict == PermissionEffect.ASK:
-        _ask_approval(ApprovalRequest(WEB_SEARCH, query))
+        _ask_approval(ApprovalRequest(tool, resource))
 
 
 def _parse_search_query(query: object) -> str:
@@ -1005,6 +1009,7 @@ def web_search(
     *,
     search: WebSearch | None = None,
     control: TurnControl | None = None,
+    worker: ToolContext | None = None,
 ) -> ToolResult:
     """执行一次基础网络搜索，并把来源摘要交给模型。"""
     try:
@@ -1016,7 +1021,7 @@ def web_search(
         return ToolResult(SEARCH_UNCONFIGURED, outcome="unconfigured", error_code="unconfigured")
     if control is not None:
         control.raise_if_cancelled()
-    _require_web_search_permission(normalized)
+    _require_web_permission(WEB_SEARCH, normalized, "权限拒绝：不允许这次网络搜索", worker)
     if control is not None:
         control.raise_if_cancelled()
     begin_tool_execution(logger, tool=WEB_SEARCH)
@@ -1045,22 +1050,6 @@ def web_search(
         )
     return ToolResult(format_search_results(normalized, results), executed=True)
 
-
-
-def _require_web_fetch_permission(url: str) -> None:
-    """读取网页会把链接交给第三方，default 与 manual 都需审批。"""
-    evaluator = ToolPolicyEvaluator(
-        mode=_PERMISSION_MODE,
-        workspace=get_workspace(),
-        memory=_APPROVAL_MEMORY,
-    )
-    verdict = evaluator.evaluate(WEB_FETCH, url)
-    if verdict != PermissionEffect.ASK:
-        _log_permission(WEB_FETCH, verdict)
-    if verdict == PermissionEffect.DENY:
-        raise ToolPermissionError("权限拒绝：不允许这次网页读取")
-    if verdict == PermissionEffect.ASK:
-        _ask_approval(ApprovalRequest(WEB_FETCH, url))
 
 
 def _unwrap_url_text(text: str) -> str:
@@ -1131,6 +1120,7 @@ def web_fetch(
     *,
     fetch: WebFetch | None = None,
     control: TurnControl | None = None,
+    worker: ToolContext | None = None,
 ) -> ToolResult:
     """读取单个公开网页的正文。"""
     try:
@@ -1141,7 +1131,7 @@ def web_fetch(
         return ToolResult(FETCH_UNCONFIGURED, outcome="unconfigured", error_code="unconfigured")
     if control is not None:
         control.raise_if_cancelled()
-    _require_web_fetch_permission(normalized)
+    _require_web_permission(WEB_FETCH, normalized, "权限拒绝：不允许这次网页读取", worker)
     if control is not None:
         control.raise_if_cancelled()
     begin_tool_execution(logger, tool=WEB_FETCH)
@@ -1217,10 +1207,12 @@ def _tool(
 _TASK_ID_DESCRIPTION = "必填。填实际工具返回的长期任务 task_id，班次 run_id 不能代用。"
 _TASK_INSTRUCTION_RECEIPT = (
     "回执的 task_id、sub_id、run_id、message_id 分别是长期任务、固定 Worker、"
-    "指令归属班次和指令的 ID。status 是回执时点的班次状态。"
+    "指令归属班次和指令的 ID。status 是工具返回前读取的班次状态。"
+    "queued 表示受理排队，running 才表示已开工。"
+    "若先看到 queued，之后可从 Inbox 的 run_started 得知开工，无需轮询。"
     "task_dir 是任务材料目录，workspace_path 是实际工作目录，均为可信绝对路径。"
     "blocked_by_run_id / blocked_by_status 如有值，是阻挡本任务排队班的活动班 ID 和状态。"
-    "如果返回 queue_reason，它可能是 previous_run（等本任务前班）、"
+    "仅排队可能返回 queue_reason，如 previous_run（等本任务前班）、"
     "repository_busy（等同仓任务）或 capacity（席位已满）。null 不代表已开工。"
 )
 _INITIAL_DOCUMENT_RECEIPT = (
@@ -1284,6 +1276,23 @@ V1_TASK_TOOLS = (
         },
     ),
     _tool(
+        "update_task",
+        "纠正已有后台任务的短名称或长期目标说明。只改提供的 title 和 description，"
+        "列表和查询立即可见，回执给出当前 task_id、title 和 description。"
+        "不会通知 Worker 或改动目录、班次。至少提供一个非空字段。",
+        {"task_id": _TASK_ID_DESCRIPTION},
+        optional={
+            "title": {
+                "type": "string",
+                "description": "可选。填非空的新名称，原样保存。省略时保留原值。",
+            },
+            "description": {
+                "type": "string",
+                "description": "可选。填非空的新长期目标或范围，原样保存。省略时保留原值。",
+            },
+        },
+    ),
+    _tool(
         "send_worker_message",
         "获准追加、纠正或续做原任务时使用。此调用授权原 Worker 执行，只记下的事项留在会话。"
         "指令归接收仍开放的 starting / running 班，否则复用或建立排队后继。"
@@ -1324,6 +1333,8 @@ V1_TASK_TOOLS = (
         "history_path 是本任务的可信 Worker 会话路径。history_available 为 false 时会话当前不可用。"
         "需要补充证据时把该路径交给 read_file，查询本身不会读取会话正文。"
         "pending_instruction_count 是待处理指令数。live_progress 是可用的当前现场，"
+        "其 recent_exchange 可含秘书指令、Worker 正文、工具开始/结果和公开推理摘要"
+        "（source=reasoning_summary），不含隐藏推理和加密内容。条目经脱敏和截断，总计最多 4 KiB。"
         "progress_document 只预览任务目录的 PROGRESS.md。缺文档仍可查询班次，现场是快照。",
         {"task_id": _TASK_ID_DESCRIPTION},
         optional={
@@ -1429,18 +1440,18 @@ TOOLS = [
     _tool(
         SEND_USER_MESSAGE,
         (
-            "在当前与用户的这一回合中，把一段完整说明立刻显示给用户，及时的回复用户可以提升用户体验。用来降低等待时的不确定感："
-            "较长任务开始时用一两句话说明接下来要做什么；或在已有实证的阶段结果、计划变化、"
-            "需要用户决定的阻碍、以及接下来会明显等待时，告知真实情况。\n\n"
-            "只传入要让用户看见的正文。不要选择或填写入口、聊天对象。短任务或马上就能给出最终答复时不必调用。"
+            "在当前与用户的这一回合中，把一段完整说明立刻显示给用户，及时的回复用户可以提升用户体验。"
+            "用户需要回复，但你还要查询或调用工具时，"
+            "先回一两句具体说明已收到什么、下一步查什么，再继续办事。"
+            "例如「收到，我先查这三个后台任务的班次和结果，再告诉你各自的进度。」"
+            "遇到已核实的阶段结果、计划变化、阻碍或明显等待，也可说明实际情况。\n\n"
+            "只传 text，不指定入口或聊天对象。没有可用入口时返回未送达。"
+            "短任务或马上就能给出最终答复时不必调用。"
             "不要在每个工具前后都播报，不要发送空泛的「正在处理」「马上好了」，"
             "不要编造百分比、剩余时间、已完成或尚未发生的工作，不要写出思维过程或敏感细节，"
             "也不要把用户已经看过的内容再发一遍。\n\n"
             "本工具不会结束任务。最终结论仍用普通回复交付，且不要重复已经用本工具说过的话。"
-            "同一段说明只调用一次。\n\n"
-            "适合：先说明将检查测试和依赖，再开始跑测试。\n"
-            "不适合：每执行一次 read_file 都说「正在读取文件」；"
-            "在已经能给出最终答复时再发一句「我查完了」。"
+            "同一段说明只调用一次。历史只保留工具调用和结果。"
         ),
         {"text": "要立即显示给用户的完整说明，使用简洁的中文，必要的英文术语保留，不能为空。"},
     ),
@@ -1507,7 +1518,7 @@ V1_SECRETARY_TOOLS = [
     _read_file_tool(public_history=True) if tool["name"] == "read_file" else tool
     for tool in TOOLS
 ] + list(V1_TASK_TOOLS)
-WORKER_TOOL_NAMES = WORKER_FILE_TOOLS | frozenset(("run_shell", *JOB_TOOLS))
+WORKER_TOOL_NAMES = WORKER_FILE_TOOLS | frozenset(("run_shell", *JOB_TOOLS, WEB_SEARCH, WEB_FETCH))
 V1_WORKER_TOOLS = tuple(tool for tool in TOOLS if tool["name"] in WORKER_TOOL_NAMES)
 
 
@@ -1515,6 +1526,7 @@ def execute_worker_tool(
     name: str, arguments: dict[str, Any], *, worker: ToolContext, call_id: str,
     hooks: WorkerToolHooks, jobs: ShellJobs, control: TurnControl | None,
     session_path: Path | None, sandbox_read_paths: tuple[str, ...],
+    search: WebSearch | None = None, fetch: WebFetch | None = None,
 ) -> Any:
     """在可信身份内验证模型参数，再复用现有工具实现。"""
     # 这些关键字只供程序注入，禁止通过模型调用伪造。
@@ -1522,6 +1534,19 @@ def execute_worker_tool(
         raise ToolPermissionError("权限拒绝：当前 Worker 无权使用该工具")
     if hooks.shell_rpc is not None and name in ("run_shell", *JOB_TOOLS):
         return hooks.shell_rpc(name, arguments, call_id)
+
+    if name == WEB_SEARCH:
+        if not {"query"} <= arguments.keys() <= {"query", "max_results"}:
+            raise ValueError("搜索失败：需要 query 参数，只可附加 max_results。")
+        if hooks.web_rpc is not None:
+            return hooks.web_rpc(name, arguments, call_id)
+        return web_search(**arguments, search=search, control=control, worker=worker)
+    if name == WEB_FETCH:
+        if arguments.keys() != {"url"}:
+            raise ValueError("读取失败：只接受 url 参数。")
+        if hooks.web_rpc is not None:
+            return hooks.web_rpc(name, arguments, call_id)
+        return web_fetch(**arguments, fetch=fetch, control=control, worker=worker)
 
     if name in JOB_TOOLS:
         if name == "job_list" and not arguments:

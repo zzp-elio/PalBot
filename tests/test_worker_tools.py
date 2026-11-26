@@ -5,6 +5,7 @@ from openai.types.responses import ResponseFunctionToolCall
 
 from palbot.agent import agent_loop, run_tool
 from palbot.tool_context import ToolContext
+from palbot.tools import TOOLS, V1_TASK_TOOL_NAMES
 from tests.test_runtime import reply, turn
 
 
@@ -28,6 +29,7 @@ def test_worker_model_tools_and_execution_use_same_role_boundary(tmp_path, shell
         call("send_user_file", "file", path="report.txt"),
         call("delegate_task", "delegate", title="别人的事", goal="禁止派工"),
         call("get_task", "get", task_id="other"),
+        call("update_task", "update", task_id="other", title="禁止改名"),
         call("report_to_secretary", "forged", kind="note", text="hi", task_id="other"),
     ]
 
@@ -35,12 +37,17 @@ def test_worker_model_tools_and_execution_use_same_role_boundary(tmp_path, shell
         requests.append(kwargs)
         names = {tool["name"] for tool in kwargs["tools"]}
         assert names == {"read_file", "write_file", "edit_file", "run_shell", "job_list",
-                         "job_output", "job_kill"}
+                         "job_output", "job_kill", "web_search", "web_fetch"}
+        assert names.isdisjoint(V1_TASK_TOOL_NAMES)
+        for name in ("web_search", "web_fetch"):
+            worker_tool = next(tool for tool in kwargs["tools"] if tool["name"] == name)
+            assert worker_tool is next(tool for tool in TOOLS if tool["name"] == name)
+        assert "需要公开网页资料时可用 web_search 或 web_fetch" in kwargs["instructions"]
         if len(requests) == 1:
             return turn(*forbidden)
         results = [item for item in kwargs["input"] if item["type"] == "function_call_output"]
         assert [item["call_id"] for item in results] == [
-            "send", "file", "delegate", "get", "forged",
+            "send", "file", "delegate", "get", "update", "forged",
         ]
         assert all("权限拒绝" in item["output"] for item in results)
         return turn(reply("已记录"))
@@ -52,6 +59,37 @@ def test_worker_model_tools_and_execution_use_same_role_boundary(tmp_path, shell
     )
     assert result == "已记录"
     assert "未知工具" in run_tool(call("report_to_secretary"), jobs=shell_jobs)
+
+
+def test_web_tools_respect_worker_policy_without_using_secretary_approval(
+    tmp_path, shell_jobs, monkeypatch,
+):
+    from palbot import tools
+
+    monkeypatch.setattr(tools, "_PERMISSION_MODE", "default")
+    asked = []
+    searched = []
+    monkeypatch.setattr(
+        tools, "_APPROVAL_HANDLER", lambda request: asked.append(request) or "reject",
+    )
+
+    def search(query, count):
+        searched.append((query, count))
+        return []
+
+    worker = worker_for(tmp_path)
+    assert worker.permission_mode == "turbo" and not worker.sandbox_terminal
+    assert "未找到" in run_tool(call("web_search", query="公开资料"), worker=worker,
+                                jobs=shell_jobs, search=search)
+    assert searched == [("公开资料", tools.DEFAULT_SEARCH_RESULTS)] and not asked
+    assert "权限拒绝" in run_tool(
+        call("web_search", query="公开资料"), jobs=shell_jobs, search=search,
+        worker=worker_for(tmp_path, permission_mode="manual"),
+    )
+    assert not asked
+    assert "权限" in run_tool(call("web_search", query="公开资料"), jobs=shell_jobs, search=search)
+    assert len(asked) == 1 and tools.get_permission_mode() == "default"
+    assert searched == [("公开资料", tools.DEFAULT_SEARCH_RESULTS)]
 
 
 def test_worker_file_tools_reject_paths_outside_task_and_readonly_sources(tmp_path, shell_jobs):

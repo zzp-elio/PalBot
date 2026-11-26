@@ -6,6 +6,7 @@
 
 ## 当前焦点
 
+- [task-092](docs/tasks/task-092.md)–[task-096](docs/tasks/task-096.md) `done`，已通过 Mika 独立审查：秘书可改标题和说明，班次进入 running 走 Inbox 开工通知，派工/续做回执重读真实状态，Worker 可用网页工具，秘书请求刷新最近五条近况及先接待指引，get_task 现场纳入公开推理摘要；v10→11 迁移已验。整批隔离回归 521 通过、0 失败、0 跳过，ruff、任务及 diff 检查通过。仅本地提交不推送；真实模型、渠道、网页和部署未验。
 - [task-091](docs/tasks/task-091.md) `done`，已通过MIK-18 Mika独立审查：task_md独立首卡/message启动prompt、新环境三正文必需/已有目录禁填、可信initial_documents与完整few-shot实际装配已核；独立169项回归及2条审查反例合计171过/0失败/0跳，ruff/任务/链接/diff与提交树另检。仅本地正常提交不push；真实NLU/Telegram/用户终端/长期在线和部署未验，不开新卡或启动后续执行者。
 
 - [task-090](docs/tasks/task-090.md) `done`，已通过Mika独立审查：可信本Task公开会话只读有界兜底、软进度和三层主管说明已接通；相关隔离353过/0失败/0跳，另2条审查反例通过，ruff/任务/提交树与diff检查通过。088–090既定实现与离线验收完成，仅本地正常提交不push；真实NLU/TG/用户终端/实例与部署未验，不新增卡或自动操作。
@@ -135,6 +136,11 @@
 - [task-080](docs/tasks/task-080.md) | done | TUI辅助历史查看且保留原交互
 - [task-082](docs/tasks/task-082.md) | done | 可选常驻部署模板与显式配置路径
 - [task-084](docs/tasks/task-084.md) | done | V1五表与统一Inbox接入秘书循环
+- [task-092](docs/tasks/task-092.md) | done | 秘书可修改后台任务标题和说明
+- [task-093](docs/tasks/task-093.md) | done | 班次真正开工通知与派工回执真实状态
+- [task-094](docs/tasks/task-094.md) | done | Worker 打开网页搜索与抓取
+- [task-095](docs/tasks/task-095.md) | done | 秘书请求近况一览与中途先接待用户
+- [task-096](docs/tasks/task-096.md) | done | get_task 现场进度纳入公开推理摘要
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）

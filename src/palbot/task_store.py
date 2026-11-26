@@ -11,7 +11,14 @@ from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
-from palbot.task_schema import ACTIVE_JOB_STATES, ACTIVE_RUN_STATES, V1_SCHEMA, V1_SCHEMA_VERSION
+from palbot.task_schema import (
+    ACTIVE_JOB_STATES,
+    ACTIVE_RUN_STATES,
+    V1_SCHEMA,
+    V1_SCHEMA_V10,
+    V1_SCHEMA_VERSION,
+    V11_MESSAGE_SCHEMA,
+)
 from palbot.worker_documents import INITIAL_DOCUMENTS, create_task_directory
 
 WORKER_LIMIT = 5
@@ -170,18 +177,52 @@ class V1TaskStore:
         with self._write_lock:
             self._closed = True
 
+    def _check_schema(self, db: sqlite3.Connection, schema: str) -> None:
+        self._check_integrity(db)
+        expected = {" ".join(stmt.split()) for stmt in schema.split(";") if stmt.strip()}
+        actual = {" ".join(sql.split()) for (sql,) in db.execute(
+            "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name!='sqlite_sequence'",
+        )}
+        if actual != expected or db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise TaskStoreError("V1 任务账本结构或外键不一致，已拒绝写入")
+
+    def _migrate_v10(self, db: sqlite3.Connection) -> None:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            # 另一连接可能已先完成迁移，外层仍会校验新结构。
+            if db.execute("PRAGMA user_version").fetchone()[0] != 10:
+                return
+            self._check_schema(db, V1_SCHEMA_V10)
+            sequence = db.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name='agent_messages'",
+            ).fetchone()
+            db.execute("ALTER TABLE agent_messages RENAME TO agent_messages_v10")
+            db.execute(V11_MESSAGE_SCHEMA[0])
+            db.execute("INSERT INTO agent_messages SELECT * FROM agent_messages_v10")
+            db.execute("DROP TABLE agent_messages_v10")
+            for statement in V11_MESSAGE_SCHEMA[1:]:
+                db.execute(statement)
+            if sequence is not None:
+                # 即使历史消息曾删除，也不能重新发放用过的 message_id。
+                changed = db.execute(
+                    "UPDATE sqlite_sequence SET seq=max(seq,?) WHERE name='agent_messages'",
+                    (sequence[0],),
+                ).rowcount
+                if not changed:
+                    db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES ('agent_messages',?)",
+                               (sequence[0],))
+            self._check_schema(db, V1_SCHEMA)
+            db.execute(f"PRAGMA user_version={V1_SCHEMA_VERSION}")
+
     def _open_schema(self, db: sqlite3.Connection, *, existing: bool) -> None:
         version = db.execute("PRAGMA user_version").fetchone()[0]
+        if existing and version == 10:
+            self._migrate_v10(db)
+            version = db.execute("PRAGMA user_version").fetchone()[0]
         if (existing and version != V1_SCHEMA_VERSION) or (not existing and version != 0):
             raise TaskStoreError(f"不支持的 V1 任务账本版本：{version}")
         if existing:
-            self._check_integrity(db)
-            expected = {" ".join(stmt.split()) for stmt in V1_SCHEMA.split(";") if stmt.strip()}
-            actual = {" ".join(sql.split()) for (sql,) in db.execute(
-                "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name!='sqlite_sequence'",
-            )}
-            if actual != expected or db.execute("PRAGMA foreign_key_check").fetchone() is not None:
-                raise TaskStoreError("V1 任务账本结构或外键不一致，已拒绝写入")
+            self._check_schema(db, V1_SCHEMA)
         if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
             raise TaskStoreError("任务账本无法启用 WAL")
         if not existing:
@@ -368,6 +409,40 @@ class V1TaskStore:
             self._instruction(db, self._task(db, task_id), run_id, key, message, meta)
             return self._delegate_receipt(db, self._previous_call(db, key))
 
+    def update_task(
+        self, task_id: str, *, operation_id: str, title: str | None = None,
+        description: str | None = None,
+    ) -> dict:
+        """更新任务元数据，操作回执与修改同时提交。"""
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise TaskStoreError("task_id 必须是非空文字")
+        changes = {field: value for field, value in (
+            ("title", title), ("description", description),
+        ) if value is not None}
+        for field, value in changes.items():
+            if not isinstance(value, str):
+                raise TaskStoreError(f"{field} 必须是字符串")
+        if not changes or any(not value.strip() for value in changes.values()):
+            raise TaskStoreError("请提供非空 title 和/或 description。本次未修改任何任务。")
+        key = self._call_key(operation_id)
+        source = {"operation": "update_task"}
+        with self._write() as db:
+            self._task(db, task_id)
+            previous = self._previous_call(db, key)
+            if previous is None:
+                db.execute(
+                    "UPDATE tasks SET title=coalesce(?,title),description=coalesce(?,description)"
+                    " WHERE task_id=?", (title, description, task_id),
+                )
+            # 复用已有消息去重比较，但已处理控制记录不会进入任何 Inbox。
+            _insert_agent_message(
+                db, dedupe_key=key, sender_id="secretary", recipient_id="secretary",
+                kind="control", content=changes, task_id=task_id, source_meta=source,
+                state="handled",
+            )
+            task = self._task(db, task_id)
+            return {field: task[field] for field in ("task_id", "title", "description")}
+
     def send_worker_message(self, task_id: str, message: str, *, operation_id: str) -> dict:
         """与关闭接收边界使用同一个写事务，消息只归当前班或唯一后继。"""
         key = self._call_key(operation_id)
@@ -437,11 +512,22 @@ class V1TaskStore:
         if type(pid) is not int or pid <= 0 or not nonce:
             raise TaskStoreError("缺少可信 Worker 身份")
         with self._write() as db:
-            return db.execute(
+            run = db.execute(
                 "UPDATE task_runs SET status='running',worker_pid=?,started_at=CURRENT_TIMESTAMP"
                 " WHERE run_id=? AND status='starting' AND worker_nonce=?"
-                " AND (worker_pid IS NULL OR worker_pid=?)", (pid, run_id, nonce, pid),
-            ).rowcount == 1
+                " AND (worker_pid IS NULL OR worker_pid=?) RETURNING task_id",
+                (pid, run_id, nonce, pid),
+            ).fetchone()
+            if run is None:
+                return False
+            task = self._task(db, run["task_id"])
+            _insert_agent_message(
+                db, dedupe_key=f"run:{run_id}:started", sender_id=f"worker:{task['sub_id']}",
+                recipient_id="secretary", kind="run_started", task_id=task["task_id"],
+                run_id=run_id,
+                content={"text": f"任务「{task['title']}」的班次已开工。", "run_status": "running"},
+            )
+            return True
 
     @staticmethod
     def _has_live_jobs(db: sqlite3.Connection, run_id: str) -> bool:
@@ -643,15 +729,19 @@ class V1TaskStore:
                 "SELECT count(*) FROM agent_messages WHERE task_id=?"
                 " AND kind='instruction' AND state='pending'", (task_id,),
             ).fetchone()[0]
-            last_finished = db.execute(
-                "SELECT * FROM task_runs WHERE task_id=? AND finished_at IS NOT NULL"
-                " ORDER BY finished_at DESC,rowid DESC LIMIT 1", (task_id,),
-            ).fetchone()
+            last_finished = self._last_finished(db, task_id)
             return {**dict(task), **self._task_runs(db, task_id),
                     "workspace_path": _workspace_path(task),
                     "initial_documents": initial_documents,
                     "pending_instruction_count": pending,
                     "last_finished_run": dict(last_finished) if last_finished else None}
+
+    @staticmethod
+    def _last_finished(db: sqlite3.Connection, task_id: str) -> sqlite3.Row | None:
+        return db.execute(
+            "SELECT * FROM task_runs WHERE task_id=? AND finished_at IS NOT NULL"
+            " ORDER BY finished_at DESC,rowid DESC LIMIT 1", (task_id,),
+        ).fetchone()
 
     def _task_runs(self, db: sqlite3.Connection, task_id: str) -> dict:
         active = self._active(db, task_id)
@@ -684,3 +774,33 @@ class V1TaskStore:
                 "tasks": tasks,
                 "next_offset": offset + _PAGE_SIZE if len(rows) > _PAGE_SIZE else None,
             }
+
+    def recent_tasks(self) -> list[dict[str, str]]:
+        """按实际活动取五条任务近况，仅用于秘书请求。"""
+        with self._database() as db, db:
+            db.execute("BEGIN")
+            rows = db.execute("""
+                SELECT t.task_id,t.title,t.description FROM tasks t
+                ORDER BY max(t.created_at,
+                    coalesce((SELECT max(max(created_at,coalesce(started_at,''),
+                                             coalesce(finished_at,'')))
+                              FROM task_runs WHERE task_id=t.task_id),''),
+                    coalesce((SELECT max(created_at) FROM agent_messages
+                              WHERE task_id=t.task_id),'')
+                ) DESC,t.rowid DESC LIMIT 5
+            """).fetchall()
+            recent = []
+            for row in rows:
+                task_id = row["task_id"]
+                runs = self._task_runs(db, task_id)
+                current = (runs["active_run"] or runs["queued_run"]
+                           or self._last_finished(db, task_id) or runs["latest_run"])
+                description = " ".join(row["description"].split())
+                if len(description) > 80:
+                    description = description[:80] + "…"
+                recent.append({
+                    "task_id": task_id, "title": row["title"],
+                    "status": current["status"] if current is not None else "尚无班次",
+                    "description": description,
+                })
+            return recent

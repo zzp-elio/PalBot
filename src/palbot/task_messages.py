@@ -47,9 +47,9 @@ class AgentMessage:
             origin = f"{self.kind} | 来源 {self.sender_id}"
             if self.task_id is not None:
                 origin += f" | 任务 {self.task_id}"
-            if self.kind in ("run_result", "job_result") and self.run_id is not None:
+            if self.kind in ("run_started", "run_result", "job_result") and self.run_id is not None:
                 origin += f" | 班次 {self.run_id}"
-            if self.kind == "run_result":
+            if self.kind in ("run_started", "run_result"):
                 origin += f" | 状态 {self.content['run_status']}"
             if self.kind == "job_result":
                 origin += f" | 作业 {self.content['job_id']}"

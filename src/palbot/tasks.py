@@ -68,16 +68,27 @@ class V1TaskCoordinator:
             agents_md=agents_md, progress_md=progress_md, task_md=task_md,
         )
         if self.dispatch is None:
-            return {**result, "scheduler_ready": False, "acknowledgement": NOT_SCHEDULED}
-        self.dispatch.wake.set()
-        return {**result, "scheduler_ready": True,
-                "queue_reason": self._queue_reason(result["run_id"])}
+            result.update(scheduler_ready=False, acknowledgement=NOT_SCHEDULED)
+        else:
+            self.dispatch.wake.set()
+            result["scheduler_ready"] = True
+        return self._refresh_receipt(result)
 
     def send_worker_message(self, task_id: str, message: str, *, operation_id: str) -> dict:
         result = self.store.send_worker_message(task_id, message, operation_id=operation_id)
         if self.dispatch is not None:
             self.dispatch.notify_input(result["run_id"])
-            result["queue_reason"] = self._queue_reason(result["run_id"])
+        return self._refresh_receipt(result)
+
+    def _refresh_receipt(self, result: dict) -> dict:
+        run_id = result["run_id"]
+        if self.dispatch is not None and result["status"] == "queued":
+            # queue_reason 自行核对队列状态；计算期间调度器仍可能推进班次。
+            result["queue_reason"] = self._queue_reason(run_id)
+        result["status"] = self.store.get_run(run_id)["status"]
+        if result["status"] != "queued":
+            result.pop("queue_reason", None)
+            result.update(blocked_by_run_id=None, blocked_by_status=None)
         return result
 
     def _queue_reason(self, run_id: str) -> str | None:
@@ -176,6 +187,11 @@ class V1TaskCoordinator:
             return self.delegate_task(**args, operation_id=operation_id, workspace=workspace)
         if name == "send_worker_message":
             return self.send_worker_message(**args, operation_id=operation_id)
+        if name == "update_task":
+            for field in ("title", "description"):
+                if field in args and not isinstance(args[field], str):
+                    raise TaskStoreError(f"{field} 必须是字符串，也可省略")
+            return self.store.update_task(**args, operation_id=operation_id)
         if name != "stop_task_run":
             raise TaskStoreError("未知任务工具")
         target = stop_targets.get(operation_id) if stop_targets is not None else None

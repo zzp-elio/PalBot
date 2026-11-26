@@ -174,6 +174,7 @@ class Runtime:
             coordinator, jobs, self.wake_inbox, model=self.model, api_key=api_key,
             base_url=base_url, environment=environment, entrypoint=entrypoint,
             import_path=import_path, protected_paths=protected,
+            search=self.search, fetch=self.fetch,
         )
         self.v1_tasks = coordinator
         return coordinator

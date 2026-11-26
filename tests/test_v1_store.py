@@ -10,6 +10,7 @@ import pytest
 from palbot import task_store
 from palbot.agent import run_tool
 from palbot.task_messages import AgentInbox
+from palbot.task_schema import V1_SCHEMA_V10
 from palbot.task_store import TaskStoreError, V1TaskStore
 from palbot.tasks import V1TaskCoordinator
 from tests.test_task_scheduler import git
@@ -52,8 +53,81 @@ def start(store, receipt, nonce="nonce"):
     assert store.mark_run_started(receipt["run_id"], nonce=nonce, pid=100)
 
 
+@pytest.mark.parametrize("status", ["queued", "starting", "running", "failed"])
+def test_update_task_is_immediately_visible_without_delivering_an_instruction(store, status):
+    record = delegate(store)
+    task_id, run_id = record["task_id"], record["run_id"]
+    if status == "starting":
+        store.claim_next_run(generation="test", nonce="start")
+    if status in ("running", "failed"):
+        start(store, record)
+    if status == "failed":
+        store.settle_run(run_id, "failed", stop_confirmed=True, error_summary="fixture")
+    tasks = V1TaskCoordinator(store)
+    tasks.dispatch = SimpleNamespace(wake=Event())
+    secretary = AgentInbox(store)
+    worker = AgentInbox(store, f"worker:{record['sub_id']}", run_id=run_id)
+    def inbox_and_run():
+        with store._database() as db:
+            instructions = db.execute(
+                "SELECT * FROM agent_messages WHERE kind='instruction' AND task_id=?", (task_id,),
+            ).fetchall()
+        return secretary.pending(), [dict(row) for row in instructions], store.get_run(run_id)
+
+    before = inbox_and_run()
+    pending_worker = worker.pending() if status == "running" else None
+    assert before[2]["status"] == status
+
+    def update(key, **fields):
+        return json.loads(invoke(tasks, "update_task", operation_id=key, task_id=task_id, **fields))
+
+    assert update("rename", title="  新名\r\n") == {
+        "task_id": task_id, "title": "  新名\r\n", "description": "长期范围",
+    }
+    assert tasks.list_tasks("新名")["tasks"][0]["title"] == "  新名\r\n"
+    assert not tasks.list_tasks("调研")["tasks"]
+    assert update("scope", description="  新范围\r\n")["title"] == "  新名\r\n"
+    assert tasks.list_tasks("新范围")["tasks"][0]["task_id"] == task_id
+    final = update("both", title="最终标题", description="最终说明")
+    assert update("rename", title="  新名\r\n") == final
+    assert "同一消息标识已用于不同参数" in invoke(
+        tasks, "update_task", operation_id="rename", task_id=task_id, title="冲突",
+    )
+    current = store.get_task(task_id)
+    assert {key: current[key] for key in final} == final
+    assert current["workspace_path"] == record["workspace_path"]
+    assert inbox_and_run() == before
+    if status == "running":
+        assert worker.pending() == pending_worker
+    assert not tasks.dispatch.wake.is_set()
+    with store._database() as db:
+        assert [(row["kind"], row["state"]) for row in db.execute(
+            "SELECT kind,state FROM agent_messages WHERE kind='control'",
+        )] == [("control", "handled")] * 3
+
+
+@pytest.mark.parametrize("changes, error", [
+    ({}, "本次未修改任何任务"), ({"title": ""}, "本次未修改任何任务"),
+    ({"title": "可用", "description": " \r\n"}, "本次未修改任何任务"),
+    ({"title": None}, "title 必须是字符串"), ({"description": 1}, "description 必须是字符串"),
+    ({"task_id": " "}, "task_id 必须是非空文字"), ({"task_id": 2}, "task_id 必须是非空文字"),
+    ({"task_id": "absent", "title": "可用"}, "找不到该任务"),
+    ({"title": "可用", "repo_path": "/example"}, "repo_path"),
+])
+def test_bad_update_preserves_all_existing_rows(store, changes, error):
+    record = delegate(store)
+    task_id = record["task_id"]
+    before = store.get_task(task_id)
+    tasks = V1TaskCoordinator(store)
+    tasks.dispatch = SimpleNamespace(wake=Event())
+    assert error in invoke(tasks, "update_task", **({"task_id": task_id} | changes))
+    assert store.get_task(task_id) == before and counts(store) == (1, 1, 1)
+    assert not tasks.dispatch.wake.is_set()
+
+
 def test_new_schema_is_exact_and_reopens(store):
     with store._database() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
         rows = db.execute(
             "SELECT type,name FROM sqlite_schema WHERE type IN ('table','view')"
             " AND name NOT LIKE 'sqlite_%'",
@@ -69,6 +143,137 @@ def test_new_schema_is_exact_and_reopens(store):
         assert counts(reopened) == (1, 1, 1)
     finally:
         reopened.close()
+
+
+def test_v10_migration_keeps_all_message_fields_and_unused_sequence_ids(tmp_path):
+    path = tmp_path / "v10.sqlite"
+    with sqlite3.connect(path) as db:
+        db.executescript(V1_SCHEMA_V10)
+        db.execute("PRAGMA user_version=10")
+        db.execute(
+            "INSERT INTO tasks(task_id,sub_id,title,description,task_dir) VALUES(?,?,?,?,?)",
+            ("task", "sub", "旧任务", "旧说明", str(tmp_path / "old")),
+        )
+        db.execute("INSERT INTO task_runs(run_id,task_id,status) VALUES('run','task','queued')")
+        db.execute(
+            "INSERT INTO agent_messages(message_id,dedupe_key,sender_id,recipient_id,kind,content,"
+            "source_meta,task_id,run_id,state,created_at,history_written_time_at,error_summary)"
+            " VALUES(7,'old','secretary','worker:sub','instruction',?,?,'task','run','handled',"
+            " '2026-11-01','2026-11-02','保留备注')",
+            ('{"text":"原文"}', '{"operation":"delegate"}'),
+        )
+        db.execute(
+            "INSERT INTO agent_messages(dedupe_key,sender_id,recipient_id,kind,content,state)"
+            " VALUES('inbox','user','secretary','user_input',?,'pending')", ('{"text":"旧输入"}',),
+        )
+        db.execute("UPDATE sqlite_sequence SET seq=42 WHERE name='agent_messages'")
+        old = db.execute("SELECT * FROM agent_messages ORDER BY message_id").fetchall()
+    store = V1TaskStore(path, tmp_path / "tasks")
+    try:
+        with store._database() as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 11
+            assert [tuple(row) for row in db.execute(
+                "SELECT * FROM agent_messages ORDER BY message_id",
+            )] == old
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        claimed = store.claim_next_run(generation="fixture", nonce="migration")
+        assert claimed["run"]["run_id"] == "run"
+        assert store.mark_run_started("run", nonce="migration", pid=100)
+        started = AgentInbox(store).pending()[-1]
+        assert started.kind == "run_started" and started.message_id == 43
+        with store._write() as db:
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                db.execute(
+                    "INSERT INTO agent_messages"
+                    " (dedupe_key,sender_id,recipient_id,kind,content,state)"
+                    " VALUES('bad','worker:sub','secretary','run_started','{}','pending')",
+                )
+    finally:
+        store.close()
+    reopened = V1TaskStore(path, tmp_path / "tasks")
+    reopened.close()
+
+
+def test_corrupt_v10_structure_is_rejected_before_migration(tmp_path):
+    path = tmp_path / "v10-bad.sqlite"
+    with sqlite3.connect(path) as db:
+        db.executescript(V1_SCHEMA_V10)
+        db.execute("DROP INDEX messages_by_run")
+        db.execute("PRAGMA user_version=10")
+    original = path.read_bytes()
+    with pytest.raises(TaskStoreError, match="结构"):
+        V1TaskStore(path, tmp_path / "tasks")
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("terminal, enter_running", [
+    ("failed", False), ("stopped", False), ("failed", True), ("stopped", True), ("completed", True),
+])
+def test_run_started_only_on_running_and_separate_from_terminal(
+    store, tmp_path, terminal, enter_running,
+):
+    receipt = delegate(store)
+    run_id, task_id = receipt["run_id"], receipt["task_id"]
+    store.claim_next_run(generation="fixture", nonce="hello")
+    inbox = AgentInbox(store)
+    assert store.get_run(run_id)["status"] == "starting" and not inbox.pending()
+    if enter_running:
+        assert store.mark_run_started(run_id, nonce="hello", pid=100)
+        assert not store.mark_run_started(run_id, nonce="hello", pid=100)
+        [event] = inbox.pending()
+        assert (event.kind, event.dedupe_key, event.task_id, event.run_id, event.sender_id) == (
+            "run_started", f"run:{run_id}:started", task_id, run_id, f"worker:{receipt['sub_id']}",
+        )
+        assert event.content == {"text": "任务「调研」的班次已开工。", "run_status": "running"}
+        item = event.history_item()
+        assert item["input_source"] != "user" and "<task-notification>" in item["content"]
+        assert run_id in item["content"] and "状态 running" in item["content"]
+    if terminal == "stopped":
+        assert store.request_stop(task_id)["status"] == "stopping"
+        assert not store.mark_run_started(run_id, nonce="hello", pid=100)
+    if terminal == "completed":
+        worker = AgentInbox(store, f"worker:{receipt['sub_id']}", run_id=run_id)
+        [instruction] = worker.pending()
+        worker.write_history(tmp_path / "worker.jsonl", instruction)
+        worker.claim([instruction.message_id])
+        assert store.begin_finishing(run_id, "完成")
+    error = None if terminal == "completed" else "夹具结算"
+    result = store.settle_run(run_id, terminal, stop_confirmed=True, error_summary=error)
+    assert store.settle_run(run_id, terminal, stop_confirmed=True, error_summary=error) == result
+    events = inbox.pending()
+    assert [event.kind for event in events] == (["run_started"] if enter_running else []) + [
+        "run_result",
+    ]
+    assert events[-1].dedupe_key == f"run:{run_id}:terminal"
+
+
+@pytest.mark.parametrize("return_state", ["queued", "starting", "running"])
+def test_tool_receipts_refresh_status_after_schedule_race(store, tmp_path, return_state):
+    tasks = V1TaskCoordinator(store)
+    arguments = dict(title="开工", description="目标", message="先做", repo_path=str(tmp_path))
+
+    def queue_reason(run_id):
+        if store.get_run(run_id)["status"] == "queued" and return_state != "queued":
+            store.claim_next_run(generation="fixture", nonce="race")
+            if return_state == "running":
+                assert store.mark_run_started(run_id, nonce="race", pid=100)
+        # 模拟更早采集的队列原因，即使诊断先过时，回执状态仍要如实。
+        return "capacity"
+
+    tasks.dispatch = SimpleNamespace(
+        wake=Event(), queue_reason=queue_reason, notify_input=lambda _: None,
+    )
+    result = json.loads(invoke(tasks, "delegate_task", **arguments))
+    assert result["status"] == return_state
+    assert ("queue_reason" in result) == (return_state == "queued")
+    assert json.loads(invoke(tasks, "delegate_task", **arguments)) == result
+    if return_state == "running":
+        sent = json.loads(invoke(
+            tasks, "send_worker_message", operation_id="send", task_id=result["task_id"],
+            message="补充要求",
+        ))
+        assert sent["run_id"] == result["run_id"] and sent["status"] == "running"
+        assert "queue_reason" not in sent
 
 
 def test_wrong_schema_is_rejected_without_overwrite(tmp_path):
@@ -424,7 +629,8 @@ def test_new_instruction_and_final_boundary_pick_the_correct_run(store, tmp_path
         store.settle_run(run_id, "completed", stop_confirmed=False)
     result_id = store.settle_run(run_id, "completed", stop_confirmed=True)
     assert store.settle_run(run_id, "completed", stop_confirmed=True) == result_id
-    [result] = AgentInbox(store).pending()
+    started, result = AgentInbox(store).pending()
+    assert started.kind == "run_started" and started.run_id == run_id
     assert result.message_id == result_id
     assert result.run_id == run_id
     assert result.content == {"text": "最终正文", "run_status": "completed"}

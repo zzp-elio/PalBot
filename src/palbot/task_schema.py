@@ -1,11 +1,12 @@
 """V1 五表的 SQLite 结构与状态约束。"""
 
-V1_SCHEMA_VERSION = 10
+V1_SCHEMA_VERSION = 11
 ACTIVE_RUN_STATES = "'starting','running','finishing','stopping','unconfirmed'"
 TERMINAL_RUN_STATES = "'completed','failed','stopped'"
 ACTIVE_JOB_STATES = "'starting','running','stopping','unconfirmed'"
 
-V1_SCHEMA = f"""
+# 旧结构独立冻结，避免后续状态枚举变化影响此版本的迁移校验。
+V1_SCHEMA_V10 = """
 CREATE TABLE tasks (
     task_id TEXT PRIMARY KEY NOT NULL,
     sub_id TEXT NOT NULL UNIQUE,
@@ -21,7 +22,8 @@ CREATE TABLE task_runs (
     run_id TEXT PRIMARY KEY NOT NULL,
     task_id TEXT NOT NULL REFERENCES tasks(task_id),
     status TEXT NOT NULL CHECK (
-        status IN ('queued',{ACTIVE_RUN_STATES},{TERMINAL_RUN_STATES})
+        status IN ('queued','starting','running','finishing','stopping','unconfirmed',\
+'completed','failed','stopped')
     ),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     started_at TEXT,
@@ -32,14 +34,14 @@ CREATE TABLE task_runs (
     worker_nonce TEXT,
     generation TEXT,
     worker_stop_confirmed INTEGER NOT NULL DEFAULT 1 CHECK (worker_stop_confirmed IN (0,1)),
-    CHECK ((finished_at IS NOT NULL) = (status IN ({TERMINAL_RUN_STATES}))),
-    CHECK (worker_stop_confirmed = (status IN ('queued',{TERMINAL_RUN_STATES}))),
+    CHECK ((finished_at IS NOT NULL) = (status IN ('completed','failed','stopped'))),
+    CHECK (worker_stop_confirmed = (status IN ('queued','completed','failed','stopped'))),
     CHECK (status != 'queued' OR (started_at IS NULL AND worker_pid IS NULL
         AND worker_nonce IS NULL AND generation IS NULL)),
     CHECK (status NOT IN ('finishing','completed') OR final_response IS NOT NULL)
 );
 CREATE UNIQUE INDEX one_claimed_run_per_task ON task_runs(task_id)
-    WHERE status IN ({ACTIVE_RUN_STATES});
+    WHERE status IN ('starting','running','finishing','stopping','unconfirmed');
 CREATE UNIQUE INDEX one_queued_run_per_task ON task_runs(task_id) WHERE status = 'queued';
 CREATE INDEX runs_by_task ON task_runs(task_id, created_at, run_id);
 CREATE INDEX queued_runs ON task_runs(created_at, run_id) WHERE status = 'queued';
@@ -75,7 +77,8 @@ CREATE TABLE shell_jobs (
     run_id TEXT REFERENCES task_runs(run_id),
     command TEXT NOT NULL,
     cwd TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ({ACTIVE_JOB_STATES},{TERMINAL_RUN_STATES})),
+    status TEXT NOT NULL CHECK (status IN ('starting','running','stopping','unconfirmed',\
+'completed','failed','stopped')),
     background INTEGER NOT NULL CHECK (background IN (0,1)),
     pid INTEGER CHECK (pid > 0),
     pgid INTEGER CHECK (pgid > 0),
@@ -87,7 +90,7 @@ CREATE TABLE shell_jobs (
     exit_code INTEGER,
     error_summary TEXT,
     CHECK ((run_id IS NULL) = (owner_agent_id = 'secretary')),
-    CHECK ((finished_at IS NOT NULL) = (status IN ({TERMINAL_RUN_STATES})))
+    CHECK ((finished_at IS NOT NULL) = (status IN ('completed','failed','stopped')))
 );
 CREATE INDEX jobs_by_owner ON shell_jobs(owner_agent_id, background, status);
 CREATE INDEX jobs_by_run ON shell_jobs(run_id, status);
@@ -97,3 +100,15 @@ CREATE TABLE telegram_cursors (
     last_update_at TEXT
 );
 """
+
+V1_SCHEMA = V1_SCHEMA_V10.replace(
+    "'user_input','instruction','run_result','job_result','control'",
+    "'user_input','instruction','run_result','job_result','control','run_started'",
+).replace("kind NOT IN ('instruction','run_result')",
+          "kind NOT IN ('instruction','run_result','run_started')")
+
+# 迁移仅重建这一张表，使用和新库完全相同的表及索引定义。
+V11_MESSAGE_SCHEMA = tuple(
+    statement.strip() for statement in V1_SCHEMA.split(";")
+    if statement.lstrip().startswith(("CREATE TABLE agent_messages (", "CREATE INDEX messages_"))
+)

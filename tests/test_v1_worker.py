@@ -10,10 +10,11 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from openai.types.responses import ResponseFunctionToolCall
+from openai.types.responses import ResponseFunctionToolCall, ResponseReasoningItem
 
 from palbot import tools
 from palbot.agent import run_tool
@@ -50,6 +51,39 @@ def call(name, **arguments):
     )
 
 
+def model_input_without_started(request):
+    # 用于保持原场景的假用户对话；开工领取由独立的真实接线测试验证。
+    inputs = request["input"]
+    filtered = [item for item in inputs if not (
+        isinstance(item.get("content"), str)
+        and item["content"].startswith("<task-notification>\nrun_started |")
+    )]
+    if inputs and len(filtered) != len(inputs) and (
+        not filtered or filtered[-1].get("role") == "assistant"
+    ):
+        return []
+    return filtered
+
+
+def public_reasoning_turn():
+    deltas = ("private-delta-one", "private-delta-only", "private-delta-empty")
+    for index, hidden in enumerate(deltas):
+        yield SimpleNamespace(
+            type="response.reasoning_text.delta", output_index=index, delta=hidden,
+        )
+    items = [
+        ResponseReasoningItem(
+            id="summary", type="reasoning", encrypted_content="fixture-opaque-cipher",
+            summary=[{"type": "summary_text", "text": "公开摘要先核对资料 fake-local-test"}],
+        ),
+        ResponseReasoningItem(id="hidden-only", type="reasoning", summary=[]),
+        ResponseReasoningItem(id="empty", type="reasoning",
+                              summary=[{"type": "summary_text", "text": "  \n "}]),
+        call("read_file", path="summary-fixture.txt"),
+    ]
+    yield from turn(*items)
+
+
 class WorkerModel:
     def __init__(self, fixture: Path, run_id: str):
         self.fixture = fixture
@@ -76,6 +110,27 @@ class WorkerModel:
         assert location["agents_path"] == str(workspace / "AGENTS.md")
         data = json.loads((self.fixture / "scenario.json").read_text())
         mode = data["mode"]
+        if mode == "reasoning":
+            if self.round == 1:
+                assert "公开推理摘要，视作有界进度线索" not in request["instructions"]
+                return public_reasoning_turn()
+            if self.round == 2:
+                return turn(reply("工人可见正文"), call("read_file", path="summary-fixture.txt"))
+            (self.fixture / "reasoning.ready").touch()
+            wait_for((self.fixture / "reasoning.release").exists, timeout=12)
+            return turn(reply("已完成现场验证"))
+        if mode == "web":
+            if self.round == 1:
+                assert {"web_search", "web_fetch"} <= {tool["name"] for tool in request["tools"]}
+                return turn(
+                    call("web_search", query="公开主题", max_results=2),
+                    call("web_fetch", url="https://example.org/source"),
+                    call("web_fetch", url="http://127.0.0.1/info"),
+                    call("web_fetch", url="https://person:secret@example.org/source"),
+                )
+            assert "替身公开来源" in content and "替身网页正文" in content
+            assert "不能读取本机或内网地址" in content and "不支持带有登录凭证" in content
+            return turn(reply("已读取两项公开信息"))
         if mode == "supervisor_material":
             return self.material_work(request, task_dir, workspace)
         if mode in ("without_documents", "existing_workspace", "legacy_workspace"):
@@ -232,7 +287,7 @@ def fixture_entrypoint(fixture):
 
 
 @contextmanager
-def runtime_for(folder, mode, client=None, *, history_root=None):
+def runtime_for(folder, mode, client=None, *, history_root=None, search=None, fetch=None):
     folder = folder.resolve()
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "scenario.json").write_text(json.dumps({"mode": mode}))
@@ -248,9 +303,15 @@ def runtime_for(folder, mode, client=None, *, history_root=None):
             self.responses = self
 
         def create(self, **request):
-            return turn(reply("秘书已处理" if "run_result" in str(request["input"]) else "在线"))
+            inputs = model_input_without_started(request)
+            if not inputs:
+                return turn()
+            return turn(reply("秘书已处理" if "run_result" in str(inputs[-1]) else "在线"))
 
-    runtime = Runtime(client or ReplyModel(), "fake", path, history, agent_inbox=AgentInbox(store))
+    runtime = Runtime(
+        client or ReplyModel(), "fake", path, history, agent_inbox=AgentInbox(store),
+        search=search, fetch=fetch,
+    )
     entrypoint = (
         "-c", "from tests.test_v1_worker import fixture_entrypoint; "
         f"fixture_entrypoint({str(folder)!r})",
@@ -286,6 +347,117 @@ def run_status(store, run_id, status):
     return run if run["status"] == status else None
 
 
+def test_running_wakes_secretary_and_enters_its_actual_request(tmp_path, monkeypatch):
+    notices = []
+    wakes = []
+    original_wake = Runtime.wake_inbox
+
+    def observe(runtime):
+        for item in runtime.agent_inbox.pending():
+            if item.kind == "run_started":
+                status = runtime.agent_inbox.store.get_run(item.run_id)["status"]
+                wakes.append((item.run_id, status))
+        original_wake(runtime)
+
+    monkeypatch.setattr(Runtime, "wake_inbox", observe)
+
+    def create(**request):
+        notices.extend(item["content"] for item in request["input"]
+                       if isinstance(item.get("content"), str)
+                       and item["content"].startswith("<task-notification>\nrun_started |"))
+        return turn()
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    with runtime_for(tmp_path, "capacity", client) as (store, tasks, _runtime, _replies, _view):
+        receipt = delegate(tasks, tmp_path)
+        run_id = receipt["run_id"]
+        try:
+            wait_for(lambda: notices)
+            assert (run_id, "running") in wakes
+            assert receipt["task_id"] in notices[0] and run_id in notices[0]
+            assert "状态 running" in notices[0] and "已开工" in notices[0]
+        finally:
+            (tmp_path / f"{run_id}.release").touch()
+        assert wait_for(lambda: run_status(store, run_id, "completed"))
+
+
+def test_real_worker_web_tools_reuse_runtime_network_doubles(tmp_path, monkeypatch):
+    monkeypatch.setattr(tools, "_PERMISSION_MODE", "default")
+    calls = []
+    approvals = []
+
+    def search(query, count):
+        calls.append(("search", query, count))
+        return [{"title": "替身公开来源", "url": "https://example.org/source", "content": "摘要"}]
+
+    def fetch(url):
+        calls.append(("fetch", url))
+        return {"url": url, "content": "替身网页正文"}
+
+    with runtime_for(tmp_path, "web", search=search, fetch=fetch) as (
+        store, tasks, _runtime, replies, _view,
+    ):
+        monkeypatch.setattr(
+            tools, "_APPROVAL_HANDLER", lambda req: approvals.append(req) or "reject",
+        )
+        receipt = delegate(tasks, tmp_path)
+        result = wait_for(lambda: run_status(store, receipt["run_id"], "completed"))
+        assert result["final_response"] == "已读取两项公开信息"
+        assert replies.get(timeout=8) == "秘书已处理"
+        assert calls == [("search", "公开主题", 2), ("fetch", "https://example.org/source")]
+        assert approvals == [] and tools.get_permission_mode() == "default"
+
+
+def test_public_reasoning_reaches_get_task_without_hidden_deltas_or_ciphertext(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(tools, "_WORKSPACE", tmp_path)
+    monkeypatch.setattr(tools, "_PERMISSION_MODE", "default")
+    marker = tmp_path / "reasoning.release"
+    with runtime_for(tmp_path, "reasoning") as (store, tasks, _runtime, _replies, _view):
+        # 在 Worker 开始前准备可预测的长工具结果与合成凭证。
+        (tmp_path / "summary-fixture.txt").write_text("工具结果 fake-local-test\n" + "长" * 400)
+        receipt = tasks.delegate_task(
+            "公开摘要", "核对现场", "按材料开始", str(tmp_path), workspace=tmp_path,
+            operation_id="reasoning",
+        )
+        try:
+            wait_for((tmp_path / "reasoning.ready").exists)
+            detail = json.loads(run_tool(call(
+                "get_task", task_id=receipt["task_id"], include_recent=True,
+            ), jobs=None, tasks=tasks))
+            scene = detail["live_progress"]
+            assert detail["active_run"]["run_id"] == receipt["run_id"]
+            assert scene["rounds"] == 3
+            entries = scene["recent_exchange"]
+            summaries = [entry for entry in entries if entry["source"] == "reasoning_summary"]
+            assert len(summaries) == 1
+            assert summaries[0]["round"] == 1 and "公开摘要先核对资料" in summaries[0]["text"]
+            for source, fragment in (
+                ("instruction", "按材料开始"), ("assistant", "工人可见正文"),
+                ("tool_start", "read_file"), ("tool_result", "工具结果"),
+            ):
+                assert any(row["source"] == source and fragment in row["text"] for row in entries)
+            tool_results = [row["text"] for row in entries if row["source"] == "tool_result"]
+            assert all(len(text.encode()) <= 512 and text.endswith("…") for text in tool_results)
+            live = json.dumps(scene, ensure_ascii=False)
+            for marker_text in ("fake-local-test", "fixture-opaque-cipher", "private-delta-"):
+                assert marker_text not in live
+            assert len(json.dumps(entries, ensure_ascii=False).encode()) <= 4096
+
+            path = Path(detail["history_path"])
+            before = path.read_bytes()
+            assert b"fixture-opaque-cipher" in before
+            public = run_tool(call("read_file", path=str(path)), jobs=None, tasks=tasks)
+            assert "工具结果" in public and "工人可见正文" in public
+            assert "公开摘要先核对资料" not in public
+            assert "fixture-opaque-cipher" not in public and "private-delta-" not in public
+            assert path.read_bytes() == before
+        finally:
+            marker.touch()
+        assert wait_for(lambda: run_status(store, receipt["run_id"], "completed"))
+
+
 def test_real_worker_and_shared_shell_return_to_secretary(tmp_path, monkeypatch):
     monkeypatch.setattr(tools, "_WORKSPACE", tmp_path)
     calls = []
@@ -293,29 +465,37 @@ def test_real_worker_and_shared_shell_return_to_secretary(tmp_path, monkeypatch)
     class Secretary:
         def __init__(self):
             self.responses = self
+            self.receipt = None
 
         def create(self, **request):
             calls.append(request)
-            if len(calls) == 1:
+            inputs = model_input_without_started(request)
+            if not inputs:
+                return turn()
+            last = inputs[-1]
+            if self.receipt is None and last.get("type") != "function_call_output":
                 return turn(call(
                     "delegate_task", title="跟进", description="长期范围",
                     message=_START_MESSAGE, repo_path="  \t",
                     agents_md=_INITIAL_DOCS["AGENTS.md"], progress_md=_INITIAL_DOCS["PROGRESS.md"],
                     task_md=_INITIAL_DOCS["docs/tasks/task-001.md"],
                 ))
-            last = request["input"][-1]
+            if self.receipt is None:
+                self.receipt = json.loads(last["output"])
+                return turn(reply("已登记"))
             if "run_result" in str(last):
-                task = json.loads(calls[1]["input"][-1]["output"])
+                task = self.receipt
                 assert task["task_id"] in str(last) and "Worker 自然结论" in str(last)
                 if task["run_id"] in str(last):
                     artifact = Path(task["workspace_path"]) / "WORKER_RESULT.txt"
                     return turn(call("read_file", path=str(artifact)))
-            if len(calls) == 4:
+            if last.get("type") == "function_call_output":
                 assert last["output"] == "已按首卡完成核对\n"
                 return turn(reply("秘书已处理"))
             return turn(reply("已登记"))
 
-    with runtime_for(tmp_path, "prepared_shell", Secretary()) as (
+    secretary = Secretary()
+    with runtime_for(tmp_path, "prepared_shell", secretary) as (
         store, tasks, runtime, replies, view,
     ):
         runtime.submit("请派工", view)
@@ -332,8 +512,8 @@ def test_real_worker_and_shared_shell_return_to_secretary(tmp_path, monkeypatch)
             "delegate_task", "send_worker_message", "list_tasks", "get_task", "stop_task_run",
         }
         assert "control_task" not in {tool["name"] for tool in calls[0]["tools"]}
-        receipt = json.loads(calls[1]["input"][-1]["output"])
-        assert receipt["status"] == "queued"
+        receipt = secretary.receipt
+        assert receipt["status"] in {"queued", "starting", "running", "finishing", "completed"}
         assert receipt["workspace_path"] == receipt["task_dir"]
         assert Path(receipt["task_dir"]) == tmp_path / "tasks" / task["task_id"]
         for field, name in (("agents_path", "AGENTS.md"), ("progress_path", "PROGRESS.md"),
@@ -368,15 +548,18 @@ def test_secretary_checks_and_repairs_original_task_with_real_worker(tmp_path, m
             self.step = 0
 
         def create(self, **request):
+            inputs = model_input_without_started(request)
+            if not inputs:
+                return turn()
             self.step += 1
-            last = request["input"][-1]
+            last = inputs[-1]
             if self.step == 1:
                 return turn(call("delegate_task", title="核对材料", description="整理两份材料",
                                  message="先做草稿", agents_md="缺材料就向秘书求助",
                                  progress_md="第二份材料待补", task_md="按两份材料整理摘要"))
             if self.step == 2:
                 self.first = json.loads(last["output"])
-                assert self.first["status"] == "queued"
+                assert self.first["status"] in {"queued", "starting", "running"}
                 return turn(reply("已受理"))
             if self.step == 3:
                 assert "run_result" in str(last) and "缺第二份材料" in str(last)
@@ -391,7 +574,7 @@ def test_secretary_checks_and_repairs_original_task_with_real_worker(tmp_path, m
                 return turn(call("read_file", path=self.history_path),
                             call("read_file", path=str(self.task_dir / "draft.txt")))
             if self.step == 5:
-                evidence = request["input"][-2]["output"]
+                evidence = inputs[-2]["output"]
                 assert "公开会话尾段" in evidence and "草稿已写，缺第二份材料" in evidence
                 assert "工具调用" in evidence and "工具结果" in evidence
                 assert last["output"] == "第一班草稿"
@@ -410,10 +593,10 @@ def test_secretary_checks_and_repairs_original_task_with_real_worker(tmp_path, m
                                  message=f"读 {self.material} 后完成摘要。"))
             if self.step == 9:
                 self.next = json.loads(next(
-                    item["output"] for item in reversed(request["input"])
+                    item["output"] for item in reversed(inputs)
                     if item.get("type") == "function_call_output"
                 ))
-                assert self.next["status"] == "queued"
+                assert self.next["status"] in {"queued", "starting", "running"}
                 for field in ("task_id", "sub_id", "task_dir", "workspace_path"):
                     assert self.next[field] == self.first[field]
                 return turn(reply("已补材料并受理续做"))
@@ -422,7 +605,7 @@ def test_secretary_checks_and_repairs_original_task_with_real_worker(tmp_path, m
                 return turn(call("read_file", path=self.history_path),
                             call("read_file", path=str(self.task_dir / "summary.txt")))
             assert self.step == 11 and last["output"] == "续班产物"
-            evidence = request["input"][-2]["output"]
+            evidence = inputs[-2]["output"]
             assert "草稿已写，缺第二份材料" in evidence and "已使用补充材料" in evidence
             return turn(reply("已核对摘要"))
 

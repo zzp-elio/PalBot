@@ -25,7 +25,15 @@ from palbot.tool_context import (
     WorkerToolHooks,
     worker_environment,
 )
-from palbot.tools import JOB_TOOLS, _shell_secret_values, execute_worker_tool
+from palbot.tools import (
+    JOB_TOOLS,
+    WEB_FETCH,
+    WEB_SEARCH,
+    WebFetch,
+    WebSearch,
+    _shell_secret_values,
+    execute_worker_tool,
+)
 from palbot.turn_control import TurnControl
 from palbot.worker_progress import WorkerProgress, clip_utf8, job_tail, preview
 from palbot.worker_protocol import VERSION, receive, send
@@ -56,6 +64,7 @@ class V1WorkerSupervisor:
     def __init__(
         self, tasks: V1TaskCoordinator, jobs: SharedShellJobs, wake: Callable[[], None], *,
         root: Path | None = None,
+        search: WebSearch | None = None, fetch: WebFetch | None = None,
     ) -> None:
         self.store = tasks.store
         self.lock = Lock()
@@ -70,6 +79,8 @@ class V1WorkerSupervisor:
         )
         self.jobs = jobs
         self.wake = wake
+        self.search = search
+        self.fetch = fetch
         self._scene = WorkerProgress()
         self._permit_lock = jobs.permit_lock
         self._tool_control = TurnControl()
@@ -249,6 +260,7 @@ class V1WorkerSupervisor:
                         run_id, nonce=nonce, pid=process.pid,
                     ):
                         return
+                    self.wake()
                     send(parent, {**identity, "kind": "permit", "model": model,
                                   "context": json.loads(json.dumps(asdict(worker), default=str)),
                                   "session": str(session)})
@@ -358,7 +370,9 @@ class V1WorkerSupervisor:
             # 文件写入在 Worker 本地执行，发出许可前再次核对班次。
             return None
         if kind == "shell_tool":
-            return self._shell_tool(worker, request)
+            return self._remote_tool(worker, request, ("run_shell", *JOB_TOOLS))
+        if kind == "web_tool":
+            return self._remote_tool(worker, request, (WEB_SEARCH, WEB_FETCH))
         if kind == "final":
             if inbox.pending(limit=1):
                 return {"action": "input"}
@@ -383,6 +397,10 @@ class V1WorkerSupervisor:
             self._scene.activity("visible_output")
         elif kind == "visible_text":
             self._scene.add_exchange("assistant", preview(request["text"], self._scene.secrets))
+        elif kind == "reasoning_summary":
+            text = preview(request["text"], self._scene.secrets)
+            if text.strip():
+                self._scene.add_exchange("reasoning_summary", text)
         elif kind == "tool_observed":
             text = preview(request["text"], self._scene.secrets)
             self._scene.update(last_result={"outcome": request["outcome"], "text": text})
@@ -391,15 +409,16 @@ class V1WorkerSupervisor:
             raise TaskStoreError("不支持的 Worker 请求")
         return None
 
-    def _shell_tool(self, worker: ToolContext, request: dict) -> dict:
+    def _remote_tool(self, worker: ToolContext, request: dict, allowed: tuple[str, ...]) -> dict:
         tool, arguments = request["tool"], request["arguments"]
-        if tool not in ("run_shell", *JOB_TOOLS):
-            raise TaskStoreError("作业请求工具无效")
+        if tool not in allowed:
+            raise TaskStoreError("Worker 请求工具无效")
         try:
             value = execute_worker_tool(
                 tool, arguments, worker=worker, call_id=request["call_id"], jobs=self.jobs,
                 hooks=WorkerToolHooks(), control=self._tool_control,
                 session_path=None, sandbox_read_paths=(),
+                search=self.search, fetch=self.fetch,
             )
         except (JobUnavailable, PermissionError, ValueError) as exc:
             value = ToolResult(preview(str(exc), self._scene.secrets), outcome="denied")

@@ -141,3 +141,4 @@ class ToolContext:
 class WorkerToolHooks:
     shell_rpc: Callable[[str, dict[str, Any], str], Any] | None = None
     write_permit: Callable[[], None] | None = None
+    web_rpc: Callable[[str, dict[str, Any], str], Any] | None = None

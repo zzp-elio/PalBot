@@ -18,7 +18,7 @@ from tests.test_runtime import reply, turn, until
 from tests.test_telegram import attach_fake_bot
 from tests.test_telegram_durable_inbox import incoming
 from tests.test_v1_entrypoints import install_worker_fixture, messages
-from tests.test_v1_worker import call, run_status
+from tests.test_v1_worker import call, model_input_without_started, run_status
 
 
 class Secretary:
@@ -29,11 +29,14 @@ class Secretary:
 
     def create(self, **request):
         self.requests.append(request)
-        last = request["input"][-1]
+        inputs = model_input_without_started(request)
+        if not inputs:
+            return turn()
+        last = inputs[-1]
         if last.get("type") == "function_call_output":
             result = json.loads(last["output"])
+            message = "已交给原 Worker" if self.task_id else "已登记调研"
             self.task_id = result["task_id"]
-            message = "已登记调研" if len(self.requests) == 2 else "已交给原 Worker"
             return turn(reply(message))
         text = str(last["content"])
         if "请派工" in text:

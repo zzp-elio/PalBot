@@ -70,6 +70,11 @@ def worker_result(inbox, tmp_path):
     [message] = worker.pending()
     worker.write_history(tmp_path / "worker.jsonl", message)
     worker.claim([message.message_id])
+    [started] = inbox.pending()
+    assert started.kind == "run_started" and started.run_id == run_id
+    inbox.write_history(tmp_path / "start-notice.jsonl", started)
+    inbox.claim([started.message_id])
+    inbox.finish([started.message_id])
     assert store.begin_finishing(run_id, "Worker 的实际正文")
     return store.settle_run(run_id, "completed", stop_confirmed=True)
 
