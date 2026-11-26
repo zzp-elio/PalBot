@@ -133,3 +133,10 @@ created: 2026-11-26
 - 修复前用 `sh scripts/test_background_workflow.sh tests/test_v1_entrypoints.py::test_telegram_runtime_opens_existing_v11_ledger` 复现 1 失败，错误为「不支持的 V1 任务账本版本：11」。以真实 v13 路径替换模拟 v12 发布版的测试，覆盖 v11 旧消息与序号、两种新 kind、真实入口保留 Telegram 游标、v12 单步及损坏拒绝。模拟第二步校验失败，确认已到达中间 v12，且退出后原 v11 文件逐字节相同。
 - 修复后运行 `sh scripts/test_background_workflow.sh tests/test_v1_store.py tests/test_crons.py tests/test_v1_entrypoints.py tests/test_subagents.py tests/test_v1_inbox.py tests/test_v1_runtime.py tests/test_v1_jobs.py tests/test_v1_worker.py tests/test_v1_workflow.py`，162 通过、0 失败、0 跳过，另有 3 条 PTB 既有弃用提示。ruff、任务一致性和 diff 检查通过。
 - 两轮隔离试验见证的 256 个 PID 和 79 个进程组均无残留。真实账本和运行实例未操作。
+
+### 2026-11-26 定时检查与工具说明返修
+
+- 用户确认采用每秒检查一次，并补清模型可见的 `create_cron` 说明。实际 HEAD `50ea8f09bdad76178e42932ef72366f43992f84f`。
+
+- 检查间隔由 30 秒改为 1 秒。工具说明明确一次性只提交 `at`、循环只提交 `cron`，省略字段不传空串或 null。相对时间先查当前时钟再换算，重试前确认仍在未来。定时到期沿用现有秘书 Inbox 与回合流程。
+- `sh scripts/test_background_workflow.sh tests/test_crons.py tests/test_v1_runtime.py tests/test_task_tool_guidance.py tests/test_tools.py`，52 通过、0 失败、0 跳过。用生产检查间隔与假时钟验证 10 秒后到期进入秘书回合，检查发给假模型的工具说明，以及空串参数仍被拒绝。真实实例与账本未操作。

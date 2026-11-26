@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from palbot.agent import run_tool
-from palbot.crons import SHANGHAI, CronSchedule, CronScheduler
+from palbot.crons import SHANGHAI, TICK_SECONDS, CronSchedule, CronScheduler
 from palbot.runtime import Runtime, TurnView
 from palbot.task_messages import AgentInbox, record_cron_due, record_subagent_result
 from palbot.task_schema import V1_SCHEMA_V12
@@ -42,6 +42,8 @@ def test_cron_rules_and_no_offline_catch_up(tmp_path):
         original = path.read_bytes()
         for args in ({}, {"at": "2026-11-26T08:00Z"}, {"at": "2026-11-26"},
                      {"at": "2026-11-27T08:00", "cron": "* * * * *"},
+                     {"at": "2026-11-27T08:00", "cron": ""},
+                     {"at": "", "cron": "0 9 * * *"},
                      {"cron": "0 0 30 feb *"}, {"cron": "0 0 * * 9"}):
             with pytest.raises(ValueError):
                 scheduler.create("坏规则", **args)
@@ -92,6 +94,13 @@ def test_cron_run_waits_for_normal_turn_and_replies_to_current_view(tmp_path, ch
         assert CRON_TOOL_NAMES <= {tool["name"] for tool in request["tools"]}
         assert "这一短回合回复用户" in request["instructions"]
         if len(requests) == 1:
+            tool = next(tool for tool in request["tools"] if tool["name"] == "create_cron")
+            params = tool["parameters"]
+            assert params["required"] == ["instruction"]
+            assert "空串或 null" in tool["description"]
+            assert "省略 cron" in params["properties"]["at"]["description"]
+            assert "先查询当前时间" in params["properties"]["at"]["description"]
+            assert "省略 at" in params["properties"]["cron"]["description"]
             return turn(call("create_cron", instruction="空闲时整理一次",
                              at="2026-11-26T08:01"))
         if len(requests) == 2:
@@ -171,8 +180,8 @@ def test_v13_migrates_v12_and_preserves_old_messages(tmp_path):
         store.close()
 
 
-def test_idle_runtime_tick_wakes_secretary_without_a_user_turn(tmp_path, monkeypatch):
-    monkeypatch.setattr("palbot.crons.TICK_SECONDS", 0.02)
+def test_idle_runtime_tick_wakes_secretary_without_a_user_turn(tmp_path):
+    assert TICK_SECONDS == 1
     now = START
     replies = queue.Queue()
     calls = []
@@ -188,9 +197,9 @@ def test_idle_runtime_tick_wakes_secretary_without_a_user_turn(tmp_path, monkeyp
     runtime.crons._clock = lambda: now
     try:
         runtime.start(TurnView(reply=replies.put))
-        runtime.crons.create("这是一条空闲提醒", at="2026-11-26T08:01")
+        runtime.crons.create("这是一条空闲提醒", at="2026-11-26T08:00:40+08:00")
         assert calls == [] and replies.empty()
-        now += timedelta(minutes=1)
+        now += timedelta(seconds=10)
         assert replies.get(timeout=6) == "到点了"
         assert len(calls) == 1
     finally:

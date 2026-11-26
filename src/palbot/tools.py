@@ -1553,14 +1553,19 @@ def spawn_subagent(
 CRON_TOOLS = (
     _tool(
         "create_cron",
-        "保存一次提醒或定期检查。到期时秘书另起回合，按指令处理并回复用户。"
-        "仅在 PalBot 运行时触发，停机期间不补跑。回执含 cron_id 和下次预计时间。",
+        "保存一次提醒或定期检查。一次性只传 at 并省略 cron；循环只传 cron 并省略 at。"
+        "省略的字段不要传空串或 null。"
+        "到期时秘书等当前回合结束后另起回合，按 instruction 处理并回复用户。"
+        "仅在 PalBot 运行时触发，停机期间不补跑。按成功回执的 cron_id 和 next_at 确认已创建。",
         {"instruction": "必填非空。写清到期时秘书该做什么或提醒什么。"},
         optional={
             "at": {"type": "string", "description":
-                   "一次性到期，Asia/Shanghai 的 YYYY-MM-DDTHH:MM[:SS]，可带 +08:00。"},
+                   "仅一次性使用。填将来的上海时间 YYYY-MM-DDTHH:MM[:SS]，可带 +08:00。"
+                   "如用户说「10 秒后」，先查询当前时间再加上 10 秒；"
+                   "重试前确认 at 仍在未来。使用 at 时省略 cron。"},
             "cron": {"type": "string", "description":
-                     "循环调度的五字段表达式：分钟 小时 日 月 星期。与 at 二选一。"},
+                     "仅循环使用。填上海时区的五字段表达式（分钟 小时 日 月 星期），"
+                     "如每天 9 点填 0 9 * * *。使用 cron 时省略 at。"},
         },
     ),
     _tool("list_crons", "查看定时规则的 ID、调度、提示摘要、启用状态和下次预计时间。", {}),

@@ -17,7 +17,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-TICK_SECONDS = 30
+TICK_SECONDS = 1
 _MONTH_NAMES = {
     name: i for i, name in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)
 }
