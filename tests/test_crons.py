@@ -4,17 +4,22 @@ import json
 import queue
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from openai import OpenAI
 
-from palbot.agent import run_tool
+from palbot.agent import agent_loop, run_tool
 from palbot.crons import SHANGHAI, TICK_SECONDS, CronSchedule, CronScheduler
 from palbot.runtime import Runtime, TurnView
 from palbot.task_messages import AgentInbox, record_cron_due, record_subagent_result
 from palbot.task_schema import V1_SCHEMA_V12
 from palbot.task_store import V1TaskStore
+from palbot.tasks import V1TaskCoordinator
+from palbot.tool_context import ToolContext
 from palbot.tools import CRON_TOOL_NAMES, SUBAGENT_TOOL_NAMES, WORKER_TOOL_NAMES
 from tests.test_runtime import reply, turn
 from tests.test_v1_worker import call
@@ -79,6 +84,52 @@ def test_cron_rules_and_no_offline_catch_up(tmp_path):
 ])
 def test_five_field_cron_calendar(expression, expected):
     assert CronSchedule.parse(expression).next_after(START).isoformat() == expected
+
+
+@pytest.mark.parametrize("role", ["secretary", "worker", "subagent"])
+def test_optional_tool_fields_disable_strict_in_responses_requests(tmp_path, role):
+    shared_names = {
+        "read_file", "write_file", "edit_file", "run_shell", "job_list", "job_output",
+        "job_kill", "web_search", "web_fetch",
+    }
+    optional_names = {"read_file", "run_shell", "web_search"}
+    if role == "secretary":
+        optional_names.update({
+            "create_cron", "delegate_task", "update_task", "list_tasks", "get_task",
+            "stop_task_run", "send_user_file",
+        })
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        schemas = {tool["name"]: tool for tool in json.loads(request.content)["tools"]}
+        assert {name for name, tool in schemas.items() if "strict" in tool} == optional_names
+        assert all(schemas[name]["strict"] is False for name in optional_names)
+        if role == "secretary":
+            assert schemas["create_cron"]["parameters"]["required"] == ["instruction"]
+        elif role == "worker":
+            assert schemas.keys() == shared_names | {"spawn_subagent"}
+        else:
+            assert schemas.keys() == shared_names
+        return httpx.Response(
+            200, headers={"Content-Type": "text/event-stream"},
+            text='event: response.completed\ndata: {"type":"response.completed"}\n\n',
+        )
+
+    crons = CronScheduler(tmp_path / "crons.json", lambda _: None, clock=lambda: START)
+    store = V1TaskStore(tmp_path / "tasks.sqlite", tmp_path / "tasks")
+    with closing(store), OpenAI(
+        api_key="fixture", base_url="https://offline.invalid/v1",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    ) as client:
+        tasks = V1TaskCoordinator(store) if role == "secretary" else None
+        worker = None if role == "secretary" else ToolContext(
+            "task", "worker", "run", tmp_path.resolve(), role=role,
+        )
+        agent_loop(
+            client, "fixture", [], lambda _: None, lambda *_: None, lambda _: None,
+            jobs=None, cache_key="cron-fixture", drain_steer=list, crons=crons,
+            tasks=tasks, worker=worker,
+        )
 
 
 @pytest.mark.parametrize("channel", ["local", "telegram"])

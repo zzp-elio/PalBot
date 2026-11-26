@@ -6,6 +6,10 @@
 
 ## 当前焦点
 
+- [task-100](docs/tasks/task-100.md) `done`，十个带可选字段的工具统一显式声明 `strict: false`。已通过 Mika 独立审查；隔离回归 239 通过、0 失败、0 跳过，ruff 与 diff 检查通过。仅本地提交不推送；新增九个工具的真实中转行为待实测。
+
+- [task-098](docs/tasks/task-098.md) `done`，仅 `create_cron` 显式发送 `strict: false`。隔离回归 53 通过；用户实测一次性提醒已成功，随后范围扩大见 [task-100](docs/tasks/task-100.md)。
+
 - [task-098](docs/tasks/task-098.md) `done`，每秒检查定时到期，补清 `create_cron` 的字段省略与相对时间说明。已通过 Mika 独立审查；隔离回归 52 通过、0 失败、0 跳过，ruff 与 diff 检查通过。仅本地提交不推送。
 
 - [task-097](docs/tasks/task-097.md)–[task-099](docs/tasks/task-099.md) `done`，已通过 Mika 独立审查：一次性子助手回原父级、上海时区定时规则与秘书短语音；已有 v11 账本打开时依次升至 v12 和 v13。整批隔离回归 593 通过、0 失败、0 跳过，ruff、任务一致性与 diff 检查通过。仅本地提交不推送；真实模型、Telegram 语音气泡、定时触发与部署未验。
@@ -148,6 +152,7 @@
 - [task-097](docs/tasks/task-097.md) | done | 一次性子助手（内存短跑，结果回父级）
 - [task-098](docs/tasks/task-098.md) | done | 秘书定时任务（落盘规则与进程内调度）
 - [task-099](docs/tasks/task-099.md) | done | 秘书文字转语音（Telegram 语音气泡）
+- [task-100](docs/tasks/task-100.md) | done | 带可选字段的工具显式声明 Responses strict
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）

@@ -1194,7 +1194,7 @@ def _tool(
     optional: dict[str, dict[str, str]] | None = None,
 ) -> dict:
     """生成 Responses API 格式的工具描述，必填参数为字符串。"""
-    return {
+    schema = {
         "type": "function",
         "name": name,
         "description": description,
@@ -1207,6 +1207,10 @@ def _tool(
             "required": list(params),
         },
     }
+    if optional:
+        # Responses 可能自动把可选属性收紧为必填，显式保留省略语义。
+        schema["strict"] = False
+    return schema
 
 
 _TASK_ID_DESCRIPTION = "必填。填实际工具返回的长期任务 task_id，班次 run_id 不能代用。"

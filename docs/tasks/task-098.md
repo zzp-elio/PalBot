@@ -140,3 +140,11 @@ created: 2026-11-26
 
 - 检查间隔由 30 秒改为 1 秒。工具说明明确一次性只提交 `at`、循环只提交 `cron`，省略字段不传空串或 null。相对时间先查当前时钟再换算，重试前确认仍在未来。定时到期沿用现有秘书 Inbox 与回合流程。
 - `sh scripts/test_background_workflow.sh tests/test_crons.py tests/test_v1_runtime.py tests/test_task_tool_guidance.py tests/test_tools.py`，52 通过、0 失败、0 跳过。用生产检查间隔与假时钟验证 10 秒后到期进入秘书回合，检查发给假模型的工具说明，以及空串参数仍被拒绝。真实实例与账本未操作。
+
+### 2026-11-26 单工具 strict 对照试验
+
+- 用户同意只对 `create_cron` 加 `strict: false`，验证请求传递，继续要求另一个调度字段省略。实际 HEAD `0feff33716b9df7bfc18df6c14c83e8c0a0614db`。
+
+- OpenAI SDK 配合 HTTP 替身捕获序列化后的 Responses 请求，确认 `tools` 中 `create_cron` 发送 JSON 布尔值 `false`，仅 `instruction` 在必填列表。调度器验证沿用现有代码，空串占位仍报错。
+- `sh scripts/test_background_workflow.sh tests/test_crons.py tests/test_v1_runtime.py tests/test_task_tool_guidance.py tests/test_tools.py`，53 通过、0 失败、0 跳过。覆盖有效省略、拒绝空串和两入口到期流程；ruff、任务一致性与 diff 检查通过。OpenLux 实际是否遵从此选项待实测，真实实例与账本未操作。
+- 测试见证的 25 个 PID 和 10 个进程组均无残留。
