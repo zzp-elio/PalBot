@@ -39,6 +39,8 @@ class Secretary:
         if "请派工" in text:
             return turn(call(
                 "delegate_task", title="调研", description="长期范围", message="先写初稿",
+                agents_md="按已确认范围调研", progress_md="先写草稿，范围待确认",
+                task_md="记录调研依据、写出初稿并交回秘书",
             ))
         if "闲聊" in text:
             return turn(reply("秘书仍在线"))
@@ -145,6 +147,7 @@ def seed_queue_before_restart(path):
                           task_root=fixture / "tasks") as runtime:
             task = runtime.v1_tasks.delegate_task(
                 "待执行", "长期", "开工", operation_id="before-restart", workspace=fixture,
+                agents_md="仅在任务目录工作", progress_md="待执行", task_md="运行并报告结果",
             )
             queued = runtime.v1_tasks.get_task(task["task_id"])["queued_run"]
             assert queued["run_id"] == task["run_id"]

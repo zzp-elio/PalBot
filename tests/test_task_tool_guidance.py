@@ -1,8 +1,16 @@
 """检查真实请求装配中的工具契约和秘书指引。"""
 
-import pytest
+import json
+import posixpath
+import re
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
 
-from palbot.agent import agent_loop
+import pytest
+import yaml
+
+from palbot.agent import agent_loop, run_tool
 from palbot.task_store import V1TaskStore
 from palbot.tasks import V1TaskCoordinator
 from palbot.tool_context import ToolContext
@@ -41,6 +49,7 @@ def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator
                 "repo_path": ("string", "省略时分配新目录"),
                 "agents_md": ("string", "原样写入 AGENTS.md"),
                 "progress_md": ("string", "原样写入 PROGRESS.md"),
+                "task_md": ("string", "原样写入 docs/tasks/task-001.md"),
             },
         ),
         "send_worker_message": ({"task_id": "长期任务", "message": "本轮"}, {}),
@@ -54,7 +63,7 @@ def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator
         "stop_task_run": ({"task_id": "长期任务"}, {"cancel_queued": ("boolean", "默认 true")}),
     }
     assert schemas.keys() == expected.keys()
-    assert sum(len(tool["parameters"]["properties"]) for tool in schemas.values()) == 15
+    assert sum(len(tool["parameters"]["properties"]) for tool in schemas.values()) == 16
     for name, (required, optional) in expected.items():
         schema = schemas[name]["parameters"]
         assert set(schema["required"]) == required.keys()
@@ -75,9 +84,9 @@ def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator
     assert "stopping 是已请求停止" in workflow and "等确认停写才说停完" in workflow
     assert "completed 的正文也可能在求助" in workflow and "结合正文和证据" in workflow
     assert "ID 从实际工具结果取得" in workflow and "用户授权以真实用户输入为准" in workflow
-    assert "初始进度 progress_md 和首卡正文 message" in workflow
+    assert "初始进度 progress_md 和完整首卡 task_md" in workflow
     assert "明确使用已有目录时传 repo_path" in workflow
-    assert "误传时会忽略" in workflow
+    assert "必须省略三个初始化字段，空串也不能传" in workflow
     assert "运行中补不冲突的材料" in workflow and "冲突文件优先让 Worker 改" in workflow
     assert "确认同工作区相关班次停写" in workflow
     assert "用 read_file 或 run_shell" in workflow and "用 write_file 补独立材料" in workflow
@@ -102,17 +111,110 @@ def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator
         assert "工作区" in field
     for name in ("delegate_task", "send_worker_message", "get_task"):
         assert "workspace_path 是实际工作目录" in schemas[name]["description"]
-    assert "原样写入 docs/tasks/task-001.md" in (
+    assert "只用作启动 prompt 和首条指令" in (
         schemas["delegate_task"]["parameters"]["properties"]["message"]["description"]
     )
-    for field in ("agents_md", "progress_md"):
-        assert "指定已有目录时忽略" in (
-            schemas["delegate_task"]["parameters"]["properties"][field]["description"]
-        )
+    for field in ("agents_md", "progress_md", "task_md"):
+        description = schemas["delegate_task"]["parameters"]["properties"][field]["description"]
+        assert "新环境必填非空白" in description and "已有目录必须省略" in description
+    for name in ("delegate_task", "get_task"):
+        assert "initial_documents" in schemas[name]["description"]
     assert "next_offset 为 null" in schemas["list_tasks"]["description"]
     assert "只有排队班时，两种取值都取消该班" in (
         schemas["stop_task_run"]["parameters"]["properties"]["cancel_queued"]["description"]
     )
+
+
+def test_official_delegate_examples_match_the_model_instructions(
+    task_coordinator, shell_jobs, tmp_path,
+):
+    request = request_from(FakeClient([answer("收到")]), shell_jobs, tasks=task_coordinator)
+    parts = re.split(r"^#### (?:例[ABC]|反例D)：", request["instructions"], flags=re.M)
+    _, new, existing, correction, forbidden = parts
+    [new_args], [existing_args], [incomplete_args, corrected_args], [forbidden_args] = [
+        [json.loads(block) for block in re.findall(r"```json\n(.*?)```", part, flags=re.S)]
+        for part in (new, existing, correction, forbidden)
+    ]
+    assert new_args == corrected_args
+    files = {
+        "AGENTS.md": "agents_md", "PROGRESS.md": "progress_md", "docs/tasks/task-001.md": "task_md",
+    }
+    documents = dict(zip(files, re.findall(r"```markdown\n(.*?)```", new, flags=re.S), strict=True))
+    required = {"title", "description", "message"}
+    assert new_args.keys() == required | set(files.values())
+    assert existing_args.keys() == required | {"repo_path"}
+    assert incomplete_args["repo_path"] == incomplete_args["agents_md"] == (
+        incomplete_args["progress_md"]
+    ) == ""
+    assert "task_md" not in incomplete_args
+    assert forbidden_args == (existing_args | {"task_md": ""})
+    assert "省略 task_md" in forbidden
+    expected_links = {
+        "AGENTS.md": {"PROGRESS.md", "docs/tasks/task-001.md"},
+        "PROGRESS.md": {"docs/tasks/task-001.md"},
+        "docs/tasks/task-001.md": {"AGENTS.md", "PROGRESS.md"},
+    }
+    for filename, field in files.items():
+        document = documents[filename]
+        assert new_args[field] == document
+        links = re.findall(r"\[[^\]]+\]\(([^)]+)\)", document)
+        assert links
+        linked_files = {posixpath.normpath(posixpath.join(posixpath.dirname(filename), link))
+                        for link in links}
+        assert linked_files == expected_links[filename]
+
+    agents, progress, card = documents.values()
+    _, metadata, card_body = card.split("---\n", 2)
+    frontmatter = yaml.safe_load(metadata)
+    assert frontmatter.keys() == {"id", "title", "status", "depends_on", "created"}
+    assert frontmatter["id"] == "task-001" and isinstance(frontmatter["title"], str)
+    assert frontmatter["title"].strip() and frontmatter["depends_on"] == []
+    assert type(frontmatter["created"]) is date and frontmatter["status"] == "todo"
+    card_link = f"[{frontmatter['id']}](docs/tasks/{frontmatter['id']}.md)"
+    assert f"当前卡为 {card_link}，状态{frontmatter['status']}" in progress
+    assert f"| {card_link} | {frontmatter['status']} |" in progress
+    assert "尚未开始执行" in progress and "尚未生成" in progress
+    assert "计划产出" in progress and "ARCHIVE_PLAN.md" in progress
+    assert set(re.findall(r"^## (.+)", progress, flags=re.M)) == {
+        "当前焦点", "任务索引", "已知情况与下一步", "阻碍与待确认", "产物与验收记录",
+    }
+    assert "静态工作约定" in agents and "当前进度只记在" in agents
+    assert "每次接手先读本文件，再读PROGRESS.md中的当前任务卡" in agents
+    assert "从todo改为doing" in agents
+    assert (
+        "开始前先读 [AGENTS.md](../../AGENTS.md) 和 [PROGRESS.md](../../PROGRESS.md)" in card_body
+    )
+    assert set(re.findall(r"^## (.+)", card_body, flags=re.M)) == {
+        "为什么做", "参考资料与依据", "如何做", "要创建或修改的文件",
+        "验收标准", "不要做的事", "备注",
+    }
+    checks = re.findall(r"^- \[([ xX])\] .+", card_body, flags=re.M)
+    assert checks and set(checks) == {" "}
+    message = new_args["message"]
+    assert all(path in message for path in files) and message != card
+
+    def dispatch(call_id, args):
+        item = SimpleNamespace(
+            name="delegate_task", call_id=call_id, arguments=json.dumps(args, ensure_ascii=False),
+        )
+        return run_tool(item, jobs=None, tasks=task_coordinator, operation_id=call_id)
+
+    assert "新环境启动材料不完整" in dispatch("new", incomplete_args)
+    receipt = json.loads(dispatch("new", corrected_args))
+    assert receipt["status"] == "queued"
+    for name, text in documents.items():
+        assert (Path(receipt["workspace_path"]) / name).read_bytes() == text.encode()
+    external = str(tmp_path / "chosen")
+    Path(external).mkdir()
+    assert "请省略 task_md" in dispatch("existing", forbidden_args | {"repo_path": external})
+    accepted = json.loads(dispatch("existing", existing_args | {"repo_path": external}))
+    assert accepted["workspace_path"] == external and accepted["initial_documents"] == {}
+    assert not list(Path(external).iterdir())
+    with task_coordinator.store._database() as db:
+        row = db.execute(
+            "SELECT content FROM agent_messages WHERE message_id=?", (receipt["message_id"],),
+        ).fetchone()
+    assert json.loads(row["content"]) == {"text": message}
 
 
 @pytest.mark.parametrize("is_worker", [False, True])
@@ -126,6 +228,7 @@ def test_task_guidance_is_scoped_to_secretary_with_tasks(
     )
     assert request["tools"] == (list(V1_WORKER_TOOLS) if is_worker else TOOLS)
     assert "新独立目标用 delegate_task" not in request["instructions"]
+    assert "#### 例A" not in request["instructions"]
     assert "补不冲突的材料" not in request["instructions"]
     assert "history_path" not in request["instructions"]
     assert all("history_path" not in tool["description"] for tool in request["tools"])

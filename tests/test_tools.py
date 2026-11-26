@@ -636,6 +636,7 @@ def test_secretary_task_material_scope_preserves_approval_and_private_boundaries
         tasks = V1TaskCoordinator(store, protected_paths=(history,))
         task = tasks.delegate_task(
             "整理", "业务文件", "首轮", operation_id="first", workspace=work,
+            agents_md="独立保管业务文件", progress_md="首轮尚未开工", task_md="整理业务材料",
         )
         root = Path(task["task_dir"])
         note = root / "notes.txt"

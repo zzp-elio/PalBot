@@ -6,6 +6,8 @@
 
 ## 当前焦点
 
+- [task-091](docs/tasks/task-091.md) `done`，已通过MIK-18 Mika独立审查：task_md独立首卡/message启动prompt、新环境三正文必需/已有目录禁填、可信initial_documents与完整few-shot实际装配已核；独立169项回归及2条审查反例合计171过/0失败/0跳，ruff/任务/链接/diff与提交树另检。仅本地正常提交不push；真实NLU/Telegram/用户终端/长期在线和部署未验，不开新卡或启动后续执行者。
+
 - [task-090](docs/tasks/task-090.md) `done`，已通过Mika独立审查：可信本Task公开会话只读有界兜底、软进度和三层主管说明已接通；相关隔离353过/0失败/0跳，另2条审查反例通过，ruff/任务/提交树与diff检查通过。088–090既定实现与离线验收完成，仅本地正常提交不push；真实NLU/TG/用户终端/实例与部署未验，不新增卡或自动操作。
 
 - [task-089](docs/tasks/task-089.md) `done`，按[决定041](docs/decisions/041-秘书工作环境需求溯源与精简.md)精简返修已通过Mika独立审查：相关仓库回归308过/0失败/0跳，另2条独立反例通过；首轮2条测试顺序失败已由HEAD最小对照同样复现，详见本卡。send原目录续做、秘书读写/Shell补材料保留；已有目录误传合法正文不拦截。仅本地正常提交不push，090仍为后续规划；真实NLU/渠道/终端未验。
@@ -167,3 +169,4 @@
 - [task-088](docs/tasks/task-088.md) | done | 两类Worker工作环境与无文档硬门禁启动
 - [task-089](docs/tasks/task-089.md) | done | 秘书业务目录检查纠偏与原目录续做（精简返修）
 - [task-090](docs/tasks/task-090.md) | done | 多源进度证据与秘书跨工具主管说明收口
+- [task-091](docs/tasks/task-091.md) | done | 新环境三份启动正文必需与已有目录仅启动prompt

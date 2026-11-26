@@ -30,6 +30,7 @@ _INITIAL_DOCS = {
     "PROGRESS.md": "已知起点，无 Run 行\n",
     "docs/tasks/task-001.md": "原样保留的首轮要求\n",
 }
+_START_MESSAGE = "请读首卡并执行，再报告实际产物"
 
 
 def wait_for(condition, timeout=12):
@@ -92,6 +93,9 @@ class WorkerModel:
             if mode == "prepared_shell":
                 for name, text in _INITIAL_DOCS.items():
                     assert (task_dir / name).read_bytes() == text.encode()
+                assert _START_MESSAGE in content
+                assert _INITIAL_DOCS["docs/tasks/task-001.md"].strip() not in content
+                assert "#### 例A" not in request["instructions"]
                 return turn(call("read_file", path="AGENTS.md"))
             return self.plan(task_dir)
         if mode == "workflow":
@@ -136,14 +140,22 @@ class WorkerModel:
             wait_for(lambda: (self.fixture / f"{self.run_id}.release").exists())
         if mode in ("shell", "prepared_shell"):
             if self.round == 2:
-                return turn(
+                operations = [
                     call("read_file", path=str(self.fixture / "common.txt")),
                     call("read_file", path=str(self.fixture / "v1.sqlite")),
                     call("write_file", path=str(self.fixture / "forbidden"), content="越界"),
-                    call("run_shell", command="printf '真实子进程输出'"),
-                )
+                    call("run_shell", command="pwd; printf '真实子进程输出'"),
+                ]
+                if mode == "prepared_shell":
+                    operations.append(call(
+                        "write_file", path="WORKER_RESULT.txt", content="已按首卡完成核对\n",
+                    ))
+                return turn(*operations)
             assert "真实子进程输出" in content and "普通仓外资料" in content
             assert "权限拒绝" in content
+            if mode == "prepared_shell":
+                assert any(item.get("output") == f"exit_code: 0\n{workspace}\n真实子进程输出"
+                           for item in request["input"])
         text = "已看到中途追加" if "中途追加" in content else "Worker 自然结论"
         return turn(reply(text))
 
@@ -151,8 +163,8 @@ class WorkerModel:
         if self.round == 1:
             if remove_documents:
                 assert "长期交代" in (workspace / "AGENTS.md").read_text()
-                assert "开始任务" in (workspace / "PROGRESS.md").read_text()
-                assert (workspace / "docs/tasks/task-001.md").read_text() == "开始任务"
+                assert "尚未开工" in (workspace / "PROGRESS.md").read_text()
+                assert (workspace / "docs/tasks/task-001.md").read_text() == "记录工作区与产物"
                 (workspace / "PROGRESS.md").unlink()
                 (workspace / "docs/tasks/task-001.md").unlink()
             return turn(
@@ -261,9 +273,11 @@ def runtime_for(folder, mode, client=None, *, history_root=None):
 
 
 def delegate(tasks, folder, operation_id="delegate", repo_path=None):
+    documents = dict(agents_md="长期交代：保留证据", progress_md="尚未开工",
+                     task_md="记录工作区与产物") if repo_path is None else {}
     return tasks.delegate_task(
         operation_id, "长期交代", "开始任务", repo_path, operation_id=operation_id,
-        workspace=folder,
+        workspace=folder, **documents,
     )
 
 
@@ -285,11 +299,21 @@ def test_real_worker_and_shared_shell_return_to_secretary(tmp_path, monkeypatch)
             if len(calls) == 1:
                 return turn(call(
                     "delegate_task", title="跟进", description="长期范围",
-                    message=_INITIAL_DOCS["docs/tasks/task-001.md"],
+                    message=_START_MESSAGE, repo_path="  \t",
                     agents_md=_INITIAL_DOCS["AGENTS.md"], progress_md=_INITIAL_DOCS["PROGRESS.md"],
+                    task_md=_INITIAL_DOCS["docs/tasks/task-001.md"],
                 ))
-            text = "秘书已处理" if "run_result" in str(request["input"]) else "已登记"
-            return turn(reply(text))
+            last = request["input"][-1]
+            if "run_result" in str(last):
+                task = json.loads(calls[1]["input"][-1]["output"])
+                assert task["task_id"] in str(last) and "Worker 自然结论" in str(last)
+                if task["run_id"] in str(last):
+                    artifact = Path(task["workspace_path"]) / "WORKER_RESULT.txt"
+                    return turn(call("read_file", path=str(artifact)))
+            if len(calls) == 4:
+                assert last["output"] == "已按首卡完成核对\n"
+                return turn(reply("秘书已处理"))
+            return turn(reply("已登记"))
 
     with runtime_for(tmp_path, "prepared_shell", Secretary()) as (
         store, tasks, runtime, replies, view,
@@ -312,6 +336,14 @@ def test_real_worker_and_shared_shell_return_to_secretary(tmp_path, monkeypatch)
         assert receipt["status"] == "queued"
         assert receipt["workspace_path"] == receipt["task_dir"]
         assert Path(receipt["task_dir"]) == tmp_path / "tasks" / task["task_id"]
+        for field, name in (("agents_path", "AGENTS.md"), ("progress_path", "PROGRESS.md"),
+                            ("first_task_path", "docs/tasks/task-001.md")):
+            assert Path(receipt["initial_documents"][field]).read_bytes() == (
+                _INITIAL_DOCS[name].encode()
+            )
+        assert (Path(receipt["workspace_path"]) / "WORKER_RESULT.txt").read_bytes() == (
+            "已按首卡完成核对\n".encode()
+        )
         successor = tasks.send_worker_message(task["task_id"], "继续", operation_id="continue")
         assert successor["sub_id"] == task["sub_id"] and successor["run_id"] != run_id
         assert tasks.send_worker_message(
@@ -340,7 +372,8 @@ def test_secretary_checks_and_repairs_original_task_with_real_worker(tmp_path, m
             last = request["input"][-1]
             if self.step == 1:
                 return turn(call("delegate_task", title="核对材料", description="整理两份材料",
-                                 message="先做草稿"))
+                                 message="先做草稿", agents_md="缺材料就向秘书求助",
+                                 progress_md="第二份材料待补", task_md="按两份材料整理摘要"))
             if self.step == 2:
                 self.first = json.loads(last["output"])
                 assert self.first["status"] == "queued"
@@ -558,7 +591,6 @@ def test_work_in_real_workspace_without_document_gate(tmp_path, scenario):
         else:
             receipt = tasks.delegate_task(
                 "delegate", "长期交代", "开始任务", str(external),
-                agents_md="误传的约定", progress_md="误传的进度",
                 operation_id="delegate", workspace=tmp_path,
             )
         task_dir = Path(receipt["task_dir"])
@@ -571,7 +603,15 @@ def test_work_in_real_workspace_without_document_gate(tmp_path, scenario):
         assert (workspace / "relative.txt").read_text() == "相对路径输出"
         assert (workspace / "from-shell.txt").read_text() == "shell-output"
         assert len((tmp_path / f"{run_id}.requests").read_text().splitlines()) == 2
-        progress = tasks.get_task(receipt["task_id"])["progress_document"]
+        detail = tasks.get_task(receipt["task_id"])
+        assert detail["initial_documents"] == receipt["initial_documents"]
+        if external:
+            assert detail["initial_documents"] == {}
+        else:
+            assert detail["initial_documents"]["first_task_path"] == (
+                str(task_dir / "docs/tasks/task-001.md")
+            )
+        progress = detail["progress_document"]
         assert progress["path"] == str(task_dir / "PROGRESS.md") and progress["error"]
         assert not (task_dir / "PROGRESS.md").exists()
         assert not (task_dir / "docs/tasks/task-001.md").exists()
@@ -625,6 +665,7 @@ def test_restart_runs_legacy_null_workspace_without_reinitializing_documents(tmp
     try:
         queued = store.delegate(
             operation_id="legacy", title="旧环境", description="范围", message="继续任务",
+            agents_md="尊重原有文件", progress_md="待恢复", task_md="沿用原工作区",
         )
         folder = Path(queued["task_dir"])
         (folder / "AGENTS.md").write_text("已有规则")
@@ -633,6 +674,10 @@ def test_restart_runs_legacy_null_workspace_without_reinitializing_documents(tmp
         with store._write() as db:
             db.execute("UPDATE tasks SET repo_path=NULL,repo_key=NULL WHERE task_id=?",
                        (queued["task_id"],))
+            db.execute(
+                "UPDATE agent_messages SET source_meta=? WHERE message_id=?",
+                ('{"operation":"delegate","requested_repo_path":null}', queued["message_id"]),
+            )
     finally:
         store.close()
 
@@ -654,6 +699,7 @@ def test_restart_accepts_same_queued_id_and_preserves_unknown_group(tmp_path):
         try:
             interrupted = store.delegate(
                 operation_id="started", title="旧班", description="范围", message="旧指令",
+                agents_md="保留启动边界", progress_md="旧班等待执行", task_md="执行旧任务",
             )
             store.claim_next_run(generation="old", nonce="fixture-unknown")
             assert store.mark_run_started(
@@ -668,6 +714,7 @@ def test_restart_accepts_same_queued_id_and_preserves_unknown_group(tmp_path):
             successor = store.send_worker_message(interrupted["task_id"], "排队", operation_id="q")
             independent = store.delegate(
                 operation_id="new", title="独立任务", description="范围", message="执行",
+                agents_md="与旧任务独立", progress_md="新班等待执行", task_md="执行新任务",
             )
             store.close()
             with runtime_for(root, "capacity") as (store, tasks, _runtime, _replies, _view):

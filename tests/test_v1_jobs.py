@@ -178,6 +178,7 @@ def test_late_job_exit_can_settle_unconfirmed_run_without_reopening_inbox(tmp_pa
     store = V1TaskStore(folder / "v1.sqlite", folder / "tasks")
     receipt = store.delegate(
         operation_id="unconfirmed", title="调研", description="工作范围", message="开始",
+        agents_md="保留作业归属", progress_md="等待执行", task_md="调研并说明作业结果",
     )
     run_id = receipt["run_id"]
     jobs = SharedShellJobs(store, lambda: None)

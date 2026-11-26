@@ -97,6 +97,7 @@ def test_recovery_distinguishes_pending_processing_and_old_tool_history(inbox, t
 def test_inbox_uses_database_content_and_checks_worker_binding(inbox, tmp_path):
     record = inbox.store.delegate(
         operation_id="a", title="标题", description="范围", message="原文",
+        agents_md="保留消息原文", progress_md="待收指令", task_md="核对指令来源",
     )
     worker = AgentInbox(inbox.store, f"worker:{record['sub_id']}", run_id=record["run_id"])
     with pytest.raises(TaskStoreError, match="不能接收"):

@@ -12,7 +12,7 @@ from threading import Lock
 from uuid import uuid4
 
 from palbot.task_schema import ACTIVE_JOB_STATES, ACTIVE_RUN_STATES, V1_SCHEMA, V1_SCHEMA_VERSION
-from palbot.worker_documents import create_task_directory
+from palbot.worker_documents import INITIAL_DOCUMENTS, create_task_directory
 
 WORKER_LIMIT = 5
 _PAGE_SIZE = 20
@@ -56,6 +56,18 @@ def repository_key(path: Path) -> str:
 
 def _workspace_path(task: sqlite3.Row) -> str:
     return task["repo_path"] or task["task_dir"]
+
+
+def _initial_document_locations(task_dir: str, source_meta: str | None) -> dict[str, str]:
+    try:
+        meta = json.loads(source_meta) if source_meta is not None else None
+    except (ValueError, RecursionError):
+        return {}
+    if (not isinstance(meta, dict) or meta.get("operation") != "delegate"
+            or "requested_repo_path" not in meta or meta["requested_repo_path"] is not None):
+        return {}
+    folder = Path(task_dir)
+    return {key: str(folder / relative) for _, key, relative, _ in INITIAL_DOCUMENTS}
 
 
 def _workspace_keys(task: sqlite3.Row) -> set[str]:
@@ -259,6 +271,13 @@ class V1TaskStore:
             "blocked_by_status": blocker["status"] if blocker else None,
         }
 
+    def _delegate_receipt(self, db: sqlite3.Connection, msg: sqlite3.Row) -> dict:
+        receipt = self._call_receipt(db, msg)
+        receipt["initial_documents"] = _initial_document_locations(
+            receipt["task_dir"], msg["source_meta"],
+        )
+        return receipt
+
     @staticmethod
     def _previous_call(db: sqlite3.Connection, key: str) -> sqlite3.Row | None:
         return db.execute(
@@ -267,7 +286,7 @@ class V1TaskStore:
 
     def _delegate_replay(
         self, db: sqlite3.Connection, key: str, title: str, description: str,
-        message: str, meta: dict,
+        message: str | None, meta: dict,
     ) -> dict | None:
         row = self._previous_call(db, key)
         if row is None:
@@ -278,34 +297,54 @@ class V1TaskStore:
         task = self._task(db, row["task_id"])
         if (task["title"], task["description"]) != (title, description):
             raise TaskStoreError("同一操作标识已用于不同参数")
-        return self._call_receipt(db, row)
+        return self._delegate_receipt(db, row)
 
     def delegate(
-        self, *, operation_id: str, title: str, description: str, message: str,
+        self, *, operation_id: str, title: str, description: str, message: str | None = None,
         repo_path: Path | None = None, agents_md: str | None = None, progress_md: str | None = None,
+        task_md: str | None = None,
     ) -> dict:
         """目录准备成功后，在同一事务登记任务、首班及首条指令。"""
         key = self._call_key(operation_id)
-        if any(not isinstance(value, str) or not value.strip()
-               for value in (title, description, message)):
-            raise TaskStoreError("title、description 和 message 必须是非空文字")
+        if any(not isinstance(value, str) or not value.strip() for value in (title, description)):
+            raise TaskStoreError("title 和 description 必须是非空文字")
+        if message is not None and not isinstance(message, str):
+            raise TaskStoreError("message 必须是非空文字")
         requested_repo = os.path.abspath(repo_path) if repo_path is not None else None
+        documents = {}
+        for field, body in (("agents_md", agents_md), ("progress_md", progress_md),
+                            ("task_md", task_md)):
+            if body is not None:
+                if not isinstance(body, str):
+                    raise TaskStoreError(f"{field} 必须是字符串")
+                documents[field] = body
+        if requested_repo is not None and documents:
+            raise TaskStoreError(
+                f"已有目录只需启动 prompt（message），请省略 {'、'.join(documents)} 后重新调用"
+                " delegate_task。本次未创建任务、未新增排队，也未写入用户目录。",
+            )
         meta = {"operation": "delegate", "requested_repo_path": requested_repo}
-        # 已有目录的正文不参与去重，也不传给目录初始化。
-        for field, body in (("agents_md", agents_md), ("progress_md", progress_md)):
-            if body is None:
-                continue
-            if not isinstance(body, str):
-                raise TaskStoreError(f"{field} 必须是字符串")
-            if repo_path is None:
-                meta[field] = body
-        # 重试原调用时即使绑定目录后来移走，也应返回已提交的事实。
+        meta.update(documents)
+        # 先识别已提交的调用。旧记录可原样重放，无需补新字段或恢复目录。
         with self._database() as db, db:
             db.execute("BEGIN")
             if receipt := self._delegate_replay(db, key, title, description, message, meta):
                 return receipt
         canonical = repo_key = None
-        if repo_path is not None:
+        if repo_path is None:
+            missing = [f"{field}（{relative}：{purpose}）"
+                       for field, _, relative, purpose in INITIAL_DOCUMENTS
+                       if not documents.get(field, "").strip()]
+            if message is None or not message.strip():
+                missing.append("message（启动 prompt）")
+            if missing:
+                raise TaskStoreError(
+                    f"新环境启动材料不完整：{'、'.join(missing)}。"
+                    "请补齐非空正文后重新调用 delegate_task。本次未创建任务、未新增排队。",
+                )
+        else:
+            if message is None or not message.strip():
+                raise TaskStoreError("message 必须是非空启动 prompt。本次未创建任务、未新增排队。")
             canonical = resolve_workspace(repo_path)
             repo_key = repository_key(canonical)
         with self._write() as db:
@@ -315,10 +354,7 @@ class V1TaskStore:
             task_dir = self.task_root / task_id
             # 在既有写事务内先去重、再创建，避免同次调用争抢出两个目录。
             try:
-                create_task_directory(
-                    task_dir, title, description, message, initialize=repo_path is None,
-                    agents_md=meta.get("agents_md"), progress_md=meta.get("progress_md"),
-                )
+                create_task_directory(task_dir, documents=documents)
             except (OSError, RuntimeError, UnicodeError) as exc:
                 raise TaskStoreError(f"无法初始化任务目录 {task_dir}：{exc}") from exc
             if canonical is None:
@@ -330,7 +366,7 @@ class V1TaskStore:
             )
             run_id = self._new_run(db, task_id)
             self._instruction(db, self._task(db, task_id), run_id, key, message, meta)
-            return self._call_receipt(db, self._previous_call(db, key))
+            return self._delegate_receipt(db, self._previous_call(db, key))
 
     def send_worker_message(self, task_id: str, message: str, *, operation_id: str) -> dict:
         """与关闭接收边界使用同一个写事务，消息只归当前班或唯一后继。"""
@@ -595,6 +631,14 @@ class V1TaskStore:
         with self._database() as db, db:
             db.execute("BEGIN")
             task = self._task(db, task_id)
+            first_instruction = db.execute(
+                "SELECT source_meta FROM agent_messages WHERE task_id=?"
+                " AND kind='instruction' AND sender_id='secretary' ORDER BY message_id LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            initial_documents = _initial_document_locations(
+                task["task_dir"], first_instruction["source_meta"] if first_instruction else None,
+            )
             pending = db.execute(
                 "SELECT count(*) FROM agent_messages WHERE task_id=?"
                 " AND kind='instruction' AND state='pending'", (task_id,),
@@ -605,6 +649,7 @@ class V1TaskStore:
             ).fetchone()
             return {**dict(task), **self._task_runs(db, task_id),
                     "workspace_path": _workspace_path(task),
+                    "initial_documents": initial_documents,
                     "pending_instruction_count": pending,
                     "last_finished_run": dict(last_finished) if last_finished else None}
 

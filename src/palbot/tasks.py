@@ -9,6 +9,7 @@ from palbot.output import read_regular
 from palbot.task_store import StopTarget, TaskStoreError, V1TaskStore
 from palbot.tool_context import TaskFileScope
 from palbot.tools import _shell_secret_values
+from palbot.worker_documents import INITIAL_DOCUMENTS
 from palbot.worker_progress import preview
 
 if TYPE_CHECKING:
@@ -18,12 +19,12 @@ NOT_SCHEDULED = "已登记，本阶段尚未接通后台执行。"
 
 
 def _repo_argument(repo_path: str | None, workspace: Path) -> Path | None:
-    if repo_path is None:
-        return None
-    if not isinstance(repo_path, str) or not repo_path.strip() or "\0" in repo_path:
+    if repo_path is not None and (not isinstance(repo_path, str) or "\0" in repo_path):
         raise TaskStoreError("repo_path 必须是合法的目录路径")
+    if repo_path is None or not (repo_path := repo_path.strip()):
+        return None
     try:
-        return workspace / Path(repo_path.strip()).expanduser()
+        return workspace / Path(repo_path).expanduser()
     except RuntimeError as exc:
         raise TaskStoreError("无法解析 repo_path") from exc
 
@@ -56,14 +57,15 @@ class V1TaskCoordinator:
         )
 
     def delegate_task(
-        self, title: str, description: str, message: str, repo_path: str | None = None, *,
-        agents_md: str | None = None, progress_md: str | None = None,
+        self, title: str, description: str, message: str | None = None,
+        repo_path: str | None = None, *, agents_md: str | None = None,
+        progress_md: str | None = None, task_md: str | None = None,
         operation_id: str, workspace: Path,
     ) -> dict:
         result = self.store.delegate(
             operation_id=operation_id, title=title, description=description, message=message,
             repo_path=_repo_argument(repo_path, workspace),
-            agents_md=agents_md, progress_md=progress_md,
+            agents_md=agents_md, progress_md=progress_md, task_md=task_md,
         )
         if self.dispatch is None:
             return {**result, "scheduler_ready": False, "acknowledgement": NOT_SCHEDULED}
@@ -166,9 +168,11 @@ class V1TaskCoordinator:
         if not operation_id:
             raise TaskStoreError("缺少可信工具调用标识")
         if name == "delegate_task":
-            for field in ("repo_path", "agents_md", "progress_md"):
+            for field in ("repo_path", *(field for field, *_ in INITIAL_DOCUMENTS)):
                 if field in args and not isinstance(args[field], str):
                     raise TaskStoreError(f"{field} 必须是字符串，也可省略")
+            if "message" in args and not isinstance(args["message"], str):
+                raise TaskStoreError("message 必须是非空文字")
             return self.delegate_task(**args, operation_id=operation_id, workspace=workspace)
         if name == "send_worker_message":
             return self.send_worker_message(**args, operation_id=operation_id)

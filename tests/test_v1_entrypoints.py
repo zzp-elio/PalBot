@@ -146,6 +146,7 @@ def test_direct_stop_rolls_back_with_cursor_and_old_target_cannot_stop_successor
         inbox = TelegramInbox(store, tasks)
         task = store.delegate(
             operation_id="first", title="任务", description="范围", message="开工",
+            agents_md="遵守停手指令", progress_md="等待开工", task_md="执行用户任务",
         )
         task_id, run_id = task["task_id"], task["run_id"]
         scope = "fixture:owner"

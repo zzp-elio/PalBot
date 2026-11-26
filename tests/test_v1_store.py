@@ -1,11 +1,14 @@
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
 from palbot import task_store
+from palbot.agent import run_tool
 from palbot.task_messages import AgentInbox
 from palbot.task_store import TaskStoreError, V1TaskStore
 from palbot.tasks import V1TaskCoordinator
@@ -22,14 +25,25 @@ def store(tmp_path):
 
 
 def delegate(store, operation_id="first", *, title="调研", repo_path=None):
+    documents = (
+        {"agents_md": "记录证据", "progress_md": "尚未开工", "task_md": "核对三份资料"}
+        if repo_path is None else {}
+    )
     return store.delegate(operation_id=operation_id, title=title, description="长期范围",
-                          message="首轮工作", repo_path=repo_path)
+                          message="首轮工作", repo_path=repo_path, **documents)
 
 
 def counts(store):
     with store._database() as db:
         return tuple(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
                      for table in ("tasks", "task_runs", "agent_messages"))
+
+
+def invoke(coordinator, name, *, operation_id="one", **arguments):
+    item = SimpleNamespace(
+        name=name, call_id=operation_id, arguments=json.dumps(arguments, ensure_ascii=False),
+    )
+    return run_tool(item, jobs=None, tasks=coordinator, operation_id=operation_id)
 
 
 def start(store, receipt, nonce="nonce"):
@@ -112,30 +126,65 @@ def test_delegate_is_atomic_and_same_call_is_idempotent(store):
     )
 
 
-def test_delegate_keeps_exact_bodies_and_never_initializes_again(store, tmp_path):
+@pytest.mark.parametrize("repo", [{}, {"repo_path": ""}, {"repo_path": " \t\n"}])
+def test_delegate_keeps_exact_bodies_and_never_initializes_again(store, repo):
     coordinator = V1TaskCoordinator(store)
-    fields = {"agents_md": "长期约定\r\n", "progress_md": "", "operation_id": "seed",
-              "workspace": tmp_path}
-    first = coordinator.delegate_task("题目", "长期范围", "首卡原文\n", **fields)
+    wake = Event()
+    fields = dict(title="题目", description="长期范围", message="  先读取首卡\r\n",
+                  agents_md="  长期约定\r\n", progress_md="\r\n当前进度  \r\n",
+                  task_md="  首卡原文，不是 YAML\r\n  ")
+
+    def wake_after_commit():
+        with store._database() as db:
+            row = db.execute("SELECT * FROM agent_messages").fetchone()
+        assert counts(store) == (1, 1, 1)
+        info = store.get_task(row["task_id"])
+        files = info["initial_documents"]
+        for key, field in (("agents_path", "agents_md"), ("progress_path", "progress_md"),
+                           ("first_task_path", "task_md")):
+            assert Path(files[key]).read_bytes() == fields[field].encode()
+        assert json.loads(row["content"]) == {"text": fields["message"]}
+        assert json.loads(row["source_meta"]) == {
+            "operation": "delegate", "requested_repo_path": None,
+            **{field: fields[field] for field in ("agents_md", "progress_md", "task_md")},
+        }
+        wake.set()
+
+    coordinator.dispatch = SimpleNamespace(
+        wake=SimpleNamespace(set=wake_after_commit), queue_reason=store.queue_reason,
+    )
+    first = json.loads(invoke(coordinator, "delegate_task", **fields, **repo))
     folder = Path(first["task_dir"])
     card = folder / "docs/tasks/task-001.md"
     assert first["workspace_path"] == str(folder) and folder.is_absolute()
-    assert (folder / "AGENTS.md").read_bytes() == "长期约定\r\n".encode()
-    assert (folder / "PROGRESS.md").read_bytes() == b""
-    assert card.read_bytes() == "首卡原文\n".encode()
-    assert coordinator.get_task(first["task_id"])["workspace_path"] == str(folder)
+    assert first["status"] == "queued" and first["scheduler_ready"] and wake.is_set()
+    assert first["initial_documents"] == {
+        "agents_path": str(folder / "AGENTS.md"),
+        "progress_path": str(folder / "PROGRESS.md"),
+        "first_task_path": str(card),
+    }
+    assert first["queue_reason"] is None and "acknowledgement" not in first
+    assert first["blocked_by_run_id"] is None and first["blocked_by_status"] is None
 
     (folder / "AGENTS.md").write_text("秘书已修改")
     card.write_text("Worker 已修改")
     (folder / "PROGRESS.md").unlink()
-    with pytest.raises(TaskStoreError, match="不同参数"):
-        coordinator.delegate_task(
-            "题目", "长期范围", "首卡原文\n", **(fields | {"progress_md": "新"}),
-        )
     reopened = V1TaskStore(store.db_path, store.task_root)
     try:
         tasks = V1TaskCoordinator(reopened)
-        assert tasks.delegate_task("题目", "长期范围", "首卡原文\n", **fields) == first
+        summary = json.loads(invoke(tasks, "get_task", task_id=first["task_id"]))
+        assert summary["workspace_path"] == str(folder)
+        assert summary["queued_run"]["run_id"] == first["run_id"]
+        assert summary["initial_documents"] == first["initial_documents"]
+        for repeat in ({}, {"repo_path": ""}, {"repo_path": " \t\n"}):
+            replay = json.loads(invoke(tasks, "delegate_task", **fields, **repeat))
+            assert not replay["scheduler_ready"] and replay["acknowledgement"]
+            assert all(replay[key] == first[key] for key in (
+                "task_id", "run_id", "sub_id", "message_id", "status", "initial_documents",
+            ))
+        conflict = invoke(tasks, "delegate_task", **(fields | {"task_md": "另一份首卡"}))
+        assert "同一操作标识已用于不同参数" in conflict
+        assert counts(store) == (1, 1, 1) and list(store.task_root.iterdir()) == [folder]
         sent = tasks.send_worker_message(first["task_id"], "继续", operation_id="continue")
         for field in ("task_dir", "workspace_path", "sub_id"):
             assert sent[field] == first[field]
@@ -146,8 +195,40 @@ def test_delegate_keeps_exact_bodies_and_never_initializes_again(store, tmp_path
         reopened.close()
 
 
+@pytest.mark.parametrize("legacy_documents", [{}, {"agents_md": "旧约定", "progress_md": ""}])
+def test_pre_091_delegate_replays_without_backfill(store, legacy_documents):
+    coordinator = V1TaskCoordinator(store)
+    first = delegate(store, "one")
+    meta = {"operation": "delegate", "requested_repo_path": None, **legacy_documents}
+    with store._write() as db:
+        db.execute("UPDATE agent_messages SET source_meta=? WHERE message_id=?",
+                   (json.dumps(meta, ensure_ascii=False, sort_keys=True), first["message_id"]))
+    files = first["initial_documents"]
+    Path(files["agents_path"]).write_text("Worker 更新后的约定")
+    Path(files["progress_path"]).unlink()
+    Path(files["first_task_path"]).write_text("旧版写入启动消息后，Worker 编辑的首卡")
+    replay = json.loads(invoke(
+        coordinator, "delegate_task", title="调研", description="长期范围",
+        message="首轮工作", **legacy_documents,
+    ))
+    assert replay["task_id"] == first["task_id"] and replay["run_id"] == first["run_id"]
+    assert replay["initial_documents"] == files and counts(store) == (1, 1, 1)
+    assert Path(files["agents_path"]).read_text() == "Worker 更新后的约定"
+    assert not Path(files["progress_path"]).exists()
+    assert "Worker 编辑" in Path(files["first_task_path"]).read_text()
+    with store._write() as db:
+        db.execute("UPDATE agent_messages SET source_meta=? WHERE message_id=?",
+                   ('{"operation":"delegate"}', first["message_id"]))
+    brief = json.loads(invoke(coordinator, "get_task", task_id=first["task_id"]))
+    assert brief["workspace_path"] == first["workspace_path"] and brief["initial_documents"] == {}
+
+
 def test_directory_write_failure_is_visible_without_queue_or_overwrite(store, monkeypatch):
     real_open = Path.open
+    tasks = V1TaskCoordinator(store)
+    tasks.dispatch = SimpleNamespace(wake=Event())
+    fields = dict(title="检查", description="检查写入失败", message="开工",
+                  agents_md="工作约定", progress_md="待开始", task_md="检查目录")
 
     def deny_progress(path, *args, **kwargs):
         if path.name == "PROGRESS.md":
@@ -156,9 +237,9 @@ def test_directory_write_failure_is_visible_without_queue_or_overwrite(store, mo
         return real_open(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", deny_progress)
-    with pytest.raises(TaskStoreError, match="模拟写入失败"):
-        delegate(store)
+    assert "模拟写入失败" in invoke(tasks, "delegate_task", **fields)
     assert counts(store) == (0, 0, 0) and not list(store.task_root.iterdir())
+    assert not tasks.dispatch.wake.is_set()
     assert store.claim_next_run(generation="test", nonce="none") is None
 
     occupied = store.task_root / "occupied"
@@ -172,42 +253,141 @@ def test_directory_write_failure_is_visible_without_queue_or_overwrite(store, mo
 
 
 @pytest.mark.parametrize("custom_docs", [False, True])
-def test_existing_directory_ignores_initialization_fields(store, tmp_path, custom_docs):
+def test_existing_directory_preserves_files_without_initializing(
+    store, tmp_path, custom_docs, monkeypatch,
+):
     external = tmp_path / "existing"
     external.mkdir()
-    original = {"AGENTS.md": b"custom rules\r\n", "PROGRESS.md": b"custom progress\n"} if (
-        custom_docs
-    ) else {}
+    original = {
+        "AGENTS.md": b"custom rules\r\n", "PROGRESS.md": b"custom progress\n",
+        "docs/tasks/task-001.md": b"user card\r\n",
+    } if custom_docs else {}
     for name, body in original.items():
-        (external / name).write_bytes(body)
+        path = external / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+    monkeypatch.setattr("palbot.tools._WORKSPACE", tmp_path)
     tasks = V1TaskCoordinator(store)
     arguments = dict(title="检查", description="工作范围", message="开工要求", repo_path="existing")
-    context = dict(operation_id="one", workspace=tmp_path, stop_targets=None)
-    record = tasks.run_tool("delegate_task", {
-        **arguments, "agents_md": "误传的工作约定", "progress_md": "误传的进度",
-    }, **context)
+    record = json.loads(invoke(tasks, "delegate_task", **arguments))
     assert record["status"] == "queued"
     assert record["workspace_path"] == str(external.resolve())
+    assert record["initial_documents"] == {}
+    info = json.loads(invoke(tasks, "get_task", task_id=record["task_id"]))
+    assert info["initial_documents"] == {} and info["workspace_path"] == record["workspace_path"]
     assert not list(Path(record["task_dir"]).iterdir())
-    assert {path.name for path in external.iterdir()} == original.keys()
+    assert {str(path.relative_to(external)) for path in external.rglob("*") if path.is_file()} == (
+        original.keys()
+    )
     assert all((external / name).read_bytes() == body for name, body in original.items())
-    assert tasks.run_tool("delegate_task", arguments, **context) == record
+    assert json.loads(invoke(tasks, "delegate_task", **arguments)) == record
     assert counts(store) == (1, 1, 1)
+    external.rename(tmp_path / "moved")
+    assert json.loads(invoke(tasks, "delegate_task", **arguments)) == record
 
 
-@pytest.mark.parametrize("field, value", [("agents_md", None), ("progress_md", 42)])
-def test_existing_directory_still_validates_initialization_argument_types(
-    store, tmp_path, field, value,
+@pytest.mark.parametrize("fields", [
+    ("agents_md",), ("progress_md",), ("task_md",), ("progress_md", "task_md"),
+    ("agents_md", "progress_md", "task_md"),
+])
+@pytest.mark.parametrize("body", ["", " \t\n", "实际正文"])
+def test_existing_directory_rejects_present_initialization_fields(
+    store, tmp_path, fields, body,
 ):
+    external = tmp_path / "existing"
+    external.mkdir()
+    (external / "AGENTS.md").write_bytes(b"user original\r\n")
     tasks = V1TaskCoordinator(store)
-    with pytest.raises(TaskStoreError, match=f"{field} 必须是字符串"):
-        tasks.run_tool(
-            "delegate_task",
-            {"title": "检查", "description": "工作范围", "message": "开工",
-             "repo_path": str(tmp_path), field: value},
-            operation_id="bad", workspace=tmp_path, stop_targets=None,
-        )
-    assert counts(store) == (0, 0, 0)
+    tasks.dispatch = SimpleNamespace(wake=Event())
+    error = invoke(
+        tasks, "delegate_task", title="检查", description="工作范围", message="开工",
+        repo_path=str(external), **dict.fromkeys(fields, body),
+    )
+    assert "已有目录只需启动 prompt（message）" in error and "请省略" in error
+    assert {key for key in ("agents_md", "progress_md", "task_md") if key in error} == set(fields)
+    assert "本次未创建任务、未新增排队，也未写入用户目录" in error
+    assert {path.name for path in external.iterdir()} == {"AGENTS.md"}
+    assert (external / "AGENTS.md").read_bytes() == b"user original\r\n"
+    assert counts(store) == (0, 0, 0) and not store.task_root.exists()
+    assert not tasks.dispatch.wake.is_set()
+
+
+@pytest.mark.parametrize("missing, blank", [
+    (("task_md",), ("agents_md", "progress_md")),  # 截图复现
+    (("agents_md",), ()), (("progress_md",), ()), (("task_md",), ()), (("message",), ()),
+    (("agents_md", "task_md"), ("message",)),
+    (("agents_md", "progress_md", "task_md", "message"), ()),
+    ((), ("agents_md",)), ((), ("progress_md",)), ((), ("task_md",)),
+    ((), ("agents_md", "progress_md", "task_md", "message")),
+    ((), ("message",)),
+])
+def test_new_directory_reports_all_missing_materials_before_wake(store, missing, blank):
+    tasks = V1TaskCoordinator(store)
+    tasks.dispatch = SimpleNamespace(wake=Event())
+    names = {"agents_md": "AGENTS.md：工作约定", "progress_md": "PROGRESS.md：初始进度",
+             "task_md": "docs/tasks/task-001.md：首卡", "message": "启动 prompt"}
+    arguments = dict(title="检查", description="工作范围", repo_path="")
+    arguments.update({key: " \t\r\n" if key in blank else "非空正文"
+                      for key in names if key not in missing})
+    if missing == ("task_md",) and blank:
+        arguments.update(agents_md="", progress_md="")
+    error = invoke(tasks, "delegate_task", **arguments)
+    assert "新环境启动材料不完整" in error
+    assert {key for key in names if f"{key}（{names[key]}）" in error} == set(missing + blank)
+    assert "请补齐非空正文后重新调用 delegate_task。本次未创建任务、未新增排队" in error
+    assert counts(store) == (0, 0, 0) and not store.task_root.exists()
+    assert not tasks.dispatch.wake.is_set()
+
+
+@pytest.mark.parametrize("field, value, error", [
+    ("agents_md", None, "agents_md 必须是字符串"),
+    ("progress_md", 42, "progress_md 必须是字符串"),
+    ("task_md", None, "task_md 必须是字符串"),
+    ("task_md", [], "task_md 必须是字符串"),
+    ("repo_path", None, "repo_path 必须是字符串"),
+    ("repo_path", {}, "repo_path 必须是字符串"),
+    ("repo_path", "bad\0path", "repo_path 必须是合法的目录路径"),
+    ("message", None, "message 必须是非空文字"),
+    ("message", "", "message 必须是非空启动 prompt"),
+    ("title", "", "title 和 description 必须是非空文字"),
+    ("description", 42, "title 和 description 必须是非空文字"),
+])
+def test_delegate_preserves_rejection_of_bad_types_and_fields(store, tmp_path, field, value, error):
+    tasks = V1TaskCoordinator(store)
+    tasks.dispatch = SimpleNamespace(wake=Event())
+    arguments = dict(title="检查", description="工作范围", message="开工要求",
+                     repo_path=str(tmp_path))
+    assert error in invoke(tasks, "delegate_task", **(arguments | {field: value}))
+    assert counts(store) == (0, 0, 0) and not store.task_root.exists()
+    assert not tasks.dispatch.wake.is_set()
+
+
+def test_nonempty_bad_repo_is_never_replaced_with_a_new_directory(store, tmp_path, monkeypatch):
+    tasks = V1TaskCoordinator(store)
+    tasks.dispatch = SimpleNamespace(wake=Event())
+    file = tmp_path / "not-a-directory"
+    file.write_text("原文")
+    inaccessible = tmp_path / "inaccessible"
+    inaccessible.mkdir()
+    monkeypatch.setattr(task_store.os, "access", lambda path, mode: False)
+    for path in (file, tmp_path / "does-not-exist", inaccessible):
+        error = invoke(tasks, "delegate_task", title="检查", description="范围", message="开工",
+                       repo_path=str(path))
+        assert "工作目录" in error and str(path) in error
+    assert file.read_text() == "原文"
+    assert counts(store) == (0, 0, 0) and not store.task_root.exists()
+    assert not tasks.dispatch.wake.is_set()
+
+
+@pytest.mark.parametrize("message", [{}, {"message": " \t\n"}])
+def test_existing_workspace_also_requires_nonblank_startup_message(store, tmp_path, message):
+    tasks = V1TaskCoordinator(store)
+    tasks.dispatch = SimpleNamespace(wake=Event())
+    error = invoke(tasks, "delegate_task", title="检查", description="范围",
+                   repo_path=str(tmp_path), **message)
+    assert "message 必须是非空启动 prompt" in error
+    assert counts(store) == (0, 0, 0) and not store.task_root.exists()
+    assert not tasks.dispatch.wake.is_set()
 
 
 @pytest.mark.parametrize("existing", [False, True])
@@ -359,7 +539,8 @@ def test_workspace_slots_include_managed_and_legacy_null_rows(store, tmp_path, m
 def test_coordinator_data_contract(store, tmp_path):
     coordinator = V1TaskCoordinator(store)
     receipt = coordinator.delegate_task("标题", "长期范围", "首轮", operation_id="a",
-                                        workspace=tmp_path)
+                                        workspace=tmp_path, agents_md="工作约定",
+                                        progress_md="待执行", task_md="核对材料与验收")
     assert receipt["status"] == "queued"
     assert not receipt["scheduler_ready"]
     assert coordinator.list_tasks("范围")["tasks"][0]["task_id"] == receipt["task_id"]

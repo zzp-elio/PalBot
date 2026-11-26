@@ -61,6 +61,7 @@ def worker_result(inbox, tmp_path):
     store = inbox.store
     task = store.delegate(
         operation_id="delegated", title="研究", description="范围", message="研究",
+        agents_md="说明成果和依据", progress_md="已提供材料", task_md="产出研究结论",
     )
     run_id = task["run_id"]
     store.claim_next_run(generation="fixture", nonce="fake")

@@ -1223,14 +1223,22 @@ _TASK_INSTRUCTION_RECEIPT = (
     "如果返回 queue_reason，它可能是 previous_run（等本任务前班）、"
     "repository_busy（等同仓任务）或 capacity（席位已满）。null 不代表已开工。"
 )
+_INITIAL_DOCUMENT_RECEIPT = (
+    "initial_documents 是新环境三份初始文档的实际绝对路径"
+    "（agents_path、progress_path、first_task_path）；已有目录为 {}。"
+    "这是初始位置，文件后来可能被修改或移走。"
+)
 V1_TASK_TOOLS = (
     _tool(
         "delegate_task",
         "仅用于获准推进的新独立后台目标。登记长期任务、固定 Worker、首条指令及排队首班。"
-        "省略 repo_path 时先创建新目录并写齐三份正文，再登记排队。"
-        "填已有目录时直接使用，保留其中现有文件，忽略初始化正文。"
+        "省略 repo_path 时传齐三份非空初始化正文，程序落盘后登记排队。"
+        "填已有目录时只给启动 prompt，必须省略三份初始化字段，目录保持原样。"
+        "材料缺失或出现禁填字段会明确报错，不创建任务或新增排队。"
+        "queued 表示已受理排队，running 才表示已开工。"
         "续做已有任务时用 send_worker_message。"
         + _TASK_INSTRUCTION_RECEIPT
+        + _INITIAL_DOCUMENT_RECEIPT
         + "scheduler_ready 只说明执行协调器是否已连接。"
         "false 时用 acknowledgement 说明目前只能登记。",
         {
@@ -1238,7 +1246,7 @@ V1_TASK_TOOLS = (
             "description": "必填。写非空的长期目标和范围，供后续班次沿用。",
             "message": (
                 "必填。写非空的首班可执行要求，附上必要背景、约束和预期成果。"
-                "新目录原样写入 docs/tasks/task-001.md。已有目录时只作启动要求。"
+                "两种目录都只用作启动 prompt 和首条指令。新环境的首卡另填 task_md。"
                 "Worker 看不到秘书完整会话。"
             ),
         },
@@ -1248,22 +1256,29 @@ V1_TASK_TOOLS = (
                 "description": (
                     "可选，省略时分配新目录。使用已有工作目录时填实际路径，"
                     "空目录和非 Git 目录均可。"
-                    "相对路径以秘书工作区为起点。传此字段时可以省略两个初始化正文字段。"
+                    "空串或纯空白等同省略。相对路径以秘书工作区为起点。"
+                    "指定已有目录时必须省略 agents_md、progress_md、task_md。"
                 ),
             },
             "agents_md": {
                 "type": "string",
                 "description": (
-                    "可选，仅新目录。秘书应编写长期工作约定，原样写入 AGENTS.md。"
-                    "漏填时用标题和长期范围作为简短起点。指定已有目录时忽略此字段。"
+                    "结构可选。新环境必填非空白的静态工作约定，原样写入 AGENTS.md。"
+                    "已有目录必须省略，空串也禁止。"
                 ),
             },
             "progress_md": {
                 "type": "string",
                 "description": (
-                    "可选，仅新目录。秘书应编写已知情况、初始计划和待确认事项，"
-                    "原样写入 PROGRESS.md。"
-                    "漏填时给出简短首轮目标。指定已有目录时忽略此字段。无需指定 Run 行或链接。"
+                    "结构可选。新环境必填非空白的初始状态、任务索引和下一步，"
+                    "原样写入 PROGRESS.md。已有目录必须省略，空串也禁止。"
+                ),
+            },
+            "task_md": {
+                "type": "string",
+                "description": (
+                    "结构可选。新环境必填非空白的完整首卡，原样写入 docs/tasks/task-001.md。"
+                    "参考系统示例说明原因、依据、步骤、范围和验收。已有目录必须省略，空串也禁止。"
                 ),
             },
         },
@@ -1303,6 +1318,8 @@ V1_TASK_TOOLS = (
         "用已知 task_id 只读查询现状。active_run 是仍占有执行席位的班次，queued_run 是待执行班，"
         "latest_run 按创建时间取最近班，last_finished_run 是最近已结束班。"
         "task_dir 是任务材料目录，workspace_path 是实际工作目录。"
+        + _INITIAL_DOCUMENT_RECEIPT
+        + "缺可信创建记录时 initial_documents 也为 {}。查询不会补文档。"
         "按实际问题用这些路径核对相关材料、成果或修改。"
         "history_path 是本任务的可信 Worker 会话路径。history_available 为 false 时会话当前不可用。"
         "需要补充证据时把该路径交给 read_file，查询本身不会读取会话正文。"
