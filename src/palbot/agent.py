@@ -6,7 +6,7 @@ import os
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -14,6 +14,7 @@ from uuid import uuid4
 import openai
 
 from palbot.config import available_dotenv_names
+from palbot.crons import CronScheduler
 from palbot.input import QueuedInput, merge_queued_inputs
 from palbot.jobs import ShellJobs, TaskNotification
 from palbot.logs import (
@@ -37,9 +38,14 @@ from palbot.task_store import StopTarget
 from palbot.tasks import V1TaskCoordinator
 from palbot.tool_context import WORKER_FILE_TOOLS, ToolContext, WorkerToolHooks
 from palbot.tools import (
+    CRON_TOOL_NAMES,
+    CRON_TOOLS,
     JOB_TOOLS,
     SEND_USER_FILE,
     SEND_USER_MESSAGE,
+    SPAWN_SUBAGENT,
+    SUBAGENT_SPAWN_TOOL,
+    SUBAGENT_TOOLS,
     TOOL_HANDLERS,
     TOOLS,
     V1_SECRETARY_TOOLS,
@@ -54,10 +60,13 @@ from palbot.tools import (
     WebSearch,
     _redact_shell_values,
     _shell_secret_values,
+    execute_cron_tool,
     execute_worker_tool,
     get_workspace,
     redact_shell_output,
+    spawn_subagent,
 )
+from palbot.tts import TEXT_TO_SPEECH, VoiceDelivery
 from palbot.turn_control import TurnControl, TurnInterrupted
 from palbot.wire import build_input, make_stale_marker
 
@@ -65,6 +74,10 @@ logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
     "你是 PalBot，一个在本地运行的个人秘书。回答简洁，必要时使用工具。\n"
+    "文字转语音可以用很好听的女声（默认 Stacy，eleven_v4 台湾腔）加强陪伴感。"
+    "日常以文字回复为主，不要每句都转语音，也不要因对话稍有情绪就出声。"
+    "只在两类时机调用 text_to_speech：用户明确要求语音回复（如「语音回复我」）；"
+    "或识别到用户需要情感陪伴，例如鼓舞用户、恭喜用户。正文应短而自然，最多 30 秒。\n"
     "用户消息前的时间戳仅用于理解先后、间隔和相对日期；与问题无关时不要主动提及，"
     "不要仅凭消息间隔推测用户状态。它表示该条消息的记录时间，并非持续更新的当前时钟；"
     "需要精确当前时间用现有终端工具查询。"
@@ -423,9 +436,13 @@ def run_tool(
     session_path: Path | None = None,
     deliver_message: MessageDelivery | None = None,
     deliver_file: FileDelivery | None = None,
+    deliver_voice: VoiceDelivery | None = None,
+    speech_client: openai.OpenAI | None = None,
     search: WebSearch | None = None,
     fetch: WebFetch | None = None,
     tasks: V1TaskCoordinator | None = None,
+    spawn: Callable[[str], str] | None = None,
+    crons: CronScheduler | None = None,
     worker: ToolContext | None = None,
     worker_hooks: WorkerToolHooks | None = None,
     on_result: Callable[[ToolResult], None] | None = None,
@@ -438,14 +455,15 @@ def run_tool(
         handler = TOOL_HANDLERS.get(item.name)
         raw_arguments = item.arguments or "{}"
         args: Any = {"_raw": raw_arguments}
+        private = worker is not None and worker.role == "subagent"
 
         def finish(result: ToolResult, *, exc_info: bool = False) -> Any:
             if on_result is not None:
                 on_result(result)
             log_tool_done(
-                logger, result, tool=item.name,
+                logger, replace(result, exception=None) if private else result, tool=item.name,
                 elapsed_ms=round((time.monotonic() - started) * 1000),
-                args=args, exc_info=exc_info,
+                args={} if private else args, exc_info=exc_info and not private,
             )
             text = result.text
             if not isinstance(text, str) or item.name in ("read_file", SEND_USER_MESSAGE):
@@ -460,7 +478,8 @@ def run_tool(
             )
 
         task_tool = tasks is not None and item.name in V1_TASK_TOOL_NAMES
-        if handler is None and not task_tool and worker is None:
+        if (handler is None and not task_tool and worker is None
+                and item.name not in (SPAWN_SUBAGENT, *CRON_TOOL_NAMES)):
             log_tool_call(logger, item.name, args)
             return finish(ToolResult(
                 f"错误：未知工具 {item.name}", outcome="error",
@@ -469,7 +488,7 @@ def run_tool(
         try:
             loaded = json.loads(raw_arguments)
         except json.JSONDecodeError as exc:
-            log_tool_call(logger, item.name, args)
+            log_tool_call(logger, item.name, {} if private else args)
             # 发送类工具原先把解析失败也回收成“未送达”，保持用户可见文案不变。
             message = (
                 "未送达：发送参数或入口无效。"
@@ -481,7 +500,8 @@ def run_tool(
                 error_type=type(exc).__name__, executed=False,
             ))
         args = loaded if isinstance(loaded, dict) else {"_value": loaded}
-        log_tool_call(logger, item.name, args, **arg_char_counts(args))
+        logged_args = {} if private else args
+        log_tool_call(logger, item.name, logged_args, **arg_char_counts(logged_args))
         try:
             if control is not None and item.name not in (SEND_USER_MESSAGE, SEND_USER_FILE):
                 control.raise_if_cancelled()
@@ -492,6 +512,10 @@ def run_tool(
                     session_path=session_path, sandbox_read_paths=sandbox_read_paths,
                     search=search, fetch=fetch,
                 )
+            elif item.name == SPAWN_SUBAGENT:
+                value = spawn_subagent(args, spawn)
+            elif item.name in CRON_TOOL_NAMES:
+                value = execute_cron_tool(item.name, args, crons)
             elif task_tool:
                 record = tasks.run_tool(item.name, args, operation_id=operation_id,
                                         workspace=get_workspace(), stop_targets=stop_targets)
@@ -535,6 +559,13 @@ def run_tool(
                         outcome="invalid", error_code="invalid_args", executed=False,
                     )
                 )
+            elif item.name == TEXT_TO_SPEECH:
+                if args.keys() != {"text"}:
+                    raise ValueError("语音工具只接受 text 参数")
+                value = handler(
+                    **args, client=speech_client, workspace=get_workspace(),
+                    deliver=deliver_voice, control=control,
+                )
             elif item.name == WEB_SEARCH:
                 value = (
                     handler(**args, search=search, control=control)
@@ -564,7 +595,7 @@ def run_tool(
                     executed=tool_was_started(),
                 ),
                 tool=item.name, elapsed_ms=round((time.monotonic() - started) * 1000),
-                args=args,
+                args=logged_args,
             )
             raise
         except ToolPermissionError as exc:
@@ -689,9 +720,12 @@ def agent_loop(
     transcriber: Transcriber | None = None,
     deliver_message: MessageDelivery | None = None,
     deliver_file: FileDelivery | None = None,
+    deliver_voice: VoiceDelivery | None = None,
     search: WebSearch | None = None,
     fetch: WebFetch | None = None,
     tasks: V1TaskCoordinator | None = None,
+    spawn: Callable[[str], str] | None = None,
+    crons: CronScheduler | None = None,
     worker: ToolContext | None = None,
     worker_hooks: WorkerToolHooks | None = None,
     before_request: Callable[[], None] | None = None,
@@ -721,14 +755,22 @@ def agent_loop(
     requests = request_history if request_history is not None else RequestHistory()
     instructions = build_system_prompt(dotenv_data) if worker is None else ""
     available_tools = TOOLS
-    if worker is not None:
+    is_subagent = worker is not None and worker.role == "subagent"
+    if is_subagent:
+        available_tools = list(SUBAGENT_TOOLS)
+        instructions = (
+            f"你是一次性子助手，当前工作目录是 {worker.workspace}。遵循已有的 AGENTS.md，"
+            "完成派出者交代的短活。后台 Shell 作业结束会通知你，无需轮询。"
+            "最后一句回复应直接说明结果或阻碍，只有它会交还给派出者。"
+        )
+    elif worker is not None:
         available_tools = list(V1_WORKER_TOOLS)
         instructions = (
             "你是长期 Worker。使用启动上下文给出的工作目录，先读并遵循已有的 AGENTS.md。"
             "如有秘书准备的首卡和进度，可参考并按需要更新。缺少文档时按本轮要求工作，"
             "不用先补固定格式。用最终答复向秘书说明成果、依据和阻碍。"
             "需要公开网页资料时可用 web_search 或 web_fetch，结果交给秘书。"
-            "后台作业的结果会进入本班 Inbox，无需轮询。结合追加要求继续，"
+            "后台作业和 spawn_subagent 的结果会进入本班 Inbox，无需轮询。结合追加要求继续，"
             "遇到需秘书协助的阻碍就自然说明后结束。最终答复会交给秘书。"
         )
     elif tasks is not None:
@@ -776,10 +818,21 @@ def agent_loop(
             "需要更多就让 Worker 查并回报。用户要求停手时等确认后再报告。"
             + _DELEGATE_FEW_SHOT
         )
+    if spawn is not None and worker is None and tasks is None:
+        available_tools = [*TOOLS, SUBAGENT_SPAWN_TOOL]
+    if crons is not None and worker is None and tasks is None:
+        available_tools = [*available_tools, *CRON_TOOLS]
+    if worker is None and (crons is not None or tasks is not None):
+        instructions += (
+            "\n用户要在某时提醒或定期检查，用 create_cron 将自然语言时间解释为"
+            " Asia/Shanghai 的明确调度。用 list_crons 核对规则，用 cancel_cron 停用。"
+            "收到 cron_due 表示规则到期。按保存的提示办事，并在这一短回合回复用户。"
+        )
     if inbox_inputs and worker is None:
         instructions += (
             "\n<task-notification> 内的 run_started 是开工通知，run_result 或 job_result 是结果。"
-            "它们来自 Worker 或受管作业。按当前用户目标理解，用户授权以真实用户输入为准。"
+            "用 spawn_subagent 派短活，subagent_result 是一次性子助手的最后回复或失败。"
+            "按当前用户目标处理系统通知，用户授权以真实用户输入为准。"
         )
     media_store = MediaStore(worker.media_dir) if worker is not None else None
 
@@ -835,31 +888,30 @@ def agent_loop(
                     except openai.BadRequestError as e:
                         if control is not None:
                             control.raise_if_cancelled()
-                        if getattr(e, "code", None) == "invalid_encrypted_content":
-                            last = requests.last_success
-                            age = None if last is None else time.monotonic() - last
-                            base_url = getattr(client, "base_url", "")
-                            returned = create_kwargs["input"]
-                            stale_fields = {
-                                "model": model, "host": base_url_host(base_url),
-                                "reasoning_count": sum(
-                                    item.get("type") == "reasoning" for item in returned
-                                ),
-                                "since_success_ms": "unknown" if age is None else round(age * 1000),
-                                "interrupted_since_success": (
-                                    "unknown" if last is None else requests.interrupted
-                                ),
-                                "request_id": getattr(e, "request_id", None) or "",
-                            }
-                            # 追加标记保留作废状态；仅重试一次以避免掩盖真实错误。
-                            stale_marker = make_stale_marker()
-                            history.append(stale_marker)
-                            on_item(stale_marker)
-                            create_kwargs["input"] = request_input()
-                            create_kwargs["instructions"] = request_instructions()
-                            stream = client.responses.create(**create_kwargs)
-                        else:
+                        if is_subagent or getattr(e, "code", None) != "invalid_encrypted_content":
                             raise
+                        last = requests.last_success
+                        age = None if last is None else time.monotonic() - last
+                        base_url = getattr(client, "base_url", "")
+                        returned = create_kwargs["input"]
+                        stale_fields = {
+                            "model": model, "host": base_url_host(base_url),
+                            "reasoning_count": sum(
+                                item.get("type") == "reasoning" for item in returned
+                            ),
+                            "since_success_ms": "unknown" if age is None else round(age * 1000),
+                            "interrupted_since_success": (
+                                "unknown" if last is None else requests.interrupted
+                            ),
+                            "request_id": getattr(e, "request_id", None) or "",
+                        }
+                        # 追加标记保留作废状态；仅重试一次以避免掩盖真实错误。
+                        stale_marker = make_stale_marker()
+                        history.append(stale_marker)
+                        on_item(stale_marker)
+                        create_kwargs["input"] = request_input()
+                        create_kwargs["instructions"] = request_instructions()
+                        stream = client.responses.create(**create_kwargs)
                 except Exception as e:
                     if control is not None and control.cancelled:
                         raise TurnInterrupted() from e
@@ -937,9 +989,13 @@ def agent_loop(
                         jobs=jobs,
                         deliver_message=deliver_message,
                         deliver_file=deliver_file,
+                        deliver_voice=deliver_voice,
+                        speech_client=client,
                         search=search,
                         fetch=fetch,
                         tasks=tasks,
+                        spawn=spawn,
+                        crons=crons,
                         worker=worker,
                         worker_hooks=worker_hooks,
                         on_result=observe_result,

@@ -9,10 +9,11 @@ import pytest
 
 from palbot import task_store
 from palbot.agent import run_tool
-from palbot.task_messages import AgentInbox
-from palbot.task_schema import V1_SCHEMA_V10
+from palbot.task_messages import AgentInbox, record_cron_due, record_subagent_result
+from palbot.task_schema import V1_SCHEMA, V1_SCHEMA_V10, V1_SCHEMA_V11, V1_SCHEMA_V12
 from palbot.task_store import TaskStoreError, V1TaskStore
 from palbot.tasks import V1TaskCoordinator
+from palbot.tool_context import JobOwner
 from tests.test_task_scheduler import git
 
 
@@ -127,7 +128,7 @@ def test_bad_update_preserves_all_existing_rows(store, changes, error):
 
 def test_new_schema_is_exact_and_reopens(store):
     with store._database() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 13
         rows = db.execute(
             "SELECT type,name FROM sqlite_schema WHERE type IN ('table','view')"
             " AND name NOT LIKE 'sqlite_%'",
@@ -145,11 +146,11 @@ def test_new_schema_is_exact_and_reopens(store):
         reopened.close()
 
 
-def test_v10_migration_keeps_all_message_fields_and_unused_sequence_ids(tmp_path):
-    path = tmp_path / "v10.sqlite"
+def test_v11_to_v13_keeps_all_message_fields_and_unused_sequence_ids(tmp_path):
+    path = tmp_path / "v11.sqlite"
     with sqlite3.connect(path) as db:
-        db.executescript(V1_SCHEMA_V10)
-        db.execute("PRAGMA user_version=10")
+        db.executescript(V1_SCHEMA_V11)
+        db.execute("PRAGMA user_version=11")
         db.execute(
             "INSERT INTO tasks(task_id,sub_id,title,description,task_dir) VALUES(?,?,?,?,?)",
             ("task", "sub", "旧任务", "旧说明", str(tmp_path / "old")),
@@ -171,7 +172,7 @@ def test_v10_migration_keeps_all_message_fields_and_unused_sequence_ids(tmp_path
     store = V1TaskStore(path, tmp_path / "tasks")
     try:
         with store._database() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 11
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 13
             assert [tuple(row) for row in db.execute(
                 "SELECT * FROM agent_messages ORDER BY message_id",
             )] == old
@@ -182,27 +183,75 @@ def test_v10_migration_keeps_all_message_fields_and_unused_sequence_ids(tmp_path
         started = AgentInbox(store).pending()[-1]
         assert started.kind == "run_started" and started.message_id == 43
         with store._write() as db:
+            assert record_subagent_result(db, "secretary-short", "completed", "秘书结果") == 44
+            assert record_subagent_result(
+                db, "worker-short", "failed", "工人失败", parent=JobOwner("task", "sub", "run"),
+            ) == 45
+            assert record_cron_due(db, "cron-fixture", "2026-11-26T08:00:00+08:00", "提醒") == 46
             with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
                 db.execute(
                     "INSERT INTO agent_messages"
                     " (dedupe_key,sender_id,recipient_id,kind,content,state)"
                     " VALUES('bad','worker:sub','secretary','run_started','{}','pending')",
                 )
+        secretary_result, cron = AgentInbox(store).pending()[-2:]
+        assert secretary_result.content["text"] == "秘书结果"
+        assert cron.kind == "cron_due" and cron.content["text"].endswith("提醒")
+        worker = AgentInbox(store, "worker:sub", run_id="run")
+        assert worker.pending()[-1].content["text"] == "工人失败"
     finally:
         store.close()
     reopened = V1TaskStore(path, tmp_path / "tasks")
     reopened.close()
 
 
-def test_corrupt_v10_structure_is_rejected_before_migration(tmp_path):
-    path = tmp_path / "v10-bad.sqlite"
+@pytest.mark.parametrize(("version", "schema"), [(11, V1_SCHEMA_V11), (12, V1_SCHEMA_V12)])
+def test_corrupt_structure_is_rejected_before_migration(tmp_path, version, schema):
+    path = tmp_path / "bad.sqlite"
     with sqlite3.connect(path) as db:
-        db.executescript(V1_SCHEMA_V10)
+        db.executescript(schema)
         db.execute("DROP INDEX messages_by_run")
-        db.execute("PRAGMA user_version=10")
+        db.execute(f"PRAGMA user_version={version}")
     original = path.read_bytes()
     with pytest.raises(TaskStoreError, match="结构"):
         V1TaskStore(path, tmp_path / "tasks")
+    assert path.read_bytes() == original
+
+
+def test_unsupported_v10_is_rejected_without_rewrite(tmp_path):
+    path = tmp_path / "v10.sqlite"
+    with sqlite3.connect(path) as db:
+        db.executescript(V1_SCHEMA_V10)
+        db.execute("PRAGMA user_version=10")
+    original = path.read_bytes()
+    with pytest.raises(TaskStoreError, match="版本：10"):
+        V1TaskStore(path, tmp_path / "tasks")
+    assert path.read_bytes() == original
+
+
+def test_second_migration_failure_rolls_back_v11_to_v12(tmp_path, monkeypatch):
+    path = tmp_path / "v11.sqlite"
+    with sqlite3.connect(path) as db:
+        db.executescript(V1_SCHEMA_V11)
+        db.execute("PRAGMA user_version=11")
+    original = path.read_bytes()
+    check_schema = V1TaskStore._check_schema
+    steps = []
+
+    def fail_v13_check(self, db, schema):
+        check_schema(self, db, schema)
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        steps.append((version, schema))
+        if schema == V1_SCHEMA:
+            raise TaskStoreError("第二步模拟失败")
+
+    monkeypatch.setattr(V1TaskStore, "_check_schema", fail_v13_check)
+    with pytest.raises(TaskStoreError, match="第二步模拟失败"):
+        V1TaskStore(path, tmp_path / "tasks")
+    assert steps == [
+        (11, V1_SCHEMA_V11), (11, V1_SCHEMA_V12),
+        (12, V1_SCHEMA_V12), (12, V1_SCHEMA),
+    ]
     assert path.read_bytes() == original
 
 

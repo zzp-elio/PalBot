@@ -17,7 +17,7 @@ from palbot.session import append_items, load_history
 from palbot.task_store import V1TaskStore
 from palbot.tasks import V1TaskCoordinator
 from palbot.tool_context import ToolContext
-from palbot.tools import TOOLS, V1_WORKER_TOOLS
+from palbot.tools import TOOLS, V1_TASK_TOOL_NAMES, V1_WORKER_TOOLS
 from tests.test_agent import FakeClient
 from tests.test_runtime import turn
 from tests.test_v1_runtime import answer
@@ -45,8 +45,8 @@ def request_from(client, shell_jobs, *, tasks=None, worker=None):
 
 def test_secretary_request_exposes_all_task_fields_and_workflow(task_coordinator, shell_jobs):
     request = request_from(FakeClient([answer("收到")]), shell_jobs, tasks=task_coordinator)
-    common_tools = {tool["name"] for tool in TOOLS}
-    schemas = {tool["name"]: tool for tool in request["tools"] if tool["name"] not in common_tools}
+    schemas = {tool["name"]: tool for tool in request["tools"]
+               if tool["name"] in V1_TASK_TOOL_NAMES}
     expected = {
         "delegate_task": (
             {"title": "短名称", "description": "长期目标", "message": "首班"},

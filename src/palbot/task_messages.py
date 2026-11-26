@@ -11,6 +11,7 @@ from palbot.input import merge_queued_inputs
 from palbot.jobs import TaskNotification
 from palbot.session import append_durable_item
 from palbot.task_store import TaskStoreError, V1TaskStore, _insert_agent_message
+from palbot.tool_context import JobOwner
 
 
 @dataclass(frozen=True)
@@ -47,12 +48,18 @@ class AgentMessage:
             origin = f"{self.kind} | 来源 {self.sender_id}"
             if self.task_id is not None:
                 origin += f" | 任务 {self.task_id}"
-            if self.kind in ("run_started", "run_result", "job_result") and self.run_id is not None:
+            if self.run_id is not None and self.kind in (
+                "run_started", "run_result", "job_result", "subagent_result",
+            ):
                 origin += f" | 班次 {self.run_id}"
             if self.kind in ("run_started", "run_result"):
                 origin += f" | 状态 {self.content['run_status']}"
             if self.kind == "job_result":
                 origin += f" | 作业 {self.content['job_id']}"
+            if self.kind == "subagent_result":
+                origin += f" | 子助手 {self.content['subagent_id']} | 状态 {self.content['status']}"
+            if self.kind == "cron_due":
+                origin += f" | 定时规则 {self.content['cron_id']}"
             item = TaskNotification(f"{origin}\n{text}").history_item()
         item["message_id"] = _history_id(self.dedupe_key)
         return item
@@ -301,4 +308,39 @@ def record_job_result(db: sqlite3.Connection, job_id: str, text: str) -> int:
         db, dedupe_key=f"job:{job_id}:terminal", sender_id="system:shell",
         recipient_id=recipient_id, kind="job_result", task_id=task_id, run_id=run_id,
         content={"job_id": job_id, "text": text},
+    )
+
+
+def record_subagent_result(
+    db: sqlite3.Connection, subagent_id: str, status: str, text: str,
+    *, parent: JobOwner | None = None,
+) -> int:
+    """只给派出短跑的父级登记结果，不借用 Shell 作业。"""
+    recipient = "secretary"
+    state = "pending"
+    if parent is not None:
+        run = V1TaskStore._run(db, parent.run_id)
+        task = V1TaskStore._task(db, run["task_id"])
+        if parent.task_id != run["task_id"] or parent.sub_id != task["sub_id"]:
+            raise TaskStoreError("子助手结果与原班次不符")
+        recipient = f"worker:{parent.sub_id}"
+        if run["status"] not in ("running", "stopping"):
+            state = "interrupted"
+    return _insert_agent_message(
+        db, dedupe_key=f"subagent:{subagent_id}:terminal",
+        sender_id=f"system:subagent:{subagent_id}",
+        recipient_id=recipient, kind="subagent_result", state=state,
+        task_id=None if parent is None else parent.task_id,
+        run_id=None if parent is None else parent.run_id,
+        content={"subagent_id": subagent_id, "status": status, "text": text},
+    )
+
+
+def record_cron_due(db: sqlite3.Connection, cron_id: str, due_at: str, instruction: str) -> int:
+    """为这一触发时刻登记秘书系统输入。"""
+    return _insert_agent_message(
+        db, dedupe_key=f"cron:{cron_id}:{due_at}", sender_id="system:cron",
+        recipient_id="secretary", kind="cron_due",
+        content={"cron_id": cron_id, "due_at": due_at,
+                 "text": f"定时规则 {cron_id} 已到期（{due_at}）。\n{instruction}"},
     )

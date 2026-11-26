@@ -37,7 +37,7 @@ def test_worker_model_tools_and_execution_use_same_role_boundary(tmp_path, shell
         requests.append(kwargs)
         names = {tool["name"] for tool in kwargs["tools"]}
         assert names == {"read_file", "write_file", "edit_file", "run_shell", "job_list",
-                         "job_output", "job_kill", "web_search", "web_fetch"}
+                         "job_output", "job_kill", "web_search", "web_fetch", "spawn_subagent"}
         assert names.isdisjoint(V1_TASK_TOOL_NAMES)
         for name in ("web_search", "web_fetch"):
             worker_tool = next(tool for tool in kwargs["tools"] if tool["name"] == name)

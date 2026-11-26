@@ -20,6 +20,7 @@ from palbot.jobs import SharedShellJobs
 from palbot.runtime import Runtime, TurnView, open_runtime
 from palbot.session import append_items
 from palbot.task_messages import AgentInbox
+from palbot.task_schema import V1_SCHEMA_V11
 from palbot.task_store import TaskStoreError, V1TaskStore
 from palbot.tasks import V1TaskCoordinator
 from palbot.telegram import TelegramConfig, TelegramEntrance
@@ -76,6 +77,24 @@ def test_production_entry_uses_one_v1_backend_and_preserves_old_files(monkeypatc
     with open_runtime(mode) as reopened:
         assert len(reopened.history) == 1
         assert not reopened.agent_inbox.pending()
+
+
+def test_telegram_runtime_opens_existing_v11_ledger(monkeypatch, tmp_path):
+    fake_environment(monkeypatch, tmp_path, telegram=False)
+    home = Path.home() / ".palbot"
+    home.mkdir(exist_ok=True)
+    ledger = home / "tasks-v1.sqlite"
+    with sqlite3.connect(ledger) as db:
+        db.executescript(V1_SCHEMA_V11)
+        db.execute("PRAGMA user_version=11")
+        db.execute("INSERT INTO telegram_cursors(scope,next_offset) VALUES('fixture',41)")
+
+    with open_runtime("telegram") as runtime:
+        store = runtime.agent_inbox.store
+        assert store.db_path == ledger
+        with store._database() as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 13
+            assert db.execute("SELECT next_offset FROM telegram_cursors").fetchone()[0] == 41
 
 
 def test_selected_wrong_schema_is_rejected_without_client_or_rewrite(monkeypatch, tmp_path):

@@ -149,6 +149,7 @@ class Worker:
 
         hooks = WorkerToolHooks(
             shell_rpc=shell_tool, web_rpc=web_tool, write_permit=lambda: self.rpc("write_permit"),
+            spawn_subagent=lambda instruction: self.rpc("spawn_subagent", instruction=instruction),
         )
         location = {
             "task_id": worker.task_id, "sub_id": worker.sub_id, "run_id": worker.run_id,

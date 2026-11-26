@@ -126,6 +126,7 @@ class ShellJob:
     exit_code: int | None = None
     reason: str | None = None
     stopping: bool = False
+    notifying: bool = False
     expiry: threading.Timer | None = None
     owner: JobOwner | None = None
     call_id: str | None = None
@@ -168,8 +169,10 @@ class ShellJobs:
         managed_output: Path | None = None,
         managed_result: Callable[[ShellJob], None] | None = None,
         retained_paths: Callable[[], frozenset[Path]] = frozenset,
+        notification_wake: Callable[[], None] | None = None,
     ) -> None:
         self._notify = notify
+        self._notification_wake = notification_wake
         self._max_running = max_running
         self._ttl = ttl
         self._lock = threading.Lock()
@@ -294,7 +297,7 @@ class ShellJobs:
 
     def has_pending_jobs(self) -> bool:
         with self._lock:
-            return any(job.state == "running" for job in self._entries.values())
+            return any(job.state == "running" or job.notifying for job in self._entries.values())
 
     def _watch(self, job: ShellJob) -> None:
         code = job.process.wait()
@@ -308,14 +311,22 @@ class ShellJobs:
                 self._managed_result(job)
             self._finish(job, code)
             output = job.read_output(job.output_path) if job.lease is None else ""
-        if job.lease is not None:
-            self._notify(TaskNotification(job.summary()))
-            return
-        notice = TaskNotification(deliver_tool_output(
-            f"{job.summary()}\n{output}", f"job-{job.id}-complete", job.workspace,
-            retained_paths=self._retained_paths,
-        ))
-        self._notify(notice)
+            # 内存消费者看到所有作业已结束时，完成通知也必须已经可取。
+            job.notifying = True
+        try:
+            if job.lease is not None:
+                self._notify(TaskNotification(job.summary()))
+                return
+            notice = TaskNotification(deliver_tool_output(
+                f"{job.summary()}\n{output}", f"job-{job.id}-complete", job.workspace,
+                retained_paths=self._retained_paths,
+            ))
+            self._notify(notice)
+        finally:
+            with self._lock:
+                job.notifying = False
+            if self._notification_wake is not None:
+                self._notification_wake()
 
     def _finish(self, job: ShellJob, code: int, reason: str | None = None) -> None:
         job.state = "completed" if code == 0 and reason is None else "failed"

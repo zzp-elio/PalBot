@@ -110,6 +110,20 @@ class WorkerModel:
         assert location["agents_path"] == str(workspace / "AGENTS.md")
         data = json.loads((self.fixture / "scenario.json").read_text())
         mode = data["mode"]
+        if mode == "subagent":
+            if self.round == 1:
+                assert "spawn_subagent" in {tool["name"] for tool in request["tools"]}
+                return turn(call("spawn_subagent", instruction="只在短跑里核对"))
+            if self.round == 2:
+                assert "已开始" in request["input"][-1]["output"]
+                (self.fixture / "worker-saw-receipt").touch()
+                return turn(reply("先给出 Worker 正文"))
+            assert self.round == 3
+            notices = [row["content"] for row in request["input"] if isinstance(
+                row.get("content"), str,
+            ) and row["content"].startswith("<task-notification>\nsubagent_result")]
+            assert len(notices) == 1 and notices[0].endswith("短跑最终复核\n</task-notification>")
+            return turn(reply("Worker 已接手短跑结论"))
         if mode == "reasoning":
             if self.round == 1:
                 assert "公开推理摘要，视作有界进度线索" not in request["instructions"]

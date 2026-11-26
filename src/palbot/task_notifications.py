@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from palbot.jobs import SharedShellJobs
+from palbot.subagents import Subagents
 from palbot.task_store import WORKER_LIMIT, StopTarget, TaskStoreError
 from palbot.tasks import V1TaskCoordinator
 from palbot.tool_context import worker_environment
@@ -32,12 +33,13 @@ class V1TaskDispatch:
         entrypoint: Sequence[str] = ("-m", "palbot.worker_main"),
         import_path: str | None = None, protected_paths: tuple[Path, ...] = (),
         search: WebSearch | None = None, fetch: WebFetch | None = None,
+        subagents: Subagents | None = None,
     ) -> None:
         self.jobs = jobs
         self.wake_inbox = wake
         self.tasks = tasks
         self._supervisors = tuple(
-            V1WorkerSupervisor(tasks, jobs, wake, search=search, fetch=fetch)
+            V1WorkerSupervisor(tasks, jobs, wake, search=search, fetch=fetch, subagents=subagents)
             for _ in range(WORKER_LIMIT)
         )
         self._claim: tuple[str, V1WorkerSupervisor] | None = None

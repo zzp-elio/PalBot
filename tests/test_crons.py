@@ -1,0 +1,198 @@
+"""用假时钟驱动持久规则、真实秘书 Inbox 及假模型回合。"""
+
+import json
+import queue
+import sqlite3
+import threading
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from palbot.agent import run_tool
+from palbot.crons import SHANGHAI, CronSchedule, CronScheduler
+from palbot.runtime import Runtime, TurnView
+from palbot.task_messages import AgentInbox, record_cron_due, record_subagent_result
+from palbot.task_schema import V1_SCHEMA_V12
+from palbot.task_store import V1TaskStore
+from palbot.tools import CRON_TOOL_NAMES, SUBAGENT_TOOL_NAMES, WORKER_TOOL_NAMES
+from tests.test_runtime import reply, turn
+from tests.test_v1_worker import call
+
+START = datetime(2026, 11, 26, 8, 0, 30, tzinfo=SHANGHAI)
+
+
+def test_cron_rules_and_no_offline_catch_up(tmp_path):
+    path = tmp_path / "crons.json"
+    now = START
+    due = []
+    scheduler = CronScheduler(path, due.append, clock=lambda: now)
+    scheduler.start()
+    try:
+        def execute(name, **args):
+            return json.loads(run_tool(call(name, **args), jobs=None, crons=scheduler))
+
+        once = execute("create_cron", instruction="一次提醒", at="2026-11-26T08:01")
+        daily = execute("create_cron", instruction="定期检查", cron="1 8 * * *")
+        cancel = execute("create_cron", instruction="取消这项", cron="* * * * *")
+        assert execute("list_crons") == [once, daily, cancel]
+        assert daily["timezone"] == "Asia/Shanghai"
+        assert daily["next_at"] == once["next_at"] == "2026-11-26T08:01:00+08:00"
+        assert execute("cancel_cron", cron_id=cancel["cron_id"])["enabled"] is False
+        original = path.read_bytes()
+        for args in ({}, {"at": "2026-11-26T08:00Z"}, {"at": "2026-11-26"},
+                     {"at": "2026-11-27T08:00", "cron": "* * * * *"},
+                     {"cron": "0 0 30 feb *"}, {"cron": "0 0 * * 9"}):
+            with pytest.raises(ValueError):
+                scheduler.create("坏规则", **args)
+        assert original == path.read_bytes()
+        assert not due
+    finally:
+        scheduler.close()
+
+    now += timedelta(hours=2)
+    restarted = CronScheduler(path, due.append, clock=lambda: now)
+    restarted.start()
+    try:
+        restarted.tick()
+        first, second, third = restarted.list()
+        assert not due and not first["enabled"] and not third["enabled"]
+        assert second["cron_id"] == daily["cron_id"]
+        assert second["next_at"] == "2026-11-27T08:01:00+08:00"
+        assert second["instruction_preview"] == "定期检查"
+        now += timedelta(days=1, hours=-2, minutes=1)
+        restarted.tick()
+        restarted.tick()
+        assert [item.cron_id for item in due] == [daily["cron_id"]]
+        assert restarted.list()[1]["next_at"] == "2026-11-28T08:01:00+08:00"
+    finally:
+        restarted.close()
+
+
+@pytest.mark.parametrize(("expression", "expected"), [
+    ("*/15 8 * * thu", "2026-11-26T08:15:00+08:00"),
+    ("5,10 9 1 * thu", "2026-11-26T09:05:00+08:00"),
+    ("0 0 29 feb *", "2028-02-29T00:00:00+08:00"),
+    ("0 0 * * 7", "2026-11-29T00:00:00+08:00"),
+])
+def test_five_field_cron_calendar(expression, expected):
+    assert CronSchedule.parse(expression).next_after(START).isoformat() == expected
+
+
+@pytest.mark.parametrize("channel", ["local", "telegram"])
+def test_cron_run_waits_for_normal_turn_and_replies_to_current_view(tmp_path, channel):
+    now = START
+    entered = threading.Event()
+    release = threading.Event()
+    requests = []
+    replies = queue.Queue()
+
+    def create(**request):
+        requests.append(request)
+        assert CRON_TOOL_NAMES <= {tool["name"] for tool in request["tools"]}
+        assert "这一短回合回复用户" in request["instructions"]
+        if len(requests) == 1:
+            return turn(call("create_cron", instruction="空闲时整理一次",
+                             at="2026-11-26T08:01"))
+        if len(requests) == 2:
+            assert "cron_id" in request["input"][-1]["output"]
+            entered.set()
+            assert release.wait(8)
+            return turn(call("list_crons"))
+        if len(requests) == 3:
+            assert not any("cron_due" in str(row.get("content")) for row in request["input"])
+            return turn(reply("普通回合结束"))
+        assert len(requests) == 4
+        assert request["input"][-1]["content"].startswith("<task-notification>\ncron_due")
+        assert "空闲时整理一次" in request["input"][-1]["content"]
+        return turn(reply("定时回合的秘书答复"))
+
+    store = V1TaskStore(tmp_path / "tasks.sqlite", tmp_path / "tasks")
+    inbox = AgentInbox(store)
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    runtime = Runtime(client, "fake", tmp_path / "main.jsonl", [], agent_inbox=inbox)
+    runtime.crons._clock = lambda: now
+    active = TurnView(reply=replies.put)
+    inactive = TurnView(reply=lambda msg: replies.put(("错误入口", msg)))
+    runtime.register_view(channel, active)
+    try:
+        runtime.start(inactive)
+        runtime.mark_spoke(active, channel=channel)
+        runtime.submit("定一个提醒", active)
+        assert entered.wait(6)
+        now += timedelta(minutes=1)
+        runtime.crons.tick()
+        runtime.crons.tick()
+        [message] = inbox.pending()
+        assert message.kind == "cron_due" and message.task_id is message.run_id is None
+        assert runtime._wake.is_set()
+        assert replies.empty() and len(requests) == 2
+        release.set()
+        assert replies.get(timeout=6) == "普通回合结束"
+        assert replies.get(timeout=6) == "定时回合的秘书答复"
+        assert not runtime.subagents._running and not store.active_worker_ids()
+        assert CRON_TOOL_NAMES.isdisjoint(WORKER_TOOL_NAMES | SUBAGENT_TOOL_NAMES)
+        with store._database() as db:
+            assert db.execute("SELECT count(*) FROM tasks").fetchone()[0] == 0
+            [row] = db.execute("SELECT state FROM agent_messages WHERE kind='cron_due'")
+            assert row["state"] == "handled"
+    finally:
+        release.set()
+        runtime.close()
+        store.close()
+    assert not runtime.crons._thread.is_alive()
+
+
+def test_v13_migrates_v12_and_preserves_old_messages(tmp_path):
+    path = tmp_path / "v12.sqlite"
+    with sqlite3.connect(path) as db:
+        db.executescript(V1_SCHEMA_V12)
+        db.execute("PRAGMA user_version=12")
+        db.row_factory = sqlite3.Row
+        record_subagent_result(db, "short", "failed", "上一版内容")
+        old = tuple(db.execute("SELECT * FROM agent_messages").fetchone())
+        db.execute("UPDATE sqlite_sequence SET seq=10 WHERE name='agent_messages'")
+    store = V1TaskStore(path, tmp_path / "tasks")
+    try:
+        with store._write() as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 13
+            assert tuple(db.execute("SELECT * FROM agent_messages").fetchone()) == old
+            assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+            new = record_cron_due(db, "rule", START.isoformat(), "新规则")
+            assert new == record_cron_due(db, "rule", START.isoformat(), "新规则") == 11
+            assert record_cron_due(db, "rule", (START + timedelta(days=1)).isoformat(),
+                                   "新规则") == 12
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+                db.execute("UPDATE agent_messages SET recipient_id='worker:a' WHERE message_id=?",
+                           (new,))
+        old, new, _ = AgentInbox(store).pending()
+        assert old.kind == "subagent_result" and new.kind == "cron_due"
+    finally:
+        store.close()
+
+
+def test_idle_runtime_tick_wakes_secretary_without_a_user_turn(tmp_path, monkeypatch):
+    monkeypatch.setattr("palbot.crons.TICK_SECONDS", 0.02)
+    now = START
+    replies = queue.Queue()
+    calls = []
+
+    def create(**request):
+        calls.append(request)
+        assert "这是一条空闲提醒" in request["input"][-1]["content"]
+        return turn(reply("到点了"))
+
+    store = V1TaskStore(tmp_path / "tasks.sqlite", tmp_path / "tasks")
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    runtime = Runtime(client, "fake", tmp_path / "main.jsonl", [], agent_inbox=AgentInbox(store))
+    runtime.crons._clock = lambda: now
+    try:
+        runtime.start(TurnView(reply=replies.put))
+        runtime.crons.create("这是一条空闲提醒", at="2026-11-26T08:01")
+        assert calls == [] and replies.empty()
+        now += timedelta(minutes=1)
+        assert replies.get(timeout=6) == "到点了"
+        assert len(calls) == 1
+    finally:
+        runtime.close()
+        store.close()

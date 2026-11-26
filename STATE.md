@@ -6,6 +6,8 @@
 
 ## 当前焦点
 
+- [task-097](docs/tasks/task-097.md)–[task-099](docs/tasks/task-099.md) `done`，已通过 Mika 独立审查：一次性子助手回原父级、上海时区定时规则与秘书短语音；已有 v11 账本打开时依次升至 v12 和 v13。整批隔离回归 593 通过、0 失败、0 跳过，ruff、任务一致性与 diff 检查通过。仅本地提交不推送；真实模型、Telegram 语音气泡、定时触发与部署未验。
+
 - [task-092](docs/tasks/task-092.md)–[task-096](docs/tasks/task-096.md) `done`，已通过 Mika 独立审查：秘书可改标题和说明，班次进入 running 走 Inbox 开工通知，派工/续做回执重读真实状态，Worker 可用网页工具，秘书请求刷新最近五条近况及先接待指引，get_task 现场纳入公开推理摘要；v10→11 迁移已验。整批隔离回归 521 通过、0 失败、0 跳过，ruff、任务及 diff 检查通过。仅本地提交不推送；真实模型、渠道、网页和部署未验。
 - [task-091](docs/tasks/task-091.md) `done`，已通过MIK-18 Mika独立审查：task_md独立首卡/message启动prompt、新环境三正文必需/已有目录禁填、可信initial_documents与完整few-shot实际装配已核；独立169项回归及2条审查反例合计171过/0失败/0跳，ruff/任务/链接/diff与提交树另检。仅本地正常提交不push；真实NLU/Telegram/用户终端/长期在线和部署未验，不开新卡或启动后续执行者。
 
@@ -141,6 +143,9 @@
 - [task-094](docs/tasks/task-094.md) | done | Worker 打开网页搜索与抓取
 - [task-095](docs/tasks/task-095.md) | done | 秘书请求近况一览与中途先接待用户
 - [task-096](docs/tasks/task-096.md) | done | get_task 现场进度纳入公开推理摘要
+- [task-097](docs/tasks/task-097.md) | done | 一次性子助手（内存短跑，结果回父级）
+- [task-098](docs/tasks/task-098.md) | done | 秘书定时任务（落盘规则与进程内调度）
+- [task-099](docs/tasks/task-099.md) | done | 秘书文字转语音（Telegram 语音气泡）
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
@@ -158,11 +163,11 @@
 - 调研并实现：记忆系统（参考备忘见 [agent-memory-references](docs/research/agent-memory-references.md)）
 - Skills 第一版见 [task-052](docs/tasks/task-052.md)（[决定 021](docs/decisions/021-Skills第一版.md)）；以下为第一版不做、以后再做：产品说明书 skill（palbot-guide，等 PalBot 稳定后）、skill 安装器与自动学习、项目级 skill、手动调用 `/skill:名字`
 - 调研并实现：上下文压缩（与长期记忆分开；参考备忘同上）
-- 调研并实现：定时任务
+- 定时任务第一版见 [task-098](docs/tasks/task-098.md)；规则落盘、进程在才触发、关机不补跑。
 - 聊天渠道第一版见 [task-057](docs/tasks/task-057.md) 与 [task-058](docs/tasks/task-058.md)（[决定 024](docs/decisions/024-单后端多入口与Telegram私聊.md)）：同一后端与主会话接入 Telegram owner 私聊；058 覆盖图片、语音/音频和最小相册聚合，普通文档与视频暂不做。[task-059](docs/tasks/task-059.md) 只改善 Telegram 展示层（输入状态、审批卡片、关闭链接预览、命令菜单与本地说明），不改后端。[task-060](docs/tasks/task-060.md) 增加通用中途正文工具，历史不复制 message，见 [决定 025](docs/decisions/025-回合中途正文工具不复制历史消息.md)。[task-061](docs/tasks/task-061.md) 增加通用出站文件工具（第一版只发本地单文件：图片默认预览，需要原文件时用 `as_document`；Telegram 适配层上传，工具经通用回调注入；TUI/CLI 保留普通工具记录、不专门展示路径。实现时收尾 060 文案与测试预期）。[task-062](docs/tasks/task-062.md) 只在 Telegram 适配层为短回复做常见排版（成熟库 + entities，长文仍纯文本拆分），不改历史或后端。以下为第一版不做、以后再做：群聊、webhook、把 TUI 旧对话补发到 Telegram、入站普通文档与视频、出站语音或相册、URL 下载、微信/QQ 等其他渠道、多槽渲染不同的 item 流、Telegram 正文流式，以及表格/公式/长文格式化拆分等完整排版
 - 用户消息记录时间见 [task-063](docs/tasks/task-063.md) 与 [决定 026](docs/decisions/026-用户消息记录时间前缀.md)；以下暂不做：地点感知（不要把本机或服务器所在地说成用户位置）、系统提示里的走动时钟、单独的当前时间工具
 - 调研并实现：崩溃恢复（进程级；会话层的未配对调用修复与逐条落盘已由 005/007 完成）
-- 调研并实现：可以个Agent发语音、图片、视频； Agent可以语音发回来（可能需要接入语音模型）。
+- 出站语音第一版见 [task-099](docs/tasks/task-099.md)：秘书工具合成并在合适时机发送，Telegram 为语音气泡，不做 Auto-TTS。图片、视频及更广的多模态出站仍以后再做。
 - 以后再做：并行执行工具（含调研 Responses API 的并行工具调用）
 - 以后再做：实时显示工具参数
 - 以后再做：插话持久化（排队中的插话在重启后恢复）
@@ -176,3 +181,11 @@
 - [task-089](docs/tasks/task-089.md) | done | 秘书业务目录检查纠偏与原目录续做（精简返修）
 - [task-090](docs/tasks/task-090.md) | done | 多源进度证据与秘书跨工具主管说明收口
 - [task-091](docs/tasks/task-091.md) | done | 新环境三份启动正文必需与已有目录仅启动prompt
+
+### 一次性子助手（已拍板，见 task-097）
+
+2026-11-26（Asia/Shanghai）：t1231–t1234 已拍板薄形状，并与定时任务、文字转语音一并建卡，见 [task-097](docs/tasks/task-097.md)、[task-098](docs/tasks/task-098.md)、[task-099](docs/tasks/task-099.md)。以下取代 2026-11-23「仅记录、尚未建卡」备忘中与拍板冲突的部分（尤其「轻量不等于无管理」里的取消协议、副作用检测和重启恢复）；那些复杂边界按用户决定不做。
+
+- 不进长期任务体系，不建 Task，不占 `WORKER_LIMIT=5`。秘书和 Worker 可派，子助手自己不能再派。
+- 对话只在内存，不落盘；结果只取最后一句回复或失败原因，经 Inbox 送回派出它的父级。PalBot 退出即结束，不做恢复。
+- 工具与当前 Worker 相同（文件、Shell、网页），另加的派助手工具不在子助手白名单内。权限默认 turbo，不开 Seatbelt（决定 038）。并发默认 3，独立于五班座位。

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import codecs
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -24,6 +25,7 @@ from typing import Any, Literal, TypeVar
 from urllib.parse import urlparse
 
 from palbot.config import load_session_path
+from palbot.crons import CronScheduler
 from palbot.jobs import JobUnavailable, ShellJobs
 from palbot.logs import ToolResult, begin_tool_execution, event
 from palbot.media import DEFAULT_MEDIA_DIR
@@ -42,6 +44,7 @@ from palbot.tool_context import (
     WorkerToolHooks,
     worker_environment,
 )
+from palbot.tts import TEXT_TO_SPEECH, text_to_speech
 from palbot.turn_control import TurnControl, TurnInterrupted
 
 logger = logging.getLogger(__name__)
@@ -77,6 +80,7 @@ class UserFile:
 
 
 FileDelivery = Callable[[UserFile, TurnControl | None], bool]
+SPAWN_SUBAGENT = "spawn_subagent"
 WebSearch = Callable[[str, int], list[dict[str, str]]]
 WebFetch = Callable[[str], dict[str, str]]
 
@@ -1170,6 +1174,7 @@ def web_fetch(
 
 
 TOOL_HANDLERS = {
+    TEXT_TO_SPEECH: text_to_speech,
     "read_file": read_file,
     "write_file": write_file,
     "edit_file": edit_file,
@@ -1399,6 +1404,16 @@ def _read_file_tool(*, public_history: bool = False) -> dict:
 TOOLS = [
     _read_file_tool(),
     _tool(
+        TEXT_TO_SPEECH,
+        "将短文本合成很好听的女声（默认 Stacy，eleven_v4 台湾腔），在合适时机加强陪伴感。"
+        "日常以文字回复为主，不要每句都转语音，也不要在对话稍有情绪时就调用。"
+        "只在两类时机使用：用户明确要求语音回复（如「语音回复我」）；"
+        "或识别到用户需要情感陪伴，例如鼓舞用户、恭喜用户。"
+        "生成后实测时长，超过 30 秒会失败，请改短再试。"
+        "Telegram 将发送语音气泡；TUI 或终端只生成文件并返回本机路径。",
+        {"text": "必填非空，填写短而自然、实际要念给用户听的正文。"},
+    ),
+    _tool(
         "write_file",
         "创建或覆盖文本文件，适合补独立材料；可能与他人同时编辑的文件应先协调。"
         "返回写入路径与字符数。",
@@ -1514,12 +1529,73 @@ TOOLS = [
     ),
 ]
 
+SUBAGENT_SPAWN_TOOL = _tool(
+    SPAWN_SUBAGENT,
+    "在当前工作区后台派出一次性助手处理短活。立即返回已开始和短 id；无需轮询，"
+    "最后回复或失败会通知派出者。最多同时运行三个，满员时本次调用不启动。",
+    {"instruction": "必填，非空。说明这次短活需要做什么及最后要回复的内容。"},
+)
+
+
+def spawn_subagent(
+    arguments: dict[str, Any], spawn: Callable[[str], str] | None,
+) -> ToolResult:
+    """验证模型参数，实际执行者和父级只由 Runtime 注入。"""
+    instruction = arguments.get("instruction")
+    if (arguments.keys() != {"instruction"} or not isinstance(instruction, str)
+            or not instruction.strip()):
+        raise ValueError("派子助手只接受非空 instruction")
+    if spawn is None:
+        raise ToolPermissionError("权限拒绝：当前入口不能派出子助手")
+    return ToolResult(spawn(instruction))
+
+
+CRON_TOOLS = (
+    _tool(
+        "create_cron",
+        "保存一次提醒或定期检查。到期时秘书另起回合，按指令处理并回复用户。"
+        "仅在 PalBot 运行时触发，停机期间不补跑。回执含 cron_id 和下次预计时间。",
+        {"instruction": "必填非空。写清到期时秘书该做什么或提醒什么。"},
+        optional={
+            "at": {"type": "string", "description":
+                   "一次性到期，Asia/Shanghai 的 YYYY-MM-DDTHH:MM[:SS]，可带 +08:00。"},
+            "cron": {"type": "string", "description":
+                     "循环调度的五字段表达式：分钟 小时 日 月 星期。与 at 二选一。"},
+        },
+    ),
+    _tool("list_crons", "查看定时规则的 ID、调度、提示摘要、启用状态和下次预计时间。", {}),
+    _tool("cancel_cron", "停用指定规则，回执显示停用且没有下次触发。", {
+        "cron_id": "填 create_cron 或 list_crons 返回的真实规则 ID。",
+    }),
+)
+CRON_TOOL_NAMES = frozenset(tool["name"] for tool in CRON_TOOLS)
+
+
+def execute_cron_tool(name: str, arguments: dict, scheduler: CronScheduler | None) -> str:
+    """调度器由 Runtime 注入，模型只管理规则。"""
+    if scheduler is None:
+        raise ToolPermissionError("当前入口无法管理定时规则")
+    if name == "create_cron":
+        result = scheduler.create(**arguments)
+    elif name == "list_crons" and not arguments:
+        result = scheduler.list()
+    elif name == "cancel_cron" and arguments.keys() == {"cron_id"}:
+        result = scheduler.cancel(arguments["cron_id"])
+    else:
+        raise ValueError("定时工具参数无效")
+    return json.dumps(result, ensure_ascii=False)
+
+
 V1_SECRETARY_TOOLS = [
     _read_file_tool(public_history=True) if tool["name"] == "read_file" else tool
     for tool in TOOLS
-] + list(V1_TASK_TOOLS)
-WORKER_TOOL_NAMES = WORKER_FILE_TOOLS | frozenset(("run_shell", *JOB_TOOLS, WEB_SEARCH, WEB_FETCH))
-V1_WORKER_TOOLS = tuple(tool for tool in TOOLS if tool["name"] in WORKER_TOOL_NAMES)
+] + list(V1_TASK_TOOLS) + [SUBAGENT_SPAWN_TOOL, *CRON_TOOLS]
+SUBAGENT_TOOL_NAMES = WORKER_FILE_TOOLS | frozenset(
+    ("run_shell", *JOB_TOOLS, WEB_SEARCH, WEB_FETCH),
+)
+SUBAGENT_TOOLS = tuple(tool for tool in TOOLS if tool["name"] in SUBAGENT_TOOL_NAMES)
+WORKER_TOOL_NAMES = SUBAGENT_TOOL_NAMES | {SPAWN_SUBAGENT}
+V1_WORKER_TOOLS = (*SUBAGENT_TOOLS, SUBAGENT_SPAWN_TOOL)
 
 
 def execute_worker_tool(
@@ -1530,8 +1606,11 @@ def execute_worker_tool(
 ) -> Any:
     """在可信身份内验证模型参数，再复用现有工具实现。"""
     # 这些关键字只供程序注入，禁止通过模型调用伪造。
-    if name not in WORKER_TOOL_NAMES or not call_id:
+    allowed = WORKER_TOOL_NAMES if worker.role == "worker" else SUBAGENT_TOOL_NAMES
+    if name not in allowed or not call_id:
         raise ToolPermissionError("权限拒绝：当前 Worker 无权使用该工具")
+    if name == SPAWN_SUBAGENT:
+        return spawn_subagent(arguments, hooks.spawn_subagent)
     if hooks.shell_rpc is not None and name in ("run_shell", *JOB_TOOLS):
         return hooks.shell_rpc(name, arguments, call_id)
 

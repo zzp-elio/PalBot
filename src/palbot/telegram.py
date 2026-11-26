@@ -202,6 +202,7 @@ class TelegramEntrance:
             approval=self.approve,
             deliver_message=self._deliver_user_message,
             deliver_file=self._deliver_user_file,
+            deliver_voice=self._deliver_voice,
         )
         self.runtime.register_view("telegram", self.view)
 
@@ -791,11 +792,17 @@ class TelegramEntrance:
             if control is None or not control.cancelled:
                 self._start_typing()
 
-    def _deliver_user_file(self, file: UserFile, control: TurnControl | None) -> bool:
+    def _deliver_voice(self, path: Path, control: TurnControl | None) -> bool:
+        return self._deliver_user_file(UserFile(path, "", False), control, voice=True)
+
+    def _deliver_user_file(
+        self, file: UserFile, control: TurnControl | None, *, voice: bool = False,
+    ) -> bool:
         loop = self._loop
         if loop is None or self._closing.is_set():
             return False
-        send = self._send_user_file(file, control)
+        send = (self._send_user_file(file, control, voice=True) if voice
+                else self._send_user_file(file, control))
         try:
             confirmation = asyncio.run_coroutine_threadsafe(send, loop)
         except RuntimeError:
@@ -806,7 +813,9 @@ class TelegramEntrance:
         except TimeoutError:
             raise self._delivery_unknown() from None
 
-    async def _send_user_file(self, file: UserFile, control: TurnControl | None) -> bool:
+    async def _send_user_file(
+        self, file: UserFile, control: TurnControl | None, *, voice: bool = False,
+    ) -> bool:
         task = asyncio.current_task()
         assert task is not None
         self._outbound.add(task)
@@ -818,7 +827,9 @@ class TelegramEntrance:
                 # 副本只覆盖本次上传与重试生命周期。
                 with TemporaryDirectory(prefix="palbot-send-") as temp:
                     snapshot = await asyncio.to_thread(self._snapshot_file, file, Path(temp))
-                    receipt = await self._upload_user_file(self._app.bot, snapshot, control)
+                    receipt = await self._upload_user_file(
+                        self._app.bot, snapshot, control, voice=voice,
+                    )
                     return receipt is not None
         except TelegramError as exc:
             raise FileDeliveryError(
@@ -849,7 +860,7 @@ class TelegramEntrance:
         return UserFile(path, file.caption, file.as_document)
 
     async def _upload_user_file(
-        self, bot: Bot, file: UserFile, control: TurnControl | None,
+        self, bot: Bot, file: UserFile, control: TurnControl | None, *, voice: bool = False,
     ) -> Message:
         caption = self._redact(file.caption)
         if max(len(file.caption), len(caption)) > _CAPTION_LIMIT:
@@ -866,11 +877,13 @@ class TelegramEntrance:
                 data = InputFile(
                     stream, filename=self._redact(file.path.name), read_file_handle=False,
                 )
+                if voice:
+                    return await bot.send_voice(voice=data, **options)
                 if photo:
                     return await bot.send_photo(photo=data, **options)
                 return await bot.send_document(document=data, **options)
 
-        if (not file.as_document and file.path.suffix.lower() in _PHOTO_EXTENSIONS
+        if (not voice and not file.as_document and file.path.suffix.lower() in _PHOTO_EXTENSIONS
                 and file.path.stat().st_size <= _PHOTO_LIMIT):
             try:
                 return await self._retry_send(lambda: upload(photo=True), control)

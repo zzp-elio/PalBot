@@ -1,6 +1,6 @@
 """V1 五表的 SQLite 结构与状态约束。"""
 
-V1_SCHEMA_VERSION = 11
+V1_SCHEMA_VERSION = 13
 ACTIVE_RUN_STATES = "'starting','running','finishing','stopping','unconfirmed'"
 TERMINAL_RUN_STATES = "'completed','failed','stopped'"
 ACTIVE_JOB_STATES = "'starting','running','stopping','unconfirmed'"
@@ -101,14 +101,39 @@ CREATE TABLE telegram_cursors (
 );
 """
 
-V1_SCHEMA = V1_SCHEMA_V10.replace(
+V1_SCHEMA_V11 = V1_SCHEMA_V10.replace(
     "'user_input','instruction','run_result','job_result','control'",
     "'user_input','instruction','run_result','job_result','control','run_started'",
 ).replace("kind NOT IN ('instruction','run_result')",
           "kind NOT IN ('instruction','run_result','run_started')")
 
-# 迁移仅重建这一张表，使用和新库完全相同的表及索引定义。
-V11_MESSAGE_SCHEMA = tuple(
-    statement.strip() for statement in V1_SCHEMA.split(";")
-    if statement.lstrip().startswith(("CREATE TABLE agent_messages (", "CREATE INDEX messages_"))
+V1_SCHEMA_V12 = V1_SCHEMA_V11.replace(
+    "'control','run_started'", "'control','run_started','subagent_result'",
+).replace(
+    "    CHECK (kind = 'control'",
+    """    CHECK (kind != 'subagent_result' OR (
+        (recipient_id = 'secretary' AND run_id IS NULL AND task_id IS NULL)
+        OR (recipient_id GLOB 'worker:?*' AND run_id IS NOT NULL AND task_id IS NOT NULL)
+    )),
+    CHECK (kind = 'control'""",
 )
+
+V1_SCHEMA = V1_SCHEMA_V12.replace(
+    "'run_started','subagent_result'", "'run_started','subagent_result','cron_due'",
+).replace(
+    "    CHECK (kind = 'control'",
+    """    CHECK (kind != 'cron_due' OR (
+        recipient_id = 'secretary' AND run_id IS NULL AND task_id IS NULL
+    )),
+    CHECK (kind = 'control'""",
+)
+
+
+def message_schema(schema: str) -> tuple[str, ...]:
+    """迁移复用目标版本的表和索引定义，仅重建 Inbox。"""
+    return tuple(
+        statement.strip() for statement in schema.split(";")
+        if statement.lstrip().startswith(
+            ("CREATE TABLE agent_messages (", "CREATE INDEX messages_"),
+        )
+    )

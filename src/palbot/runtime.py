@@ -22,6 +22,7 @@ from openai import OpenAI
 
 from palbot.agent import RequestHistory, StreamIncompleteError, agent_loop
 from palbot.config import load_config, load_environment
+from palbot.crons import CronRule, CronScheduler
 from palbot.input import QueuedInput, merge_queued_inputs
 from palbot.jobs import (
     MAX_NOTIFICATION_WAKES,
@@ -36,7 +37,8 @@ from palbot.output import clean_tool_results, prepare_tmp_dir
 from palbot.session import append_items, load_history
 from palbot.skills import prepare_skills
 from palbot.stt import Transcriber, prepare_transcriber
-from palbot.task_messages import AgentInbox, AgentMessage, user_payload
+from palbot.subagents import Subagents
+from palbot.task_messages import AgentInbox, AgentMessage, record_cron_due, user_payload
 from palbot.task_notifications import QUEUE_REASONS, V1TaskDispatch
 from palbot.task_store import StopTarget, TaskStoreError, V1TaskStore
 from palbot.tasks import V1TaskCoordinator
@@ -50,6 +52,7 @@ from palbot.tools import (
     WebSearch,
     get_approval_handler,
     get_permission_mode,
+    get_workspace,
     is_sandbox_terminal_enabled,
     redact_shell_output,
     set_approval_handler,
@@ -57,6 +60,7 @@ from palbot.tools import (
     set_sandbox_terminal,
     set_workspace,
 )
+from palbot.tts import VoiceDelivery
 from palbot.turn_control import TurnControl, TurnInterrupted
 
 logger = logging.getLogger(__name__)
@@ -90,6 +94,7 @@ class TurnView:
     tool_call: Callable[[str, str], None] | None = None
     deliver_message: MessageDelivery | None = None
     deliver_file: FileDelivery | None = None
+    deliver_voice: VoiceDelivery | None = None
 
 
 class Runtime:
@@ -108,6 +113,7 @@ class Runtime:
         search: WebSearch | None = None,
         fetch: WebFetch | None = None,
         agent_inbox: AgentInbox | None = None,
+        cron_path: Path | None = None,
     ) -> None:
         if agent_inbox is not None and agent_inbox.recipient_id != "secretary":
             raise ValueError("Runtime 需要秘书 Inbox")
@@ -142,6 +148,17 @@ class Runtime:
             SharedShellJobs(agent_inbox.store, self.wake_inbox) if agent_inbox else
             ShellJobs(self.post_notification)
         )
+        self.subagents = (
+            Subagents(client, model, agent_inbox.store, self.jobs, search=search, fetch=fetch,
+                      dotenv_data=self.dotenv_data)
+            if client is not None and isinstance(self.jobs, SharedShellJobs) else None
+        )
+        self.crons = (
+            CronScheduler(
+                cron_path or agent_inbox.store.db_path.parent / "crons.json", self._cron_due,
+            )
+            if agent_inbox is not None else None
+        )
         self._thread = threading.Thread(target=self._run, name="palbot-runtime", daemon=True)
         self._closed = False
         self._control: TurnControl | None = None
@@ -162,6 +179,8 @@ class Runtime:
         store = self.agent_inbox.store
         assert isinstance(self.jobs, SharedShellJobs)
         jobs = self.jobs
+        if self.crons is not None:
+            protected_paths += (self.crons.path.resolve(),)
         coordinator = V1TaskCoordinator(
             store, protected_paths=(self.session_path, jobs.root, *protected_paths),
             history_root=history_root,
@@ -174,7 +193,7 @@ class Runtime:
             coordinator, jobs, self.wake_inbox, model=self.model, api_key=api_key,
             base_url=base_url, environment=environment, entrypoint=entrypoint,
             import_path=import_path, protected_paths=protected,
-            search=self.search, fetch=self.fetch,
+            search=self.search, fetch=self.fetch, subagents=self.subagents,
         )
         self.v1_tasks = coordinator
         return coordinator
@@ -190,6 +209,8 @@ class Runtime:
             self._wake.set()
         self._latest_view = view
         self._channel_views.setdefault("local", view)
+        if self.crons is not None:
+            self.crons.start()
         if self.v1_dispatch is not None:
             self.v1_dispatch.start()
         set_approval_handler(self._approve)
@@ -222,6 +243,10 @@ class Runtime:
     def close(self) -> None:
         """停止运行时、回收 ShellJobs，并等待回合结束。"""
         self.stop()
+        if self.crons is not None:
+            self.crons.close()
+        if self.subagents is not None:
+            self.subagents.close()
         self.jobs.close()
         close_search = getattr(self.search, "close", None)
         if callable(close_search):
@@ -298,6 +323,12 @@ class Runtime:
             detail = redact_shell_output(str(exc), self.dotenv_data)
             view.notice(f"输入未能登记。{detail}")
             return False
+
+    def _cron_due(self, rule: CronRule) -> None:
+        assert self.agent_inbox is not None and rule.next_at is not None
+        with self.agent_inbox.store._write() as db:
+            record_cron_due(db, rule.cron_id, rule.next_at, rule.instruction)
+        self.wake_inbox()
 
     def wake_inbox(self) -> None:
         """生产者在事务提交后提示秘书检查持久输入。"""
@@ -512,8 +543,8 @@ class Runtime:
         # 工具结果配对闭合后可接同一入口的插话，其他入口留给自己的回合。
         messages = self._pending_v1()
         with self._lock:
-            messages = [msg for msg in messages
-                        if msg.kind != "user_input" or self._message_view(msg) is view]
+            messages = [msg for msg in messages if msg.kind != "cron_due"
+                        and (msg.kind != "user_input" or self._message_view(msg) is view)]
         self._accept_v1(messages, view, idle=False)
 
     def _mark_interrupted_history(self) -> None:
@@ -557,10 +588,15 @@ class Runtime:
                     with self._lock:
                         if self._closed:
                             return
-                        first = next((msg for msg in messages if msg.kind == "user_input"), None)
-                        view = self._message_view(first) if first is not None else self._latest_view
-                        messages = [msg for msg in messages if msg.kind != "user_input"
-                                    or self._message_view(msg) is view]
+                        if messages[0].kind == "cron_due":
+                            view, messages = self._latest_view, messages[:1]
+                        else:
+                            user = next((m for m in messages if m.kind == "user_input"), None)
+                            view = self._message_view(user) if user else self._latest_view
+                            messages = [
+                                m for m in messages if m.kind != "cron_due"
+                                and (m.kind != "user_input" or self._message_view(m) is view)
+                            ]
                         control = TurnControl()
                         self._control, self._active_view = control, view
                     self._accept_v1(messages, view, idle=True)
@@ -618,6 +654,16 @@ class Runtime:
         view.user_item(item)
         return True
 
+    def _spawn_subagent(self, instruction: str) -> str:
+        scope = self.v1_tasks.task_files if self.v1_tasks is not None else None
+        db_path = self.agent_inbox.store.db_path.resolve()
+        protected = (self.session_path.resolve(), self.jobs.root, *(
+            db_path.with_name(db_path.name + suffix) for suffix in ("", "-wal", "-shm", "-journal")
+        ))
+        if scope is not None:
+            protected += (*scope.protected_paths, scope.history_root)
+        return self.subagents.spawn(instruction, get_workspace(), protected_paths=protected)
+
     def _turn(self, view: TurnView, control: TurnControl) -> None:
         if self.client is None:
             view.notice("API 客户端未初始化，无法发起网络请求。")
@@ -648,7 +694,9 @@ class Runtime:
             transcriber=self.transcriber,
             drain_notifications=self._inbox.drain if self._inbox is not None else None,
             deliver_message=view.deliver_message, deliver_file=view.deliver_file,
+            deliver_voice=view.deliver_voice,
             search=self.search, fetch=self.fetch, tasks=self.v1_tasks,
+            spawn=self._spawn_subagent if self.subagents is not None else None, crons=self.crons,
             before_request=partial(self._inject_v1, view) if self.agent_inbox is not None else None,
             inbox_inputs=self.agent_inbox is not None,
         )
@@ -704,6 +752,7 @@ def open_runtime(
             runtime = Runtime(
                 OpenAI(api_key=config.api_key, base_url=config.base_url),
                 config.model, config.session_path, history, agent_inbox=AgentInbox(store),
+                cron_path=data_dir / "crons.json",
                 dotenv_data=dotenv_data, sandbox_read_paths=config.sandbox_read_paths,
                 transcriber=transcriber, skill_warnings=skill_warnings,
                 search=service, fetch=None if service is None else service.fetch,

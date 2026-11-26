@@ -17,6 +17,7 @@ from typing import Any
 from palbot.jobs import JobUnavailable, SharedShellJobs
 from palbot.logs import ToolResult, event
 from palbot.output import deliver_tool_output, read_regular
+from palbot.subagents import Subagents
 from palbot.task_messages import AgentInbox
 from palbot.task_store import TaskStoreError, repository_key, resolve_workspace
 from palbot.tasks import V1TaskCoordinator
@@ -33,6 +34,7 @@ from palbot.tools import (
     WebSearch,
     _shell_secret_values,
     execute_worker_tool,
+    spawn_subagent,
 )
 from palbot.turn_control import TurnControl
 from palbot.worker_progress import WorkerProgress, clip_utf8, job_tail, preview
@@ -65,6 +67,7 @@ class V1WorkerSupervisor:
         self, tasks: V1TaskCoordinator, jobs: SharedShellJobs, wake: Callable[[], None], *,
         root: Path | None = None,
         search: WebSearch | None = None, fetch: WebFetch | None = None,
+        subagents: Subagents | None = None,
     ) -> None:
         self.store = tasks.store
         self.lock = Lock()
@@ -81,6 +84,7 @@ class V1WorkerSupervisor:
         self.wake = wake
         self.search = search
         self.fetch = fetch
+        self.subagents = subagents
         self._scene = WorkerProgress()
         self._permit_lock = jobs.permit_lock
         self._tool_control = TurnControl()
@@ -373,11 +377,23 @@ class V1WorkerSupervisor:
             return self._remote_tool(worker, request, ("run_shell", *JOB_TOOLS))
         if kind == "web_tool":
             return self._remote_tool(worker, request, (WEB_SEARCH, WEB_FETCH))
+        if kind == "spawn_subagent":
+            if self.subagents is None:
+                raise TaskStoreError("当前 Runtime 无法启动子助手")
+            try:
+                return spawn_subagent(
+                    {"instruction": request.get("instruction")},
+                    lambda text: self.subagents.spawn(text, worker.workspace, worker=worker),
+                ).text
+            except (ValueError, RuntimeError) as exc:
+                raise TaskStoreError(str(exc)) from exc
         if kind == "final":
             if inbox.pending(limit=1):
                 return {"action": "input"}
             if self.jobs.owned_jobs(worker.owner):
                 self._progress("waiting_jobs")
+                return {"action": "wait"}
+            if self.subagents is not None and self.subagents.waiting(worker.run_id):
                 return {"action": "wait"}
             if self.store.begin_finishing(worker.run_id, request["text"]):
                 if not request["text"]:

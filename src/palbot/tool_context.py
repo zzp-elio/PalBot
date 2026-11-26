@@ -104,11 +104,12 @@ class ToolContext:
     sandbox_terminal: bool = False
     protected_paths: tuple[Path, ...] = ()
     skills_dir: Path | None = None
-    role: Literal["worker"] = "worker"
+    role: Literal["worker", "subagent"] = "worker"
 
     def __post_init__(self) -> None:
         if (
-            self.role != "worker" or not all((self.task_id, self.sub_id, self.run_id))
+            self.role not in ("worker", "subagent")
+            or not all((self.task_id, self.sub_id, self.run_id))
             or self.permission_mode not in ("manual", "default", "turbo")
         ):
             raise ValueError("Worker 上下文缺少可信身份或权限策略")
@@ -141,4 +142,5 @@ class ToolContext:
 class WorkerToolHooks:
     shell_rpc: Callable[[str, dict[str, Any], str], Any] | None = None
     write_permit: Callable[[], None] | None = None
+    spawn_subagent: Callable[[str], str] | None = None
     web_rpc: Callable[[str, dict[str, Any], str], Any] | None = None

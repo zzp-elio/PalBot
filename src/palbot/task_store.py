@@ -15,9 +15,10 @@ from palbot.task_schema import (
     ACTIVE_JOB_STATES,
     ACTIVE_RUN_STATES,
     V1_SCHEMA,
-    V1_SCHEMA_V10,
+    V1_SCHEMA_V11,
+    V1_SCHEMA_V12,
     V1_SCHEMA_VERSION,
-    V11_MESSAGE_SCHEMA,
+    message_schema,
 )
 from palbot.worker_documents import INITIAL_DOCUMENTS, create_task_directory
 
@@ -186,39 +187,45 @@ class V1TaskStore:
         if actual != expected or db.execute("PRAGMA foreign_key_check").fetchone() is not None:
             raise TaskStoreError("V1 任务账本结构或外键不一致，已拒绝写入")
 
-    def _migrate_v10(self, db: sqlite3.Connection) -> None:
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            # 另一连接可能已先完成迁移，外层仍会校验新结构。
-            if db.execute("PRAGMA user_version").fetchone()[0] != 10:
-                return
-            self._check_schema(db, V1_SCHEMA_V10)
-            sequence = db.execute(
-                "SELECT seq FROM sqlite_sequence WHERE name='agent_messages'",
-            ).fetchone()
-            db.execute("ALTER TABLE agent_messages RENAME TO agent_messages_v10")
-            db.execute(V11_MESSAGE_SCHEMA[0])
-            db.execute("INSERT INTO agent_messages SELECT * FROM agent_messages_v10")
-            db.execute("DROP TABLE agent_messages_v10")
-            for statement in V11_MESSAGE_SCHEMA[1:]:
-                db.execute(statement)
-            if sequence is not None:
-                # 即使历史消息曾删除，也不能重新发放用过的 message_id。
-                changed = db.execute(
-                    "UPDATE sqlite_sequence SET seq=max(seq,?) WHERE name='agent_messages'",
-                    (sequence[0],),
-                ).rowcount
-                if not changed:
-                    db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES ('agent_messages',?)",
-                               (sequence[0],))
-            self._check_schema(db, V1_SCHEMA)
-            db.execute(f"PRAGMA user_version={V1_SCHEMA_VERSION}")
+    def _migrate_messages(
+        self, db: sqlite3.Connection, old_schema: str, new_schema: str, *, target_version: int,
+    ) -> None:
+        self._check_schema(db, old_schema)
+        sequence = db.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name='agent_messages'",
+        ).fetchone()
+        db.execute("ALTER TABLE agent_messages RENAME TO agent_messages_previous")
+        table, *indexes = message_schema(new_schema)
+        db.execute(table)
+        db.execute("INSERT INTO agent_messages SELECT * FROM agent_messages_previous")
+        db.execute("DROP TABLE agent_messages_previous")
+        for statement in indexes:
+            db.execute(statement)
+        if sequence is not None:
+            # 即使历史消息曾删除，也不能重新发放用过的 message_id。
+            changed = db.execute(
+                "UPDATE sqlite_sequence SET seq=max(seq,?) WHERE name='agent_messages'",
+                (sequence[0],),
+            ).rowcount
+            if not changed:
+                db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES ('agent_messages',?)",
+                           (sequence[0],))
+        self._check_schema(db, new_schema)
+        db.execute(f"PRAGMA user_version={target_version}")
 
     def _open_schema(self, db: sqlite3.Connection, *, existing: bool) -> None:
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if existing and version == 10:
-            self._migrate_v10(db)
-            version = db.execute("PRAGMA user_version").fetchone()[0]
+        if existing and version in (11, 12):
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                # 取写锁后重读版本。任一步失败时，整次打开的升级一起回滚。
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version == 11:
+                    self._migrate_messages(db, V1_SCHEMA_V11, V1_SCHEMA_V12, target_version=12)
+                    version = 12
+                if version == 12:
+                    self._migrate_messages(db, V1_SCHEMA_V12, V1_SCHEMA, target_version=13)
+                    version = 13
         if (existing and version != V1_SCHEMA_VERSION) or (not existing and version != 0):
             raise TaskStoreError(f"不支持的 V1 任务账本版本：{version}")
         if existing:
@@ -550,7 +557,7 @@ class V1TaskStore:
                 return False
             if db.execute(
                 "SELECT 1 FROM agent_messages WHERE run_id=? AND state='pending'"
-                " AND kind IN ('instruction','job_result') LIMIT 1", (run_id,),
+                " AND kind IN ('instruction','job_result','subagent_result') LIMIT 1", (run_id,),
             ).fetchone() is not None:
                 return False
             db.execute(
@@ -570,13 +577,13 @@ class V1TaskStore:
         states = "('pending','processing')" if status == "stopped" else "('processing')"
         db.execute(
             f"UPDATE agent_messages SET state=?,error_summary=? WHERE run_id=?"
-            f" AND state IN {states} AND kind IN ('instruction','job_result')",
+            f" AND state IN {states} AND kind IN ('instruction','job_result','subagent_result')",
             ("handled" if status == "completed" else "interrupted", error_summary, run_id),
         )
         if status == "failed":
             db.execute(
                 "UPDATE agent_messages SET state='interrupted',error_summary=?"
-                " WHERE run_id=? AND kind='job_result' AND state='pending'",
+                " WHERE run_id=? AND kind IN ('job_result','subagent_result') AND state='pending'",
                 (error_summary, run_id),
             )
             if successor := self._queued(db, task_id):
