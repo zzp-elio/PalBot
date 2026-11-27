@@ -3,6 +3,7 @@
 import hashlib
 import json
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
@@ -61,8 +62,13 @@ class AgentMessage:
             if self.kind == "cron_due":
                 origin += f" | 定时规则 {self.content['cron_id']}"
             item = TaskNotification(f"{origin}\n{text}").history_item()
-        item["message_id"] = _history_id(self.dedupe_key)
+        item["message_id"] = self.history_id
         return item
+
+    @property
+    def history_id(self) -> str:
+        """按 Inbox 去重键复用耐久会话身份。"""
+        return _history_id(self.dedupe_key)
 
 
 def user_payload(item: dict) -> dict:
@@ -211,7 +217,19 @@ class AgentInbox:
                 " AND kind='user_input' LIMIT 1", (self.recipient_id,),
             ).fetchone() is not None
 
-    def write_history(self, path: Path, message: AgentMessage) -> dict:
+    def has_unfinished(self) -> bool:
+        """判断本收件箱是否在准备、等待或处理有效输入。"""
+        scope, params = self._scope()
+        with self.store._database() as db:
+            return db.execute(
+                f"SELECT 1 FROM agent_messages WHERE {scope} AND kind!='control' "
+                "AND state IN ('preparing','pending','processing') LIMIT 1", params,
+            ).fetchone() is not None
+
+    def write_history(
+        self, path: Path, message: AgentMessage, *,
+        on_durable: Callable[[dict], None] | None = None,
+    ) -> dict:
         """先幂等落盘，再确认历史已写。任何重试都保留原消息身份。"""
         scope, params = self._scope()
         with self.store._database() as db, db:
@@ -226,6 +244,8 @@ class AgentInbox:
                 raise TaskStoreError("消息不在本班次的待处理输入中")
         item = AgentMessage.from_row(row).history_item()
         append_durable_item(path, item)
+        if on_durable is not None:
+            on_durable(item)
         with self.store._write() as db:
             written = db.execute(
                 "UPDATE agent_messages SET history_written_time_at="

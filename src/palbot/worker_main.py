@@ -9,14 +9,23 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from palbot.agent import agent_loop
+from palbot.compaction import CompactionError, Compactor
 from palbot.logs import ToolResult
-from palbot.session import append_items, load_history
+from palbot.session import (
+    SessionFormatError,
+    SessionWriteError,
+    append_compaction,
+    append_items,
+    append_response_boundary,
+    load_session,
+)
 from palbot.tool_context import ToolContext, WorkerToolHooks
-from palbot.tools import _shell_secret_values
+from palbot.tools import _redact_shell_values, _shell_secret_values
 from palbot.turn_control import TurnControl, TurnInterrupted
 from palbot.worker_progress import PREVIEW_BYTES, preview
 from palbot.worker_protocol import VERSION, receive, send
@@ -118,21 +127,37 @@ class Worker:
     def run_inbox(
         self, model: str, session: Path, worker: ToolContext, client_factory: Callable[[], Any],
     ) -> None:
-        history = load_history(session, durable=True)
-        seen = {identity for item in history if isinstance(identity := item.get("message_id"), str)}
         current_call = ""
         current_args = ""
 
         def save(item: dict) -> None:
             append_items(session, [item], durable=True)
 
-        def before_request() -> None:
+        def save_boundary(input_tokens: int | None, output_tokens: int | None) -> None:
+            append_response_boundary(
+                session, loaded.metadata, len(history), input_tokens, output_tokens,
+            )
+
+        def save_checkpoint(
+            boundary_id: str, summary: str, control: TurnControl | None,
+        ) -> None:
+            if control is not None:
+                control.raise_if_cancelled()
+            if self.closed.is_set():
+                raise TurnInterrupted()
+            append_compaction(session, loaded.metadata, boundary_id, summary)
+
+        def before_request() -> set[str]:
             self.before_request()
+            received = set()
             while batch := self.rpc("inbox"):
                 for item in batch:
-                    if item["message_id"] not in seen:
-                        seen.add(item["message_id"])
+                    identity = item["message_id"]
+                    received.add(identity)
+                    if identity not in seen:
+                        seen.add(identity)
                         history.append(item)
+            return received
 
         def shell_tool(tool: str, arguments: dict, call_id: str) -> ToolResult:
             return ToolResult(**self.rpc("shell_tool", tool=tool, arguments=arguments,
@@ -151,28 +176,28 @@ class Worker:
             shell_rpc=shell_tool, web_rpc=web_tool, write_permit=lambda: self.rpc("write_permit"),
             spawn_subagent=lambda instruction: self.rpc("spawn_subagent", instruction=instruction),
         )
-        location = {
-            "task_id": worker.task_id, "sub_id": worker.sub_id, "run_id": worker.run_id,
-            "workspace_path": str(worker.workspace), "task_dir": str(worker.task_dir),
-            "agents_path": str(worker.workspace / "AGENTS.md"),
-        }
-        if worker.workspace == worker.task_dir:
-            location["progress_path"] = str(worker.task_dir / "PROGRESS.md")
-            location["first_card_path"] = str(worker.task_dir / "docs/tasks/task-001.md")
-        context = {
-            "role": "user",
-            "content": "本班运行信息\n" + json.dumps(location, ensure_ascii=False),
-            "input_source": "task_notification",
-        }
-        history.append(context)
         try:
+            try:
+                loaded = load_session(session)
+            except OSError as exc:
+                raise SessionWriteError(f"Worker 会话读取或同步失败：{exc}") from exc
+            history = loaded.history
+            seen = {
+                identity for item in history if isinstance(identity := item.get("message_id"), str)
+            }
             client = client_factory()
+            compactor = Compactor(
+                loaded.metadata, "worker", save_checkpoint,
+                partial(_redact_shell_values, values=self._preview_secrets),
+            )
             while True:
                 text = agent_loop(
                     client, model, history, save, self.visible_text, self.visible_delta,
                     jobs=None, cache_key=worker.sub_id, drain_steer=lambda: [],
                     worker=worker, worker_hooks=hooks, control=self.control,
                     session_path=session, before_request=before_request, on_tool_start=tool_started,
+                    on_response_boundary=save_boundary,
+                    compactor=compactor,
                     on_reasoning_summary=self.reasoning_summary,
                     on_tool_result=lambda result: self.tool_observed(
                         current_call, current_args, result,
@@ -190,6 +215,12 @@ class Worker:
                     self.changed.wait(0.25)
         except (TurnInterrupted, EOFError):
             return
+        except (SessionWriteError, SessionFormatError):
+            if not self.closed.is_set():
+                self.rpc("exit", reason="Worker 会话日志无法安全读写")
+        except CompactionError as exc:
+            if not self.closed.is_set():
+                self.rpc("exit", reason=str(exc))
         except Exception as exc:
             if not self.closed.is_set():
                 self.rpc("exit", reason=f"Worker 回合中断（{type(exc).__name__}）")

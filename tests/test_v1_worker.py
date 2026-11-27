@@ -98,11 +98,10 @@ class WorkerModel:
             stream.write(content + "\n")
         self.round += 1
         assert "report_to_secretary" not in {tool["name"] for tool in request["tools"]}
-        location = next(
-            item["content"].removeprefix("本班运行信息\n") for item in request["input"]
-            if isinstance(item.get("content"), str) and item["content"].startswith("本班运行信息\n")
-        )
-        location = json.loads(location)
+        _, marker, details = request["instructions"].partition("\n\n本班运行信息\n")
+        assert marker and "本班运行信息" not in content
+        (self.fixture / f"{self.run_id}.instructions").write_text(details, encoding="utf-8")
+        location = json.loads(details)
         assert location["run_id"] == self.run_id
         task_dir = Path(location["task_dir"])
         workspace = Path(location["workspace_path"])
@@ -647,7 +646,10 @@ def test_secretary_checks_and_repairs_original_task_with_real_worker(tmp_path, m
         recorded = history.read_text()
         assert "草稿已写，缺第二份材料" in recorded and "已使用补充材料" in recorded
         assert "先做草稿" in recorded and "后完成摘要" in recorded
-        assert all(run in (root / f"{run}.requests").read_text() for run in (first_run, next_run))
+        for run in (first_run, next_run):
+            instructions = json.loads((root / f"{run}.instructions").read_text())
+            assert instructions["run_id"] == run
+            assert run not in (root / f"{run}.requests").read_text()
         assert (secretary.task_dir / "draft.txt").read_text() == "第一班草稿"
         assert (secretary.task_dir / "summary.txt").read_text() == "续班产物"
         assert not approvals

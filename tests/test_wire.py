@@ -122,10 +122,8 @@ def test_system_prompt_has_fixed_recorded_time_explanation(tmp_path):
         "需要精确当前时间用现有终端工具查询。"
     )
     prompt = build_system_prompt(skills_dir=tmp_path)
-    assert prompt.splitlines()[:2] == [
-        "你是 PalBot，一个在本地运行的个人秘书。回答简洁，必要时使用工具。",
-        explanation,
-    ]
+    assert prompt.startswith("你是 PalBot，一个在本地运行的个人秘书。回答简洁，必要时使用工具。\n")
+    assert prompt.splitlines().count(explanation) == 1
     assert datetime.now().date().isoformat() not in prompt
 
 

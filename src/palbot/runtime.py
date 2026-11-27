@@ -10,7 +10,7 @@ import queue
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -21,6 +21,7 @@ from uuid import uuid4
 from openai import OpenAI
 
 from palbot.agent import RequestHistory, StreamIncompleteError, agent_loop
+from palbot.compaction import DREAM_IDLE_SECONDS, DREAM_TOKENS, Compactor
 from palbot.config import load_config, load_environment
 from palbot.crons import CronRule, CronScheduler
 from palbot.input import QueuedInput, merge_queued_inputs
@@ -34,7 +35,15 @@ from palbot.jobs import (
 from palbot.logs import app_logging, event, setup_logging
 from palbot.media import DEFAULT_MEDIA_DIR, create_multimodal_message
 from palbot.output import clean_tool_results, prepare_tmp_dir
-from palbot.session import append_items, load_history
+from palbot.session import (
+    SessionFormatError,
+    SessionMetadata,
+    SessionWriteError,
+    append_compaction,
+    append_items,
+    append_response_boundary,
+    load_session,
+)
 from palbot.skills import prepare_skills
 from palbot.stt import Transcriber, prepare_transcriber
 from palbot.subagents import Subagents
@@ -114,6 +123,7 @@ class Runtime:
         fetch: WebFetch | None = None,
         agent_inbox: AgentInbox | None = None,
         cron_path: Path | None = None,
+        session_metadata: SessionMetadata | None = None,
     ) -> None:
         if agent_inbox is not None and agent_inbox.recipient_id != "secretary":
             raise ValueError("Runtime 需要秘书 Inbox")
@@ -121,7 +131,13 @@ class Runtime:
         self.model = model
         self.session_path = session_path
         self.history = history
+        self.session_metadata = session_metadata or SessionMetadata()
         self.dotenv_data = dict(dotenv_data or {})
+        self.compactor = Compactor(
+            self.session_metadata, "secretary", self._save_compaction,
+            partial(redact_shell_output, dotenv_data=self.dotenv_data),
+        ) if agent_inbox is not None else None
+        self._last_activity = time.monotonic()
         self.sandbox_read_paths = sandbox_read_paths
         self.transcriber = transcriber
         self.skill_warnings = skill_warnings or []
@@ -135,6 +151,7 @@ class Runtime:
         self._saved_count = len(history)
         self._snapshot_lock = threading.Lock()
         self._history_closed = False
+        self._history_write_failed = False
         self._input: queue.SimpleQueue[tuple[QueuedInput, TurnView]] = queue.SimpleQueue()
         self._inbox = TaskInbox() if agent_inbox is None else None
         self.agent_inbox = agent_inbox
@@ -201,6 +218,7 @@ class Runtime:
     def start(self, view: TurnView) -> None:
         """在入口就绪后启动唯一回合线程。"""
         if self.agent_inbox is not None:
+            self._last_activity = self.compactor.clock()
             interrupted = self.agent_inbox.recover_interrupted()
             self._mark_interrupted_history()
             if interrupted:
@@ -433,6 +451,8 @@ class Runtime:
         """更新后台通知的目标入口。"""
         with self._lock:
             self._latest_view = view
+            if self.compactor is not None:
+                self._last_activity = self.compactor.clock()
             if channel is not None:
                 self._channel_views[channel] = view
 
@@ -490,14 +510,21 @@ class Runtime:
             inputs = [msg for msg, _view in self._drain_inputs()]
             return inputs
 
+    def _check_history_writable(self) -> None:
+        if self._history_closed:
+            raise TurnInterrupted()
+        if self._history_write_failed:
+            raise SessionWriteError("会话写入已暂停，请重启 PalBot")
+
     def _save(self, item: dict) -> None:
         with self._snapshot_lock:
-            if self._history_closed:
-                raise TurnInterrupted()
             # Agent 先往内存追加，再要求写盘。失败时移除尚未写成的尾项。
             try:
+                self._check_history_writable()
                 append_items(self.session_path, [item], durable=self.agent_inbox is not None)
-            except (OSError, sqlite3.Error, TaskStoreError):
+            except (OSError, SessionFormatError, sqlite3.Error, TaskStoreError) as exc:
+                if self.agent_inbox is not None and isinstance(exc, (OSError, SessionFormatError)):
+                    self._history_write_failed = True
                 del self.history[self._saved_count:]
                 raise
             else:
@@ -507,25 +534,62 @@ class Runtime:
         self.history.append(item)
         self._save(item)
 
+    def _save_response_boundary(
+        self, input_tokens: int | None, output_tokens: int | None,
+    ) -> None:
+        with self._snapshot_lock:
+            self._check_history_writable()
+            try:
+                append_response_boundary(
+                    self.session_path, self.session_metadata, self._saved_count,
+                    input_tokens, output_tokens,
+                )
+            except (OSError, SessionFormatError):
+                self._history_write_failed = True
+                raise
+
+    def _save_compaction(
+        self, boundary_id: str, summary: str, control: TurnControl | None,
+    ) -> None:
+        with self._snapshot_lock:
+            self._check_history_writable()
+            if self._closed:
+                raise TurnInterrupted()
+            if control is not None:
+                control.raise_if_cancelled()
+            try:
+                append_compaction(self.session_path, self.session_metadata, boundary_id, summary)
+            except (OSError, SessionFormatError):
+                self._history_write_failed = True
+                raise
+
     def _pending_v1(self) -> list[AgentMessage]:
         now = time.monotonic()
         cooling = self._inbox_wakes == 0 and now < self._inbox_cooldown_until
         return self.agent_inbox.pending(user_only=cooling)
 
-    def _accept_v1(self, messages: list[AgentMessage], view: TurnView, *, idle: bool) -> None:
+    def _keep_durable_inbox_item(self, item: dict) -> None:
+        # JSONL 已同步后就保留原文位置，即使 SQLite 的后续确认尚未成功。
+        identity = item["message_id"]
+        if identity not in self._inbox_history_ids:
+            self.history.append(item)
+            self._inbox_history_ids.add(identity)
+            self._saved_count = len(self.history)
+
+    def _accept_v1(self, messages: list[AgentMessage], view: TurnView, *, idle: bool) -> set[str]:
         if not messages:
-            return
+            return set()
         items = []
         for message in messages:
             with self._snapshot_lock:
-                if self._history_closed:
-                    raise TurnInterrupted()
-                item = self.agent_inbox.write_history(self.session_path, message)
-                identity = item["message_id"]
-                if identity not in self._inbox_history_ids:
-                    self.history.append(item)
-                    self._inbox_history_ids.add(identity)
-                    self._saved_count = len(self.history)
+                self._check_history_writable()
+                try:
+                    item = self.agent_inbox.write_history(
+                        self.session_path, message, on_durable=self._keep_durable_inbox_item,
+                    )
+                except (SessionWriteError, SessionFormatError):
+                    self._history_write_failed = True
+                    raise
             items.append(item)
         ids = [message.message_id for message in messages]
         self.agent_inbox.claim(ids)
@@ -538,14 +602,16 @@ class Runtime:
                 self._inbox_cooldown_until = time.monotonic() + INBOX_COOLDOWN
         for item in items:
             view.user_item(item)
+        return {item["message_id"] for item in items}
 
-    def _inject_v1(self, view: TurnView) -> None:
+    def _inject_v1(self, view: TurnView) -> set[str]:
         # 工具结果配对闭合后可接同一入口的插话，其他入口留给自己的回合。
-        messages = self._pending_v1()
+        pending = self._pending_v1()
         with self._lock:
-            messages = [msg for msg in messages if msg.kind != "cron_due"
+            messages = [msg for msg in pending if msg.kind != "cron_due"
                         and (msg.kind != "user_input" or self._message_view(msg) is view)]
         self._accept_v1(messages, view, idle=False)
+        return {message.history_id for message in pending}
 
     def _mark_interrupted_history(self) -> None:
         interrupted = self.agent_inbox.interrupted_history_ids()
@@ -563,6 +629,31 @@ class Runtime:
             except (sqlite3.Error, TaskStoreError):
                 event(logger, "inbox.interrupt_failed", level=logging.ERROR, exc_info=True,
                       stack_only=True)
+
+    def _idle_dream(self) -> None:
+        compactor, inbox, client = self.compactor, self.agent_inbox, self.client
+        if (compactor is None or inbox is None or client is None
+                or (self.session_metadata.context_tokens or 0) < DREAM_TOKENS):
+            return
+        now = compactor.clock()
+        if inbox.has_unfinished():
+            self._last_activity = now
+            return
+        with self._lock:
+            if (self._closed or now < compactor.retry_at
+                    or now - self._last_activity < DREAM_IDLE_SECONDS):
+                return
+            control = TurnControl()
+            self._control = control
+        try:
+            compactor.maintain(
+                client, self.model, self.history, (), control, trigger="dream",
+                should_yield=inbox.has_unfinished,
+            )
+        except TurnInterrupted:
+            pass
+        finally:
+            self._last_activity = compactor.clock()
 
     def _run(self) -> None:
         last_error = None
@@ -583,7 +674,10 @@ class Runtime:
 
             try:
                 if inbox is not None:
-                    if self.client is None or not (messages := self._pending_v1()):
+                    if self._history_write_failed or self.client is None:
+                        continue
+                    if not (messages := self._pending_v1()):
+                        self._idle_dream()
                         continue
                     with self._lock:
                         if self._closed:
@@ -599,8 +693,8 @@ class Runtime:
                             ]
                         control = TurnControl()
                         self._control, self._active_view = control, view
-                    self._accept_v1(messages, view, idle=True)
-                    self._turn(view, control)
+                    initial_ids = self._accept_v1(messages, view, idle=True)
+                    self._turn(view, control, initial_ids)
                     last_error = None
                     continue
                 for notice in notices:
@@ -619,6 +713,8 @@ class Runtime:
                 self._interrupt_v1(f"秘书回合异常：{type(exc).__name__}")
                 message = redact_shell_output(str(exc), self.dotenv_data)
                 error = f"请求异常：{type(exc).__name__}: {message}"
+                if self._history_write_failed:
+                    error += "\n会话写入已暂停，请重启 PalBot。"
                 if inbox is None or error != last_error or self._processing:
                     view.notice(error)
                 last_error = error
@@ -631,6 +727,8 @@ class Runtime:
                         self._closed = True
                         self._wake.set()
                 if control is not None:
+                    if self.compactor is not None:
+                        self._last_activity = self.compactor.clock()
                     view.finished()
                 if after_turn is not None:
                     after_turn()
@@ -664,7 +762,9 @@ class Runtime:
             protected += (*scope.protected_paths, scope.history_root)
         return self.subagents.spawn(instruction, get_workspace(), protected_paths=protected)
 
-    def _turn(self, view: TurnView, control: TurnControl) -> None:
+    def _turn(
+        self, view: TurnView, control: TurnControl, initial_inbox_ids: Collection[str] = (),
+    ) -> None:
         if self.client is None:
             view.notice("API 客户端未初始化，无法发起网络请求。")
             return
@@ -698,6 +798,10 @@ class Runtime:
             search=self.search, fetch=self.fetch, tasks=self.v1_tasks,
             spawn=self._spawn_subagent if self.subagents is not None else None, crons=self.crons,
             before_request=partial(self._inject_v1, view) if self.agent_inbox is not None else None,
+            initial_inbox_ids=initial_inbox_ids, compactor=self.compactor,
+            on_response_boundary=(
+                self._save_response_boundary if self.agent_inbox is not None else None
+            ),
             inbox_inputs=self.agent_inbox is not None,
         )
         if self.agent_inbox is not None:
@@ -741,7 +845,7 @@ def open_runtime(
         runtime = None
         service = None
         try:
-            history = load_history(config.session_path, durable=True)
+            loaded = load_session(config.session_path)
             retained = {
                 data_dir.resolve(), config.session_path.resolve(), DEFAULT_MEDIA_DIR.resolve(),
                 store.task_root, store.db_path.resolve(),
@@ -751,7 +855,8 @@ def open_runtime(
             service = make_tavily_search()
             runtime = Runtime(
                 OpenAI(api_key=config.api_key, base_url=config.base_url),
-                config.model, config.session_path, history, agent_inbox=AgentInbox(store),
+                config.model, config.session_path, loaded.history, agent_inbox=AgentInbox(store),
+                session_metadata=loaded.metadata,
                 cron_path=data_dir / "crons.json",
                 dotenv_data=dotenv_data, sandbox_read_paths=config.sandbox_read_paths,
                 transcriber=transcriber, skill_warnings=skill_warnings,
@@ -760,7 +865,7 @@ def open_runtime(
             runtime.connect_workers(
                 api_key=config.api_key, base_url=config.base_url, environment=os.environ,
             )
-            with app_logging(logger, ui, config, config.session_path, len(history)):
+            with app_logging(logger, ui, config, config.session_path, len(loaded.history)):
                 yield runtime
         finally:
             if runtime is None:

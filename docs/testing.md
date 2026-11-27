@@ -83,3 +83,14 @@ uv run --no-sync --offline --no-env-file pytest tests/test_entrypoint_signals.py
 sh scripts/test_background_workflow.sh
 sh scripts/test_background_workflow.sh tests
 ```
+
+### 上下文压缩
+
+离线用临时 JSONL、任务库和假模型。验证响应组闭合、写入故障、原文投影、正常触发、紧急重试、Dream 期间输入入箱和 Worker 跨班。可在隔离夹具中运行专项或全量。
+
+```sh
+sh scripts/test_background_workflow.sh tests/test_session_compaction.py tests/test_compaction.py tests/test_compaction_runtime.py tests/test_compaction_worker.py
+sh scripts/test_background_workflow.sh tests
+```
+
+真实中转用独立临时目录、合成会话和测试进程内的低阈值。分别观察秘书摘要、保留真实工具调用及结果后的重新请求，以及同一 Worker 会话跨两个班次。核对输出预算、终止输出快照、用量和推理项回放。短历史的验证覆盖协议与调用链，窗口容量仍需另测。实际结果见 [task-104](tasks/task-104.md)。

@@ -67,6 +67,31 @@ def _message_text(item: dict[str, Any]) -> str:
     return "".join(parts)
 
 
+def _field(value: Any, name: str) -> Any:
+    return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+
+
+def _matching_output(snapshot: Any, items: list[dict]) -> bool:
+    if not isinstance(snapshot, list) or len(snapshot) != len(items):
+        return False
+    for expected, item in zip(snapshot, items, strict=True):
+        kind = _field(expected, "type")
+        if not kind or kind != item.get("type"):
+            return False
+        item_id, expected_id = item.get("id"), _field(expected, "id")
+        if item_id and expected_id and item_id != expected_id:
+            return False
+        if kind == "function_call" and any(
+            not item.get(key) or item[key] != _field(expected, key) for key in ("call_id", "name")
+        ):
+            return False
+    return True
+
+
+def _token_count(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
 class TurnAssembler:
     """单回合流装配器：按 output_index 隔离流事件，并在 completed 时严格保序交付。"""
 
@@ -77,12 +102,15 @@ class TurnAssembler:
         on_reasoning_delta: Callable[[str], None] | None = None,
         on_reasoning_done: Callable[[], None] | None = None,
         on_reasoning_summary: Callable[[str], None] | None = None,
+        *,
+        verify_output: bool = False,
     ) -> None:
         self.on_delta = on_delta
         self.on_text = on_text
         self.on_reasoning_delta = on_reasoning_delta
         self.on_reasoning_done = on_reasoning_done
         self.on_reasoning_summary = on_reasoning_summary
+        self.verify_output = verify_output
 
         self.slots: dict[int, OutputSlot] = {}
         self.done_items: list[dict[str, Any]] = []
@@ -92,6 +120,8 @@ class TurnAssembler:
         self.failure: StreamFailure | None = None
         self.usage_cached_tokens: int = 0
         self.usage_input_tokens: int = 0
+        self.response_usage: tuple[int | None, int | None] = (None, None)
+        self.verified_output = False
         self._active_index: int = 0
         self.active_render_slot: int | None = None
 
@@ -258,29 +288,32 @@ class TurnAssembler:
                 )
 
         elif ev_type == "response.completed":
-            self.completed = True
-            # 排空残留的 pending_buffer
-            self._flush_pending_slots()
-            resp = getattr(event, "response", event)
-            u = getattr(resp, "usage", None)
-            self.usage_cached_tokens = (
-                getattr(getattr(u, "input_tokens_details", None), "cached_tokens", 0)
-                or 0
-            )
-            self.usage_input_tokens = getattr(u, "input_tokens", 0) or 0
+            self._complete(getattr(event, "response", event))
 
-            # 收到 completed：按 output_index 升序保序提取全部闭合项
-            sorted_indexes = sorted(self.slots.keys())
-            self.done_items = [
-                self.slots[i].item
-                for i in sorted_indexes
-                if self.slots[i].item is not None
-            ]
-            self.calls = [
-                self.slots[i].raw_call
-                for i in sorted_indexes
-                if self.slots[i].raw_call is not None
-            ]
+    def _complete(self, response: Any) -> None:
+        slots = [self.slots[index] for index in sorted(self.slots)]
+        items = [slot.item for slot in slots if slot.item is not None]
+        if self.verify_output and (output := _field(response, "output")) is not None:
+            # 终止快照用于核对身份，缺项不从快照补出工具调用。
+            if not _matching_output(output, items):
+                self.failure = StreamFailure(
+                    kind="incomplete", code=None, message="模型终止快照与已接收输出不一致",
+                )
+                return
+            self.verified_output = bool(items)
+        self.completed = True
+        self._flush_pending_slots()
+        usage = _field(response, "usage")
+        self.usage_cached_tokens = _token_count(
+            _field(_field(usage, "input_tokens_details"), "cached_tokens"),
+        ) or 0
+        self.response_usage = (
+            _token_count(_field(usage, "input_tokens")),
+            _token_count(_field(usage, "output_tokens")),
+        )
+        self.usage_input_tokens = self.response_usage[0] or 0
+        self.done_items = items
+        self.calls = [slot.raw_call for slot in slots if slot.raw_call is not None]
 
     def _flush_pending_slots(self) -> None:
         """按 output_index 升序排空处于就绪状态的异槽缓冲。"""

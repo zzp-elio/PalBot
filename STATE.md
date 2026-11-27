@@ -6,6 +6,10 @@
 
 ## 当前焦点
 
+- 上下文压缩 V1 [task-101](docs/tasks/task-101.md)–[task-104](docs/tasks/task-104.md) 均为 `done`。秘书自动压缩与 Dream、长期 Worker 跨班接续已接通。隔离全量 1026 项通过，真实中转三组小阈值验证通过。范围和用量见 [task-104 验收](docs/tasks/task-104.md)。
+
+- [决定 044](docs/decisions/044-上下文压缩与空闲Dream.md) 已采纳。101 的 154 项定向回归通过；当时的既有提示词行序断言已由 102 收窄为固定时间说明检查。102 与 103 分别通过 62 项和 118 项定向测试。
+
 - [task-100](docs/tasks/task-100.md) `done`，十个带可选字段的工具统一显式声明 `strict: false`。已通过 Mika 独立审查；隔离回归 239 通过、0 失败、0 跳过，ruff 与 diff 检查通过。仅本地提交不推送；新增九个工具的真实中转行为待实测。
 
 - [task-098](docs/tasks/task-098.md) `done`，仅 `create_cron` 显式发送 `strict: false`。隔离回归 53 通过；用户实测一次性提醒已成功，随后范围扩大见 [task-100](docs/tasks/task-100.md)。
@@ -153,6 +157,10 @@
 - [task-098](docs/tasks/task-098.md) | done | 秘书定时任务（落盘规则与进程内调度）
 - [task-099](docs/tasks/task-099.md) | done | 秘书文字转语音（Telegram 语音气泡）
 - [task-100](docs/tasks/task-100.md) | done | 带可选字段的工具显式声明 Responses strict
+- [task-101](docs/tasks/task-101.md) | done | JSONL 写入可靠性、闭合响应边界与真实用量
+- [task-102](docs/tasks/task-102.md) | done | 共享压缩引擎、安全切分与双角色 Prompt
+- [task-103](docs/tasks/task-103.md) | done | 秘书正常压缩、紧急保护与空闲 Dream
+- [task-104](docs/tasks/task-104.md) | done | 长期 Worker 压缩、跨班次恢复与端到端验收
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
@@ -169,7 +177,6 @@
 - 调研并实现：用一个速度很快的审阅模型判断命令是否该执行（防 LLM 手抖，不是防黑客；需先详细调研，现在不定方案）
 - 调研并实现：记忆系统（参考备忘见 [agent-memory-references](docs/research/agent-memory-references.md)）
 - Skills 第一版见 [task-052](docs/tasks/task-052.md)（[决定 021](docs/decisions/021-Skills第一版.md)）；以下为第一版不做、以后再做：产品说明书 skill（palbot-guide，等 PalBot 稳定后）、skill 安装器与自动学习、项目级 skill、手动调用 `/skill:名字`
-- 调研并实现：上下文压缩（与长期记忆分开；参考备忘同上）
 - 定时任务第一版见 [task-098](docs/tasks/task-098.md)；规则落盘、进程在才触发、关机不补跑。
 - 聊天渠道第一版见 [task-057](docs/tasks/task-057.md) 与 [task-058](docs/tasks/task-058.md)（[决定 024](docs/decisions/024-单后端多入口与Telegram私聊.md)）：同一后端与主会话接入 Telegram owner 私聊；058 覆盖图片、语音/音频和最小相册聚合，普通文档与视频暂不做。[task-059](docs/tasks/task-059.md) 只改善 Telegram 展示层（输入状态、审批卡片、关闭链接预览、命令菜单与本地说明），不改后端。[task-060](docs/tasks/task-060.md) 增加通用中途正文工具，历史不复制 message，见 [决定 025](docs/decisions/025-回合中途正文工具不复制历史消息.md)。[task-061](docs/tasks/task-061.md) 增加通用出站文件工具（第一版只发本地单文件：图片默认预览，需要原文件时用 `as_document`；Telegram 适配层上传，工具经通用回调注入；TUI/CLI 保留普通工具记录、不专门展示路径。实现时收尾 060 文案与测试预期）。[task-062](docs/tasks/task-062.md) 只在 Telegram 适配层为短回复做常见排版（成熟库 + entities，长文仍纯文本拆分），不改历史或后端。以下为第一版不做、以后再做：群聊、webhook、把 TUI 旧对话补发到 Telegram、入站普通文档与视频、出站语音或相册、URL 下载、微信/QQ 等其他渠道、多槽渲染不同的 item 流、Telegram 正文流式，以及表格/公式/长文格式化拆分等完整排版
 - 用户消息记录时间见 [task-063](docs/tasks/task-063.md) 与 [决定 026](docs/decisions/026-用户消息记录时间前缀.md)；以下暂不做：地点感知（不要把本机或服务器所在地说成用户位置）、系统提示里的走动时钟、单独的当前时间工具

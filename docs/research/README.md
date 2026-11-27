@@ -25,6 +25,9 @@
 - [各开源 Agent 内置哪些 skill（决定 021）](skills-builtin.md)
 - [本地语音转写候选实测与 sherpa-onnx Qwen3-ASR（task-054）](stt-local.md)
 - [记忆系统与上下文压缩：参考备忘（尚未建卡）](agent-memory-references.md)
+- [OSS 上下文窗口压缩（Context Compaction）深度调研（2026-11-26）](context-compaction-oss-audit-20261126.md)：覆盖 `oss-ref/` 全 13 仓，重点拆解 Codex 四模式引擎与 Hermes/OpenClaw/OpenCode/Pi/DSH/Comma 等对照
+- [上下文压缩 V1 的 OSS 对照](context-compaction-v1.md) 收录 Pi 等七个项目的固定远程版本证据和 V1 的适用边界。
+- [PalBot 上下文压缩 V1 评审（2026-11-27）](context-compaction-v1-review-20261127.md) 记录本机版本、故障注入反例、采用的简化处理和已知局限。
 - [task-067：前台秘书可交互、后台任务与子 Agent（仅调研，不表示实施获批）](task-067-foreground-secretary-and-workers.md)（含 OSS 对照、三家官方文章，以及 LangChain Deep Agents 来源账本）
 - [task-067 设计草案：前台秘书与后台 Worker（调研后方案，尚未批准实施）](palbot-secretary-and-workers-design.md)
 - [task-067：四个 OSS 完整控制流程只读笔记（Codex，尚未批准实施）](task-067-oss-control-flows.md)

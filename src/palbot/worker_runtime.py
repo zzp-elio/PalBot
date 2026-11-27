@@ -17,6 +17,7 @@ from typing import Any
 from palbot.jobs import JobUnavailable, SharedShellJobs
 from palbot.logs import ToolResult, event
 from palbot.output import deliver_tool_output, read_regular
+from palbot.session import SessionWriteError
 from palbot.subagents import Subagents
 from palbot.task_messages import AgentInbox
 from palbot.task_store import TaskStoreError, repository_key, resolve_workspace
@@ -149,6 +150,9 @@ class V1WorkerSupervisor:
             seq += 1
             try:
                 result = dispatch(request)
+            except SessionWriteError:
+                # Inbox 历史写入结果不确定时，当前班次需要退出，由后续班次重读文件。
+                raise
             except (TaskStoreError, OSError) as exc:
                 send(channel, {"seq": seq, "error": str(exc)})
                 continue
