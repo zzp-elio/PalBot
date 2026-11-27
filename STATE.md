@@ -6,6 +6,8 @@
 
 ## 当前焦点
 
+- [task-105](docs/tasks/task-105.md) `done`，秘书的压缩摘要材料现可复用已有 STT 缓存，定向回归 81 项通过。
+
 - 上下文压缩 V1 [task-101](docs/tasks/task-101.md)–[task-104](docs/tasks/task-104.md) 均为 `done`。秘书自动压缩与 Dream、长期 Worker 跨班接续已接通。隔离全量 1026 项通过，真实中转三组小阈值验证通过。范围和用量见 [task-104 验收](docs/tasks/task-104.md)。
 
 - [决定 044](docs/decisions/044-上下文压缩与空闲Dream.md) 已采纳。101 的 154 项定向回归通过；当时的既有提示词行序断言已由 102 收窄为固定时间说明检查。102 与 103 分别通过 62 项和 118 项定向测试。
@@ -161,6 +163,7 @@
 - [task-102](docs/tasks/task-102.md) | done | 共享压缩引擎、安全切分与双角色 Prompt
 - [task-103](docs/tasks/task-103.md) | done | 秘书正常压缩、紧急保护与空闲 Dream
 - [task-104](docs/tasks/task-104.md) | done | 长期 Worker 压缩、跨班次恢复与端到端验收
+- [task-105](docs/tasks/task-105.md) | done | 压缩摘要材料复用已有语音转写缓存
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）

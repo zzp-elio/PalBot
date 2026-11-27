@@ -224,14 +224,22 @@ class Transcriber:
             temp.seek(0)
             return self._transcribe(None, temp)
 
-    def transcribe(self, media_id: str, audio_path: Path) -> tuple[str | None, str]:
-        """返回文字和失败原因。超时后，后台任务仍会写入缓存。"""
+    def _cache_path(self, media_id: str) -> Path | None:
         digest = media_id.removeprefix("sha256:")
-        cache = (
+        return (
             self.transcripts_dir / f"{digest}.txt"
             if re.fullmatch(r"[a-f0-9]{64}", digest)
             else None
         )
+
+    def read_cached_transcript(self, media_id: str) -> str | None:
+        """仅读取已有转写，供无需启动识别的历史投影使用。"""
+        cache = self._cache_path(media_id)
+        return _read_cache(cache) if cache is not None else None
+
+    def transcribe(self, media_id: str, audio_path: Path) -> tuple[str | None, str]:
+        """返回文字和失败原因。超时后，后台任务仍会写入缓存。"""
+        cache = self._cache_path(media_id)
         if cache is not None and (text := _read_cache(cache)) is not None:
             return text, ""
         if reason := self.unavailable_reason():

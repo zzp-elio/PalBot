@@ -136,6 +136,7 @@ class Runtime:
         self.compactor = Compactor(
             self.session_metadata, "secretary", self._save_compaction,
             partial(redact_shell_output, dotenv_data=self.dotenv_data),
+            read_transcript=getattr(transcriber, "read_cached_transcript", None),
         ) if agent_inbox is not None else None
         self._last_activity = time.monotonic()
         self.sandbox_read_paths = sandbox_read_paths

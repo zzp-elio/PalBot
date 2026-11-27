@@ -1,3 +1,4 @@
+import json
 import queue
 from contextlib import closing
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from palbot.agent import StreamFailedError, agent_loop
 from palbot.compaction import CompactionError, Compactor
 from palbot.runtime import Runtime, TurnView
 from palbot.session import append_compaction, append_items, append_response_boundary, load_session
+from palbot.stt import Transcriber
 from palbot.task_messages import AgentInbox, record_cron_due
 from palbot.task_store import V1TaskStore
 from tests.test_agent import FakeClient, item_done_event
@@ -271,3 +273,61 @@ def test_known_old_input_is_protected_on_reclaim_without_raw_append(tmp_path, in
             record for record in runtime.history if record.get("message_id") == item["message_id"]
         ]
         assert len(matching) == 1
+
+
+def test_compaction_reuses_cached_audio_without_running_asr(tmp_path, inbox, monkeypatch):
+    cache = tmp_path / "transcripts"
+    cache.mkdir()
+    cached = "语音里确认了上线日期"
+    (cache / ("a" * 64 + ".txt")).write_text(cached, encoding="utf-8")
+    (cache / ("c" * 64 + ".txt")).write_bytes(b"\xff")
+    (cache / ("d" * 64 + ".txt")).write_text(" ", encoding="utf-8")
+    (tmp_path / "outside.txt").write_text("目录外的内容", encoding="utf-8")
+    cache_before = {file.name: file.read_bytes() for file in cache.iterdir()}
+    transcriber = Transcriber("none", (), 1, tmp_path / "models", cache)
+
+    def no_asr(*_args, **_kwargs):
+        pytest.fail("压缩只应读取已有缓存")
+
+    monkeypatch.setattr(transcriber, "transcribe", no_asr)
+    audio = {"type": "input_audio", "media_id": "sha256:" + "a" * 64, "file_name": "确认.ogg"}
+    blocks = [
+        audio,
+        *({"type": "input_audio", "media_id": "sha256:" + digit * 64}
+          for digit in ("b", "c", "d")),
+        {"type": "input_audio", "media_id": "sha256:../outside"},
+    ]
+    path = tmp_path / "session.jsonl"
+    history = [
+        {"role": "user", "content": blocks},
+        {**audio, "type": "audio", "role": "user"},
+        {"type": "function_call", "name": "read_file", "call_id": "voice-tool"},
+        {"type": "function_call_output", "call_id": "voice-tool", "output": [audio]},
+    ]
+    append_items(path, history, durable=True)
+    metadata = load_session(path).metadata
+    append_response_boundary(path, metadata, len(history), 590_000, 0)
+    append_items(path, [{"role": "assistant", "content": "留在上下文中的近况"}], durable=True)
+    append_response_boundary(path, metadata, len(history) + 1, 600_000, 0)
+    original = path.read_bytes()
+    loaded = load_session(path)
+    answer = reply("已继续")
+    client = Client([[item_done_event(answer), completed([answer])]], [[terminal("历史摘要")]])
+    replies = queue.Queue()
+    inbox.enqueue_user("tui:next", "接着说")
+    with closing(Runtime(
+        client, "fixture", path, loaded.history, agent_inbox=inbox,
+        session_metadata=loaded.metadata, transcriber=transcriber,
+    )) as runtime:
+        runtime.compactor.keep_tokens = 1
+        runtime.start(TurnView(reply=replies.put))
+        assert replies.get(timeout=4) == "已继续"
+
+    [request] = client.summary.calls
+    rows = json.loads(request["input"][0]["content"])["evicted_history"]
+    assert rows[0]["content"][0] == {**audio, "transcript": cached}
+    assert rows[0]["content"][1:] == blocks[1:]
+    assert rows[1]["transcript"] == cached
+    assert rows[3]["output"] == [{**audio, "transcript": cached}]
+    assert path.read_bytes().startswith(original)
+    assert {file.name: file.read_bytes() for file in cache.iterdir()} == cache_before
