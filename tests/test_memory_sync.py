@@ -2,9 +2,11 @@ import json
 import queue
 import threading
 import time
+from hashlib import sha256
 from io import BytesIO
 from types import SimpleNamespace
 
+import pytest
 from PIL import Image
 
 from palbot import compaction, memory_sync
@@ -13,6 +15,7 @@ from palbot.memory import MemoryServiceError
 from palbot.memory_sync import MemorySync
 from palbot.runtime import Runtime, TurnView
 from palbot.session import append_compaction, append_items, append_response_boundary, load_session
+from palbot.stt import Transcriber
 from palbot.task_messages import AgentInbox
 from palbot.task_store import V1TaskStore
 from tests.test_agent import FakeClient
@@ -232,6 +235,144 @@ def test_runtime_records_normal_end_without_response_boundary(tmp_path):
     finally:
         runtime.close()
         store.close()
+
+
+def test_normal_turn_counts_cached_audio_toward_threshold(tmp_path, monkeypatch):
+    log = tmp_path / "secretary.jsonl"
+    audio = tmp_path / "voice.ogg"
+    raw = b"synthetic audio"
+    audio.write_bytes(raw)
+    cache = tmp_path / "transcripts"
+    cache.mkdir()
+    transcript = "缓存语音" * 1700  # 约 5100 Token，两条才超过默认阈值。
+    cached = cache / f"{sha256(raw).hexdigest()}.txt"
+    cached.write_text(transcript, encoding="utf-8")
+    transcriber = Transcriber("local", (), 1, tmp_path / "models", cache)
+
+    def no_asr():
+        pytest.fail("已有转写应直接读取缓存")
+
+    monkeypatch.setattr(transcriber, "unavailable_reason", no_asr)
+    writes = queue.Queue()
+    memory = client_for(writes.put)
+    sync = MemorySync(log, memory, read_transcript=transcriber.read_cached_transcript)
+    client = FakeClient([answer("第一条已收到"), answer("第二条已收到")])
+    store = V1TaskStore(tmp_path / "tasks.sqlite", tmp_path / "tasks")
+    finished = queue.Queue()
+    view = TurnView(finished=lambda: finished.put(True))
+    runtime = Runtime(
+        client, "fake", log, [], agent_inbox=AgentInbox(store), memory=memory,
+        memory_sync=sync, transcriber=transcriber,
+    )
+    try:
+        runtime.start(view)
+        runtime.submit("第一条语音", view, attachments=[audio])
+        assert finished.get(timeout=3)
+        assert state(sync)["target"] == 0
+        assert writes.empty()
+        runtime.submit("第二条语音", view, attachments=[audio])
+        assert finished.get(timeout=3)
+        assert state(sync)["target"] == log.stat().st_size
+        messages = writes.get(timeout=3)
+        assert [row["role"] for row in messages] == ["user", "assistant", "user", "assistant"]
+        assert json.dumps(messages, ensure_ascii=False).count(transcript) == 2
+        assert transcript not in log.read_text()
+        assert cached.read_text(encoding="utf-8") == transcript
+    finally:
+        runtime.close()
+        store.close()
+
+
+def test_batch_counts_standalone_and_truncated_tool_audio_without_splitting_pairs(tmp_path):
+    log = tmp_path / "secretary.jsonl"
+    writes = queue.Queue()
+    ident = "a" * 64
+    voice = {"type": "audio", "media_id": ident, "file_name": "voice.ogg"}
+    transcript = "记" * 37_000  # 约 27.75K Token。
+    sync = MemorySync(log, client_for(writes.put), read_transcript={ident: transcript}.get)
+    sync.start()
+    try:
+        append_items(log, [
+            voice,
+            {"type": "function_call", "call_id": "recall", "name": "search_memory",
+             "arguments": "r" * 8192},
+            {"type": "function_call_output", "call_id": "recall", "output": [voice]},
+            {"type": "function_call", "call_id": "a", "name": "read_file"},
+            {"type": "function_call_output", "call_id": "a", "output": [voice]},
+            {"type": "function_call", "call_id": "b", "name": "read_file"},
+            {"type": "function_call", "call_id": "c", "name": "read_file"},
+            {"type": "function_call_output", "call_id": "b", "output": [voice, voice]},
+            {"type": "function_call_output", "call_id": "c", "output": "闭合并行调用"},
+            {"role": "user", "content": "下一批"},
+        ], durable=True)
+        expected_log = log.read_bytes()
+        sync.consider(force=True)
+        wait_for(lambda: state(sync)["cursor"] == len(expected_log))
+
+        assert writes.qsize() == 2
+        first, second = writes.get_nowait(), writes.get_nowait()
+        assert first[0]["content"][1]["text"].endswith(transcript)
+        calls = [call["id"] for row in first for call in row.get("tool_calls", [])]
+        assert calls == ["a", "b", "c"]
+        results = [row for row in first if row["role"] == "tool"]
+        assert [row["tool_call_id"] for row in results] == ["a", "b", "c"]
+        tool_audio = [
+            part["text"] for row in results for part in row["content"]
+            if part["text"].startswith("[语音转写")
+        ]
+        assert len(tool_audio) == 3
+        assert all(text.endswith("…[已截断]") and 8190 <= len(text.encode()) <= 8192
+                   for text in tool_audio)
+        assert len(second) == 1 and second[0]["content"][1]["text"] == "下一批"
+        assert log.read_bytes() == expected_log
+    finally:
+        sync.close()
+
+
+def test_unusable_audio_cache_uses_placeholders_without_running_asr(tmp_path, monkeypatch):
+    log = tmp_path / "secretary.jsonl"
+    cache = tmp_path / "transcripts"
+    cache.mkdir()
+    (cache / f"{'b' * 64}.txt").write_bytes(b"\xff")
+    (cache / f"{'c' * 64}.txt").write_text(" \n", encoding="utf-8")
+    original_cache = {file.name: file.read_bytes() for file in cache.iterdir()}
+    transcriber = Transcriber("local", (), 1, tmp_path / "models", cache)
+    audio_files = {
+        "missing.ogg": "a" * 64,
+        "invalid-utf8.ogg": "b" * 64,
+        "blank.ogg": "c" * 64,
+        "bad-id.ogg": "sha256:../outside",
+    }
+
+    def read_cache(ident):
+        assert ident != audio_files["bad-id.ogg"]
+        return transcriber.read_cached_transcript(ident)
+
+    def no_asr(*_args, **_kwargs):
+        pytest.fail("记忆同步只应读取已有转写缓存")
+
+    monkeypatch.setattr(transcriber, "transcribe", no_asr)
+    writes = queue.Queue()
+    sync = MemorySync(log, client_for(writes.put), read_transcript=read_cache)
+    sync.start()
+    try:
+        append_items(log, [{"role": "user", "content": [
+            {"type": "input_audio", "file_name": name, "media_id": ident}
+            for name, ident in audio_files.items()
+        ]}], durable=True)
+        expected_log = log.read_bytes()
+        sync.consider()
+        assert state(sync)["target"] == 0 and writes.empty()
+        sync.consider(force=True)
+        wait_for(lambda: state(sync)["cursor"] == len(expected_log))
+        [message] = writes.get_nowait()
+        assert [part["text"] for part in message["content"][1:]] == [
+            f"[音频 {name} 无转写]" for name in audio_files
+        ]
+        assert log.read_bytes() == expected_log
+        assert {file.name: file.read_bytes() for file in cache.iterdir()} == original_cache
+    finally:
+        sync.close()
 
 
 def test_compactor_registers_pre_summary_eof_and_never_awaits_service(tmp_path, monkeypatch):

@@ -28,6 +28,7 @@ _BATCH_TOKENS = 32_768
 _TOOL_BYTES = 8_192
 _IMAGE_INPUT_BYTES = 24 * 1024 * 1024
 _MEDIA_ID = re.compile(r"(?:sha256:)?[0-9a-f]{64}")
+_AUDIO = ("input_audio", "audio")
 _METADATA = ("response_boundary", "compaction")
 _REASONING = ("reasoning", "reasoning_stale")
 
@@ -45,22 +46,6 @@ def _item(entry: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
-def _estimated_tokens(item: dict[str, Any]) -> int:
-    if not item or item.get("type") in (*_METADATA, *_REASONING):
-        return 0
-    if item.get("type") in ("function_call", "function_call_output"):
-        content = item.get("arguments", item.get("output", ""))
-        return min(_TOOL_BYTES, len(str(content).encode())) // 4 + 8
-    content = item.get("content")
-    if isinstance(content, list):
-        return sum(
-            1024 if part.get("type") in ("input_image", "image")
-            else len(str(part.get("text", "")).encode()) // 4 + 8
-            for part in content if isinstance(part, dict)
-        )
-    return len(str(content or "").encode()) // 4 + 8
-
-
 def _short(text: Any) -> str:
     normalized = text if isinstance(text, str) else json.dumps(text, ensure_ascii=False)
     raw = normalized.encode()
@@ -68,6 +53,60 @@ def _short(text: Any) -> str:
     return normalized if len(raw) <= _TOOL_BYTES else (
         raw[:_TOOL_BYTES - len(marker.encode())].decode(errors="ignore") + marker
     )
+
+
+def _audio_text(
+    part: dict[str, Any], transcript: Callable[[str], str | None] | None,
+) -> str:
+    name = part.get("file_name") or "附件"
+    ident = part.get("media_id")
+    if transcript is not None and isinstance(ident, str) and _MEDIA_ID.fullmatch(ident):
+        cached = transcript(ident)
+        if cached and cached.strip():
+            return f"[语音转写 {name}] {cached}"
+    return f"[音频 {name} 无转写]"
+
+
+def _estimated_tool_list_tokens(
+    output: list[Any], transcript: Callable[[str], str | None] | None,
+) -> int:
+    audio_tokens = 0
+    other_parts = []
+    for part in output:
+        if isinstance(part, dict) and part.get("type") in _AUDIO:
+            # 导出按块截断音频转写，其余内容沿用原有粗估。
+            audio_tokens += len(_short(_audio_text(part, transcript)).encode()) // 4
+        else:
+            other_parts.append(part)
+    return audio_tokens + min(_TOOL_BYTES, len(str(other_parts).encode())) // 4 + 8
+
+
+def _estimated_tokens(
+    item: dict[str, Any], transcript: Callable[[str], str | None] | None,
+) -> int:
+    kind = item.get("type")
+    if not item or kind in (*_METADATA, *_REASONING):
+        return 0
+    if kind in ("function_call", "function_call_output"):
+        content = item.get("arguments", item.get("output", ""))
+        if kind == "function_call_output" and isinstance(content, list):
+            return _estimated_tool_list_tokens(content, transcript)
+        return min(_TOOL_BYTES, len(str(content).encode())) // 4 + 8
+    content = [item] if kind in _AUDIO else item.get("content")
+    if not isinstance(content, list):
+        return len(str(content or "").encode()) // 4 + 8
+    tokens = 0
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        part_kind = part.get("type")
+        if part_kind in ("input_image", "image"):
+            tokens += 1024
+        elif part_kind in _AUDIO:
+            tokens += len(_audio_text(part, transcript).encode()) // 4 + 8
+        else:
+            tokens += len(str(part.get("text", "")).encode()) // 4 + 8
+    return tokens
 
 
 def _content_parts(
@@ -84,17 +123,12 @@ def _content_parts(
             text = part.get("refusal") if kind == "refusal" else part.get("text")
             if isinstance(text, str):
                 parts.append({"type": "text", "text": text})
-        elif kind in ("input_audio", "audio", "input_image", "image"):
+        elif kind in _AUDIO:
+            parts.append({"type": "text", "text": _audio_text(part, transcript)})
+        elif kind in ("input_image", "image"):
             ident = part.get("media_id")
             safe_id = ident if isinstance(ident, str) and _MEDIA_ID.fullmatch(ident) else None
             name = part.get("file_name") or "附件"
-            if kind in ("input_audio", "audio"):
-                cached = transcript(safe_id) if transcript is not None and safe_id else None
-                text = (
-                    f"[语音转写 {name}] {cached}" if cached is not None else f"[音频 {name} 无转写]"
-                )
-                parts.append({"type": "text", "text": text})
-                continue
             path = store.get_file(safe_id) if safe_id else None
             raw = None
             if path is not None and path.is_file() and not path.is_symlink():
@@ -163,9 +197,9 @@ def _export(
                 "role": "tool", "name": "palbot_notification",
                 "content": location + "[后台通知] " + TaskNotification.from_history(item).text,
             })
-        elif item.get("role") in ("user", "assistant") or kind in ("input_audio", "audio"):
+        elif item.get("role") in ("user", "assistant") or kind in _AUDIO:
             role = item.get("role", "user")
-            content = [item] if kind in ("input_audio", "audio") else item.get("content")
+            content = [item] if kind in _AUDIO else item.get("content")
             parts = _content_parts(content, store, transcript)
             if parts:
                 header = "[用户正文]" if role == "user" else "[秘书公开答复]"
@@ -293,7 +327,7 @@ class MemorySync:
                 if (kind == "function_call_output" and isinstance(call_id, str)
                         and call_id in memory_calls):
                     continue
-                tokens += _estimated_tokens(item)
+                tokens += _estimated_tokens(item, self.transcript)
                 if tokens >= self.threshold:
                     return True
         return False
@@ -302,7 +336,7 @@ class MemorySync:
         assert progress.identity is not None
         rows = []
         tokens = 0
-        open_calls = set()
+        open_calls: dict[str, bool] = {}
         end = progress.cursor
         source: Iterator[tuple[int, dict]] = read_session_range(
             self.session, end, progress.target, progress.identity,
@@ -313,12 +347,15 @@ class MemorySync:
                 rows.append(row)
                 item = _item(row)
                 kind = item.get("type")
+                exported = True
                 if isinstance(call_id := item.get("call_id"), str):
                     if kind == "function_call":
-                        open_calls.add(call_id)
+                        exported = item.get("name") != SEARCH_MEMORY
+                        open_calls[call_id] = exported
                     elif kind == "function_call_output":
-                        open_calls.discard(call_id)
-                tokens += _estimated_tokens(item)
+                        exported = open_calls.pop(call_id, True)
+                if exported:
+                    tokens += _estimated_tokens(item, self.transcript)
                 if tokens >= _BATCH_TOKENS and not open_calls:
                     break
         return end, _export(rows, self.media, self.transcript)
