@@ -11,17 +11,26 @@ from dataclasses import dataclass, field
 from io import StringIO
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values, find_dotenv, load_dotenv
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_SESSION_PATH = "~/.palbot/main.jsonl"
 _PERMISSION_MODES = ("manual", "default", "turbo")
 _LOG_LEVELS = frozenset(logging.getLevelNamesMapping())
+_MEMORY_SECRETS = ("MIRIX_API_KEY", "MIRIX_CORE_PG_DSN")
 _SETTING_TYPES = (
     ("model", str), ("base_url", str), ("workspace", str),
     ("permission_mode", str), ("sandbox_terminal", bool), ("sandbox_read_paths", list),
     ("session_path", str), ("log_level", str), ("builtin_skills", bool),
     ("stt_provider", str), ("stt_hotwords", list), ("stt_timeout_s", (int, float)),
+    ("memory_enabled", bool), ("memory_base_url", str), ("memory_user_id", str),
+    ("memory_organization_id", str), ("memory_read_scopes", list),
+    ("memory_namespace", str), ("memory_meta_agent_id", str), ("memory_search_limit", int),
+    ("memory_bm25_enabled", bool), ("memory_passive_enabled", bool),
+    ("memory_extract_soft_tokens", int),
 )
 
 
@@ -71,9 +80,34 @@ def load_environment(dotenv_path: Path | str | None = None) -> dict[str, str | N
     return values
 
 
+def isolate_memory_secrets(values: dict[str, str | None]) -> None:
+    """配置已读取后保留脱敏原值，从子进程继承环境中移走连接凭据。"""
+    for name in _MEMORY_SECRETS:
+        if (value := os.environ.pop(name, None)) is not None:
+            values[name] = value
+
+
 def available_dotenv_names(dotenv_data: Mapping[str, str | None]) -> tuple[str, ...]:
     """只返回当前环境中可供命令使用的 .env 变量名。"""
-    return tuple(sorted(name for name in dotenv_data if name in os.environ))
+    return tuple(sorted(
+        name for name in dotenv_data if name in os.environ and name not in _MEMORY_SECRETS
+    ))
+
+
+@dataclass(frozen=True)
+class MemoryConfig:
+    base_url: str
+    user_id: str
+    organization_id: str
+    read_scopes: tuple[str, ...]
+    namespace: str
+    meta_agent_id: str
+    api_key: str = field(repr=False)
+    core_pg_dsn: str = field(repr=False)
+    search_limit: int = 10
+    bm25_enabled: bool = True
+    passive_enabled: bool = True
+    extract_soft_tokens: int = 8192
 
 
 @dataclass
@@ -91,6 +125,7 @@ class Config:
     stt_provider: str = "local"
     stt_hotwords: tuple[str, ...] = DEFAULT_STT_HOTWORDS
     stt_timeout_s: float = 30.0
+    memory: MemoryConfig | None = None
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
@@ -108,7 +143,9 @@ def _read_settings() -> dict[str, Any]:
     types = dict(_SETTING_TYPES)
     for key, value in settings.items():
         name = key.upper()
-        if name in {"APIKEY", "API_KEY", "TOKEN", "SECRET", "PASSWORD", "OWNER_ID"} or (
+        if name in _MEMORY_SECRETS or name in {
+            "APIKEY", "API_KEY", "TOKEN", "SECRET", "PASSWORD", "OWNER_ID", "MEMORY_CORE_PG_DSN",
+        } or (
             name.endswith(("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_OWNER_ID"))
         ):
             raise SystemExit(f"{path}：{key} 是敏感配置，请放到 .env")
@@ -117,7 +154,7 @@ def _read_settings() -> dict[str, Any]:
         expected = types[key]
         if not isinstance(value, expected):
             type_name = {
-                str: "字符串", bool: "布尔值 true 或 false", list: "字符串数组",
+                str: "字符串", bool: "布尔值 true 或 false", list: "字符串数组", int: "整数",
                 (int, float): "数字",
             }
             raise SystemExit(f"{path}：{key} 应为{type_name[expected]}")
@@ -146,7 +183,63 @@ def _read_settings() -> dict[str, Any]:
     timeout = settings.get("stt_timeout_s", 30.0)
     if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         raise SystemExit(f"{path}：stt_timeout_s 应为大于 0 的有限数字")
+    if any(not isinstance(scope, str) or not scope.strip()
+           for scope in settings.get("memory_read_scopes", ())):
+        raise SystemExit(f"{path}：memory_read_scopes 应为非空字符串的数组")
+    for key, lower, upper in (
+        ("memory_search_limit", 1, 100), ("memory_extract_soft_tokens", 1, None),
+    ):
+        if key in settings:
+            value = settings[key]
+            if isinstance(value, bool) or value < lower or (upper is not None and value > upper):
+                constraint = f"{lower} 到 {upper}" if upper is not None else f"不小于 {lower}"
+                raise SystemExit(f"{path}：{key} 应为{constraint}的整数")
     return settings
+
+
+def _memory_config(
+    settings: Mapping[str, Any], dotenv_data: Mapping[str, str | None],
+) -> MemoryConfig | None:
+    if not settings.get("memory_enabled", False):
+        return None
+    secrets = {name: os.environ.get(name, dotenv_data.get(name)) for name in _MEMORY_SECRETS}
+    required = ("memory_user_id", "memory_organization_id", "memory_namespace",
+                "memory_meta_agent_id")
+    missing = [key for key in required if not settings.get(key, "").strip()]
+    missing.extend(name for name, value in secrets.items() if not value or not value.strip())
+    if not settings.get("memory_read_scopes"):
+        missing.append("memory_read_scopes")
+    if missing:
+        logger.warning("记忆未启用，缺少配置 %s", ", ".join(missing))
+        return None
+    base_url = settings.get("memory_base_url", "http://127.0.0.1:8531").strip().rstrip("/")
+    try:
+        parsed = urlsplit(base_url)
+        port = parsed.port
+        valid_url = (
+            parsed.scheme in ("http", "https") and bool(parsed.hostname)
+            and parsed.username is None and not parsed.query and not parsed.fragment
+            and port != 0
+        )
+    except ValueError:
+        valid_url = False
+    if not valid_url:
+        logger.warning("记忆未启用，memory_base_url 应为不含凭据的 HTTP(S) 地址")
+        return None
+    return MemoryConfig(
+        base_url=base_url,
+        user_id=settings["memory_user_id"].strip(),
+        organization_id=settings["memory_organization_id"].strip(),
+        read_scopes=tuple(scope.strip() for scope in settings["memory_read_scopes"]),
+        namespace=settings["memory_namespace"].strip(),
+        meta_agent_id=settings["memory_meta_agent_id"].strip(),
+        api_key=secrets["MIRIX_API_KEY"] or "",
+        core_pg_dsn=secrets["MIRIX_CORE_PG_DSN"] or "",
+        search_limit=settings.get("memory_search_limit", 10),
+        bm25_enabled=settings.get("memory_bm25_enabled", True),
+        passive_enabled=settings.get("memory_passive_enabled", True),
+        extract_soft_tokens=settings.get("memory_extract_soft_tokens", 8192),
+    )
 
 
 def _session_path(settings: Mapping[str, Any]) -> Path:
@@ -172,7 +265,7 @@ def load_session_path() -> Path:
     return _session_path(_read_settings())
 
 
-def load_config() -> Config:
+def load_config(*, dotenv_data: Mapping[str, str | None] | None = None) -> Config:
     """读取入口已加载的环境变量和用户 TOML，并补齐默认值。"""
     settings = _read_settings()
     required = {
@@ -221,4 +314,5 @@ def load_config() -> Config:
         stt_provider=settings.get("stt_provider", "local"),
         stt_hotwords=tuple(settings.get("stt_hotwords", DEFAULT_STT_HOTWORDS)),
         stt_timeout_s=float(settings.get("stt_timeout_s", 30.0)),
+        memory=_memory_config(settings, dotenv_data or {}),
     )

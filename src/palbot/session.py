@@ -25,6 +25,49 @@ _WORKER_HISTORY_ITEM_CHARS = 400
 _MAINTENANCE_TYPES = ("response_boundary", "compaction")
 
 
+def session_extent(path: Path) -> tuple[tuple[int, int] | None, int]:
+    """返回正常日志文件的身份和长度，供已完成耐久写入的调用方定位 EOF。"""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None, 0
+    if not stat.S_ISREG(info.st_mode):
+        raise SessionFormatError("会话源必须是普通文件")
+    return (info.st_dev, info.st_ino), info.st_size
+
+
+def read_session_range(
+    path: Path, start: int, end: int, identity: tuple[int, int],
+) -> Iterator[tuple[int, dict]]:
+    """读取已确认耐久的字节区间，返回行末位置与原信封。"""
+    with read_regular(path) as stream:
+        info = os.fstat(stream.fileno())
+        if (info.st_dev, info.st_ino) != identity or not 0 <= start <= end <= info.st_size:
+            raise SessionFormatError("会话源或同步范围已变化")
+        for offset in (start, end):
+            if offset:
+                stream.seek(offset - 1)
+                if stream.read(1) != b"\n":
+                    raise SessionFormatError("同步位置未对齐完整行")
+        stream.seek(start)
+        remaining = end - start
+        while remaining:
+            raw = stream.readline(remaining)
+            if not raw or not raw.endswith(b"\n"):
+                raise SessionFormatError("同步区间包含不完整的日志记录")
+            remaining -= len(raw)
+            if not raw.strip():
+                yield end - remaining, {}
+                continue
+            try:
+                entry = json.loads(raw)
+            except (ValueError, RecursionError):
+                raise SessionFormatError("同步区间包含损坏的日志记录") from None
+            if not isinstance(entry, dict) or not entry:
+                raise SessionFormatError("同步区间包含未知的日志记录")
+            yield end - remaining, entry
+
+
 class SessionWriteError(OSError):
     """追加结果不确定，会话需要重新打开。"""
 

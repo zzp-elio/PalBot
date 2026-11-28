@@ -10,8 +10,15 @@ import pytest
 from palbot import agent
 from palbot.agent import StreamFailedError, agent_loop
 from palbot.compaction import CompactionError, Compactor
+from palbot.memory import MemoryServiceError
 from palbot.runtime import Runtime, TurnView
-from palbot.session import append_compaction, append_items, append_response_boundary, load_session
+from palbot.session import (
+    SessionFormatError,
+    append_compaction,
+    append_items,
+    append_response_boundary,
+    load_session,
+)
 from palbot.stt import Transcriber
 from palbot.task_messages import AgentInbox, record_cron_due
 from palbot.task_store import V1TaskStore
@@ -44,6 +51,34 @@ def session_compactor(path, metadata, clock=lambda: 1000):
         lambda boundary, text, _control: append_compaction(path, metadata, boundary, text),
         clock=clock, keep_tokens=1,
     )
+
+
+def test_core_refreshes_only_after_durable_checkpoint_and_preserves_old_on_error(tmp_path, inbox):
+    path = tmp_path / "main.jsonl"
+    loaded = seed(path, 20)
+    calls = []
+
+    def core():
+        assert not runtime._snapshot_lock.locked()
+        calls.append(runtime.session_metadata.checkpoint)
+        if len(calls) == 3:
+            raise MemoryServiceError("隔离读超时")
+        return f"快照 {len(calls)}"
+
+    with closing(Runtime(
+        FakeClient(), "fixture", path, loaded.history, session_metadata=loaded.metadata,
+        agent_inbox=inbox, memory=SimpleNamespace(read_core=core),
+    )) as runtime:
+        runtime._refresh_memory_core()
+        first, second = loaded.metadata.boundaries
+        runtime._save_compaction(first, "较早摘要", None)
+        assert runtime._memory_core() == "快照 2"
+        runtime._save_compaction(second, "最近摘要", None)
+        assert runtime._memory_core() == "快照 2"
+        with pytest.raises(SessionFormatError):
+            runtime._save_compaction(second, "重复摘要", None)
+        assert len(calls) == 3
+        assert calls[1].boundary_id == first and calls[2].boundary_id == second
 
 
 def run_model(client, history, compactor, **kwargs):

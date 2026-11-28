@@ -1,0 +1,270 @@
+import json
+import queue
+import threading
+import time
+from io import BytesIO
+from types import SimpleNamespace
+
+from PIL import Image
+
+from palbot import compaction, memory_sync
+from palbot.media import MediaStore
+from palbot.memory import MemoryServiceError
+from palbot.memory_sync import MemorySync
+from palbot.runtime import Runtime, TurnView
+from palbot.session import append_compaction, append_items, append_response_boundary, load_session
+from palbot.task_messages import AgentInbox
+from palbot.task_store import V1TaskStore
+from tests.test_agent import FakeClient
+from tests.test_compaction_runtime import seed
+from tests.test_v1_runtime import answer
+
+
+def client_for(add, threshold=8192):
+    return SimpleNamespace(
+        settings=SimpleNamespace(
+            base_url="http://127.0.0.1:8531", namespace="isolate", user_id="owner",
+            organization_id="synthetic", meta_agent_id="meta", extract_soft_tokens=threshold,
+        ),
+        read_core=lambda: "", add=add,
+    )
+
+
+def state(sync):
+    return json.loads(sync.path.read_text())
+
+
+def wait_for(condition):
+    deadline = time.monotonic() + 4
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def test_initial_eof_short_tail_and_processed_restart(tmp_path):
+    log = tmp_path / "secretary.jsonl"
+    append_items(log, [{"role": "user", "content": "启用前私有内容"}], durable=True)
+    old_eof = log.stat().st_size
+    writes = queue.Queue()
+    sync = MemorySync(log, client_for(writes.put))
+    sync.start()
+    try:
+        assert state(sync)["cursor"] == state(sync)["target"] == old_eof
+        append_items(log, [{"role": "user", "content": "启用后才进入的偏好"}], durable=True)
+        sync.consider()
+        assert state(sync)["target"] == old_eof
+        sync.consider(force=True)
+        payload = writes.get(timeout=3)
+        text = json.dumps(payload, ensure_ascii=False)
+        assert "启用后才进入的偏好" in text and "启用前私有内容" not in text
+        wait_for(lambda: state(sync)["cursor"] == log.stat().st_size)
+    finally:
+        sync.close()
+    restarted = MemorySync(log, client_for(writes.put))
+    restarted.start()
+    try:
+        assert state(restarted)["cursor"] == log.stat().st_size
+        assert writes.empty()
+    finally:
+        restarted.close()
+
+
+def test_cursor_keeps_new_target_while_old_add_is_inflight(tmp_path):
+    log = tmp_path / "secretary.jsonl"
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def add(rows):
+        calls.append(rows)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(4)
+
+    sync = MemorySync(log, client_for(add))
+    sync.start()
+    try:
+        append_items(log, [{"role": "user", "content": "first"}], durable=True)
+        sync.consider(force=True)
+        assert entered.wait(3)
+        first = state(sync)["target"]
+        loaded = load_session(log)
+        append_response_boundary(log, loaded.metadata, len(loaded.history), 50, 0)
+        append_compaction(log, loaded.metadata, next(iter(loaded.metadata.boundaries)), "压缩摘要")
+        append_items(log, [{"role": "assistant", "content": "second"}], durable=True)
+        expected = log.read_bytes()
+        sync.consider(force=True)
+        assert state(sync)["target"] > first and state(sync)["cursor"] == 0
+        release.set()
+        wait_for(lambda: state(sync)["cursor"] == len(expected))
+        text = json.dumps(calls, ensure_ascii=False)
+        assert len(calls) == 2 and "压缩摘要" not in text and "second" in text
+        assert log.read_bytes() == expected
+    finally:
+        release.set()
+        sync.close()
+
+
+def test_retry_ambiguous_ack_and_stopping_fence(tmp_path, monkeypatch):
+    monkeypatch.setattr(memory_sync, "_RETRY_START_S", 0.02)
+    log = tmp_path / "secretary.jsonl"
+    entries = []
+    entered, release = threading.Event(), threading.Event()
+
+    def add(rows):
+        entries.append(rows)
+        if len(entries) == 1:
+            raise MemoryServiceError("测试写入回执未知")
+        entered.set()
+        assert release.wait(4)
+
+    sync = MemorySync(log, client_for(add))
+    sync.start()
+    append_items(log, [{"role": "user", "content": "retry me"}], durable=True)
+    sync.consider(force=True)
+    try:
+        assert entered.wait(3)
+        assert entries[0] == entries[1]
+        assert state(sync)["cursor"] == 0
+        sync.stop()
+        release.set()
+    finally:
+        release.set()
+        sync.close()
+    assert state(sync)["cursor"] == 0
+    resumed = MemorySync(log, client_for(entries.append))
+    resumed.start()
+    try:
+        wait_for(lambda: state(resumed)["cursor"] == log.stat().st_size)
+        assert entries[2] == entries[0]
+    finally:
+        resumed.close()
+
+
+def test_material_preserves_origin_and_filters_memory_and_reasoning(tmp_path):
+    store = MediaStore(tmp_path / "media")
+    stream = BytesIO()
+    Image.new("RGB", (8, 8), color="red").save(stream, "PNG")
+    image = store.save_file(stream.getvalue(), filename="tiny.png")
+    audio_id = "sha256:" + "f" * 64
+    stamp = "2026-11-28T11:00:00+08:00"
+    log = tmp_path / "secretary.jsonl"
+    writes = queue.Queue()
+    sync = MemorySync(log, client_for(writes.put),
+                      read_transcript=lambda ident: "缓存语音" if ident == audio_id else None)
+    sync.media = store
+    sync.start()
+    try:
+        append_items(log, [
+            {"role": "user", "content": [
+                {"type": "input_image", "media_id": image["media_id"], "file_name": "tiny.png"},
+                {"type": "input_audio", "media_id": audio_id, "file_name": "sample.ogg"},
+                {"type": "input_text", "text": "这条含来源"},
+            ]},
+            {"type": "function_call", "name": "search_memory",
+             "arguments": "不能回灌", "call_id": "a"},
+            {"type": "function_call", "name": "read_file",
+             "arguments": '{"path":"x"}', "call_id": "b"},
+            {"type": "function_call_output", "call_id": "a", "output": "不能回灌的记忆"},
+            {"type": "function_call_output", "call_id": "b", "output": "允许的公开工具结果"},
+            {"type": "reasoning", "encrypted_content": "内部内容"},
+            {"role": "user", "input_source": "task_notification", "content": "worker 汇报"},
+        ], durable=True)
+        # 模拟历史原始 ts，确认转换没有使用同步机器当前时钟。
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        for row in rows:
+            row["ts"] = stamp
+        log.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
+        sync.consider(force=True)
+        messages = writes.get(timeout=3)
+        text = json.dumps(messages, ensure_ascii=False)
+        assert "不能回灌" not in text and "内部内容" not in text
+        assert "缓存语音" in text and stamp in text and "data:image/png;base64" in text
+        assert [row["role"] for row in messages] == ["user", "assistant", "tool", "tool"]
+        assert messages[2]["tool_call_id"] == "b"
+        assert "[后台通知]" in messages[3]["content"]
+    finally:
+        sync.close()
+
+
+def test_filter_only_range_advances_but_corruption_pauses(tmp_path):
+    log = tmp_path / "secretary.jsonl"
+    writes = queue.Queue()
+    sync = MemorySync(log, client_for(writes.put))
+    sync.start()
+    try:
+        append_items(log, [{"type": "reasoning_stale"}], durable=True)
+        sync.consider(force=True)
+        safe_eof = log.stat().st_size
+        wait_for(lambda: state(sync)["cursor"] == safe_eof)
+        assert writes.empty()
+        with log.open("ab") as stream:
+            stream.write(b"broken json\n")
+        expected = log.read_bytes()
+        sync.consider(force=True)
+        wait_for(lambda: sync._progress is None)
+        assert state(sync)["cursor"] == safe_eof
+        assert log.read_bytes() == expected and writes.empty()
+    finally:
+        sync.close()
+
+
+def test_runtime_records_normal_end_without_response_boundary(tmp_path):
+    log = tmp_path / "secretary.jsonl"
+    writes = queue.Queue()
+    memory = client_for(writes.put, threshold=1)
+    sync = MemorySync(log, memory)
+    client = FakeClient([answer("这一回合正常结束")])
+    store = V1TaskStore(tmp_path / "tasks.sqlite", tmp_path / "tasks")
+    inbox = AgentInbox(store)
+    finished = queue.Queue()
+    view = TurnView(finished=lambda: finished.put(True))
+    runtime = Runtime(
+        client, "fake", log, [], agent_inbox=inbox, memory=memory, memory_sync=sync,
+    )
+    try:
+        runtime.start(view)
+        runtime.submit("普通用户正文", view)
+        assert finished.get(timeout=3)
+        messages = writes.get(timeout=3)
+        assert len(messages) == 2
+        assert "response_boundary" not in log.read_text()
+        assert state(sync)["target"] == log.stat().st_size
+    finally:
+        runtime.close()
+        store.close()
+
+
+def test_compactor_registers_pre_summary_eof_and_never_awaits_service(tmp_path, monkeypatch):
+    log = tmp_path / "secretary.jsonl"
+    loaded = seed(log, 900_000)
+    entered, release = threading.Event(), threading.Event()
+    memory = client_for(lambda rows: entered.set() or release.wait(4))
+    sync = MemorySync(log, memory)
+    store = V1TaskStore(tmp_path / "tasks.sqlite", tmp_path / "tasks")
+    runtime = Runtime(
+        FakeClient(), "fake", log, loaded.history, agent_inbox=AgentInbox(store),
+        session_metadata=loaded.metadata, memory=memory, memory_sync=sync,
+    )
+    try:
+        sync.start()
+        append_items(log, [{"role": "user", "content": "压缩触发前的原始尾段"}], durable=True)
+        planned_eof = log.stat().st_size
+
+        def summarize(*args, **kwargs):
+            assert state(sync)["target"] == planned_eof
+            assert entered.wait(3)
+            assert not release.is_set()
+            return "合成摘要"
+
+        monkeypatch.setattr(compaction, "generate_summary", summarize)
+        runtime.compactor.keep_tokens = 1
+        runtime.compactor.maintain(FakeClient(), "fake", loaded.history, (), None, trigger="dream")
+        assert runtime.session_metadata.checkpoint is not None
+        assert log.stat().st_size > planned_eof
+        assert state(sync)["cursor"] < planned_eof
+        release.set()
+        wait_for(lambda: state(sync)["cursor"] == planned_eof)
+    finally:
+        release.set()
+        runtime.close()
+        store.close()

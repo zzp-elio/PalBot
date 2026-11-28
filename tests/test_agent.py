@@ -18,8 +18,9 @@ from openai.types.responses import (
 
 import palbot.agent
 from palbot import stt
-from palbot.agent import StreamIncompleteError, agent_loop, build_input
+from palbot.agent import StreamIncompleteError, agent_loop, build_input, run_tool
 from palbot.media import MediaStore
+from palbot.memory import MemorySearchResult, MemoryServiceError
 from palbot.sandbox import is_seatbelt_available
 from palbot.turn_control import TurnControl, TurnInterrupted
 
@@ -63,6 +64,26 @@ def completed_event(cached: int = 0, input_tokens: int = 100):
         input_tokens_details=SimpleNamespace(cached_tokens=cached),
     )
     return SimpleNamespace(type="response.completed", response=SimpleNamespace(usage=u))
+
+
+def test_memory_tool_returns_error_and_preserves_cancellation():
+    call = SimpleNamespace(name="search_memory", arguments='{"query":"隔离样例"}', call_id="mem")
+
+    def unavailable(query):
+        raise MemoryServiceError("测试服务不可用")
+
+    assert "未知工具" in run_tool(call, jobs=None)
+    assert "测试服务不可用" in run_tool(
+        call, jobs=None, memory=SimpleNamespace(search=unavailable),
+    )
+    control = TurnControl()
+
+    def cancel(query):
+        control.cancel()
+        return MemorySearchResult(())
+
+    with pytest.raises(TurnInterrupted):
+        run_tool(call, control, jobs=None, memory=SimpleNamespace(search=cancel))
 
 
 def test_agent_sends_cached_transcript_on_both_requests(tmp_path, monkeypatch, shell_jobs):

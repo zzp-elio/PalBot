@@ -5,7 +5,13 @@ from pathlib import Path
 import pytest
 from dotenv import dotenv_values
 
-from palbot.config import DEFAULT_STT_HOTWORDS, load_config, load_environment
+from palbot.config import (
+    DEFAULT_STT_HOTWORDS,
+    available_dotenv_names,
+    isolate_memory_secrets,
+    load_config,
+    load_environment,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -15,6 +21,7 @@ def isolated_environment(monkeypatch, tmp_path):
         "PALBOT_API_KEY", "PALBOT_BASE_URL", "PALBOT_MODEL", "PALBOT_WORKSPACE",
         "PALBOT_PERMISSION_MODE", "PALBOT_SANDBOX_TERMINAL", "PALBOT_SANDBOX_READ_PATHS",
         "PALBOT_SESSION_PATH", "PALBOT_LOG_LEVEL", "PALBOT_FAKE_REF",
+        "MIRIX_API_KEY", "MIRIX_CORE_PG_DSN",
     ):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
@@ -57,7 +64,53 @@ def test_load_config_default_workspace(monkeypatch, tmp_path):
     assert cfg.stt_provider == "local"
     assert cfg.stt_hotwords == DEFAULT_STT_HOTWORDS
     assert cfg.stt_timeout_s == 30.0
+    assert cfg.memory is None
     assert not (tmp_path / ".palbot").exists()
+
+
+def test_memory_configuration_uses_private_dotenv_values(tmp_path, monkeypatch):
+    _write_toml(tmp_path, """
+model = "test-model"
+base_url = "http://127.0.0.1:8080/v1"
+memory_enabled = true
+memory_base_url = "http://127.0.0.1:8531/"
+memory_user_id = "test-owner"
+memory_organization_id = "test-org"
+memory_read_scopes = ["private-scope", "another-scope"]
+memory_namespace = "test-memory"
+memory_meta_agent_id = "test-agent"
+memory_search_limit = 7
+memory_bm25_enabled = false
+""")
+    dotenv = tmp_path / ".env"
+    dsn = "postgresql://reader:fake-dsn-password@127.0.0.1/mirix"
+    dotenv.write_text(
+        f"PALBOT_API_KEY=synthetic-palbot-key\nMIRIX_API_KEY=file-key\nMIRIX_CORE_PG_DSN={dsn}\n",
+    )
+    monkeypatch.setenv("MIRIX_API_KEY", "synthetic-preferred-mirix-key")
+    values = load_environment(dotenv)
+    memory = load_config().memory
+    isolate_memory_secrets(values)
+    assert memory is not None
+    assert memory.base_url == "http://127.0.0.1:8531"
+    assert memory.read_scopes == ("private-scope", "another-scope")
+    assert memory.search_limit == 7 and not memory.bm25_enabled
+    assert memory.api_key == "synthetic-preferred-mirix-key"
+    assert memory.core_pg_dsn == dsn
+    assert memory.api_key not in repr(memory) and dsn not in repr(memory)
+    assert available_dotenv_names(values) == ("PALBOT_API_KEY",)
+    assert "MIRIX_API_KEY" not in os.environ and "MIRIX_CORE_PG_DSN" not in os.environ
+
+
+def test_memory_missing_options_only_disable_memory(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("PALBOT_API_KEY", "synthetic-palbot-key")
+    _write_toml(tmp_path, """
+model = "test-model"
+base_url = "http://127.0.0.1:8080/v1"
+memory_enabled = true
+""")
+    assert load_config().memory is None
+    assert "memory_meta_agent_id" in caplog.text
 
 
 def test_load_config_custom_workspace(monkeypatch, tmp_path):
@@ -232,7 +285,11 @@ def test_templates_keep_settings_and_credentials_separate():
         config = tomllib.load(stream)
     assert set(config) == {"model", "base_url"}
     dotenv = dotenv_values(root / ".env.example")
-    assert set(dotenv) == {"PALBOT_API_KEY", "TELEGRAM_BOT_TOKEN", "OWNER_ID", "TAVILY_API_KEY"}
+    assert set(dotenv) == {
+        "PALBOT_API_KEY", "TELEGRAM_BOT_TOKEN", "OWNER_ID", "TAVILY_API_KEY",
+        "MIRIX_API_KEY", "MIRIX_CORE_PG_DSN",
+    }
+    assert not dotenv["MIRIX_API_KEY"] and not dotenv["MIRIX_CORE_PG_DSN"]
     assert dotenv["TELEGRAM_BOT_TOKEN"] == dotenv["OWNER_ID"] == dotenv["TAVILY_API_KEY"] == ""
 
 

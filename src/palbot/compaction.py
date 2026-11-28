@@ -67,6 +67,7 @@ class Compactor:
     keep_tokens: int = KEEP_TOKENS
     retry_at: float = 0
     read_transcript: TranscriptReader | None = None
+    before_summary: Callable[[], None] | None = None
 
     def before_request(
         self, client: Any, model: str, history: list[dict], protected_ids: Collection[str],
@@ -96,6 +97,8 @@ class Compactor:
         )
         failure = "没有可安全压缩的闭合区间"
         if plan is not None:
+            if self.before_summary is not None:
+                self.before_summary()
             for attempt in (1, 2):
                 try:
                     summary = generate_summary(
@@ -313,11 +316,18 @@ def generate_summary(
 
 
 def projected_input(
-    history: list[dict], metadata: SessionMetadata, **wire_options: Any,
+    history: list[dict], metadata: SessionMetadata, *,
+    transient: tuple[int, dict[str, str]] | None = None, **wire_options: Any,
 ) -> list[dict]:
     """普通原文照常回放，检查点摘要仅作为首条 user 历史加入。"""
     checkpoint = metadata.checkpoint
-    raw = history[metadata.boundaries[checkpoint.boundary_id]:] if checkpoint else history
+    start = metadata.boundaries[checkpoint.boundary_id] if checkpoint else 0
+    raw = history[start:] if checkpoint else history
+    if transient is not None:
+        anchor, memory = transient
+        if start < anchor <= len(history):
+            index = anchor - start
+            raw = [*raw[:index], memory, *raw[index:]]
     items = build_input(merge_inbox_user_items(raw), **wire_options)
     if checkpoint is not None:
         items.insert(0, {"role": "user", "content": "[历史摘要，仅供回顾]\n" + checkpoint.summary})

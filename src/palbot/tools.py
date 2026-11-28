@@ -1533,6 +1533,22 @@ TOOLS = [
     ),
 ]
 
+SEARCH_MEMORY = "search_memory"
+SEARCH_MEMORY_TOOL = {
+    "type": "function",
+    "name": SEARCH_MEMORY,
+    "description": "检索长期记忆。旧交流、事实、偏好或项目历史可能有帮助时使用。",
+    "strict": True,
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "说明要找的经历、实体、关系或时间。"},
+        },
+        "required": ["query"],
+        "additionalProperties": False,
+    },
+}
+
 SUBAGENT_SPAWN_TOOL = _tool(
     SPAWN_SUBAGENT,
     "在当前工作区后台派出一次性助手处理短活。立即返回已开始和短 id；无需轮询，"

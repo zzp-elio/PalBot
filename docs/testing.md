@@ -94,3 +94,14 @@ sh scripts/test_background_workflow.sh tests
 ```
 
 真实中转用独立临时目录、合成会话和测试进程内的低阈值。分别观察秘书摘要、保留真实工具调用及结果后的重新请求，以及同一 Worker 会话跨两个班次。核对输出预算、终止输出快照、用量和推理项回放。短历史的验证覆盖协议与调用链，窗口容量仍需另测。实际结果见 [task-104](tasks/task-104.md)。
+
+### MIRIX 长期记忆
+
+离线覆盖 REST 与只读 Core、JSONL 字节游标、压缩前登记、迟到写回和自动召回固定投影。项目隔离脚本全量覆盖共用入口、后台任务和禁用记忆路径。
+
+```sh
+sh scripts/test_background_workflow.sh tests/test_memory.py tests/test_memory_sync.py tests/test_memory_passive.py
+sh scripts/test_background_workflow.sh tests
+```
+
+真实服务使用独立实例和合成会话。先写入两次不同日期的事实及一次更正，触发压缩，收集 sidecar 和回执。用空短期上下文再次提问，并用关闭记忆的会话作对照。记录首响、用量与证据，模拟端口断开和回合停止。运行方式与测量结果见 [本机部署](deployment/mirix-local.md) 和 [V1 验收](research/palbot-mirix-memory-v1-validation.md)。

@@ -2,12 +2,14 @@ import queue
 import threading
 import time
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
 from PIL import Image
 
 from palbot import agent, runtime
+from palbot.memory import MemorySearchResult
 from palbot.runtime import Runtime, TurnView
 from palbot.session import append_items, load_history
 from palbot.task_messages import AgentInbox, record_job_result
@@ -47,14 +49,55 @@ def tool_round(*call_ids, name="list_dir"):
 
 
 @contextmanager
-def running(inbox, path, client, view):
-    secretary = Runtime(client, "fake", path, load_history(path, durable=True), agent_inbox=inbox)
+def running(inbox, path, client, view, **kwargs):
+    secretary = Runtime(
+        client, "fake", path, load_history(path, durable=True), agent_inbox=inbox, **kwargs,
+    )
     secretary.start(view)
     try:
         yield secretary
     finally:
         secretary.close()
         assert secretary.task_handlers_stopped
+
+
+def test_secretary_memory_projects_core_and_keeps_active_tool_history(inbox, tmp_path):
+    call = ResponseFunctionToolCall(
+        id="fc_memory", type="function_call", name="search_memory",
+        arguments='{"query":"项目历史线索"}', call_id="memory",
+    )
+    client = FakeClient([
+        [item_done_event(call), completed_event()], answer("首次答复"), answer("后续答复"),
+    ])
+    reads = []
+    queries = []
+
+    def core():
+        reads.append(True)
+        return '[{"label":"human","value":"稳定偏好"}]'
+
+    def search(query):
+        queries.append(query)
+        return MemorySearchResult(({"memory_type": "semantic", "summary": "历史线索"},))
+
+    replies = queue.Queue()
+    view = TurnView(reply=replies.put)
+    path = tmp_path / "memory.jsonl"
+    with running(inbox, path, client, view, memory=SimpleNamespace(read_core=core, search=search)):
+        assert not client.calls
+        inbox.enqueue_user("synthetic-turn-1", "第一条消息")
+        assert replies.get(timeout=3) == "首次答复"
+        inbox.enqueue_user("synthetic-turn-2", "第二条消息")
+        assert replies.get(timeout=3) == "后续答复"
+    assert reads == [True]
+    assert queries == ["项目历史线索"]
+    assert all("search_memory" in {tool["name"] for tool in req["tools"]} for req in client.calls)
+    assert all("稳定偏好" in req["input"][0]["content"] for req in client.calls)
+    assert "稳定偏好" not in path.read_text()
+    result = next(row for row in load_history(path, durable=True)
+                  if row.get("type") == "function_call_output")
+    assert result["call_id"] == "memory" and "历史线索" in result["output"]
+    assert any(row.get("output") == result["output"] for row in client.calls[-1]["input"])
 
 
 def worker_result(inbox, tmp_path):

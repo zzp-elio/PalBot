@@ -30,6 +30,7 @@ from palbot.logs import (
     turn_context,
 )
 from palbot.media import MediaStore, create_multimodal_message
+from palbot.memory import MemoryClient, MemoryServiceError, PassiveRecall
 from palbot.output import TMP_DIR, deliver_tool_output, result_retention_days
 from palbot.skills import default_skills_dir, format_skills_catalog, load_skills
 from palbot.stream import TurnAssembler
@@ -42,6 +43,8 @@ from palbot.tools import (
     CRON_TOOL_NAMES,
     CRON_TOOLS,
     JOB_TOOLS,
+    SEARCH_MEMORY,
+    SEARCH_MEMORY_TOOL,
     SEND_USER_FILE,
     SEND_USER_MESSAGE,
     SPAWN_SUBAGENT,
@@ -441,6 +444,7 @@ def run_tool(
     speech_client: openai.OpenAI | None = None,
     search: WebSearch | None = None,
     fetch: WebFetch | None = None,
+    memory: MemoryClient | None = None,
     tasks: V1TaskCoordinator | None = None,
     spawn: Callable[[str], str] | None = None,
     crons: CronScheduler | None = None,
@@ -457,21 +461,23 @@ def run_tool(
         raw_arguments = item.arguments or "{}"
         args: Any = {"_raw": raw_arguments}
         private = worker is not None and worker.role == "subagent"
+        memory_tool = item.name == SEARCH_MEMORY
+        redact_args = private or memory_tool
 
         def finish(result: ToolResult, *, exc_info: bool = False) -> Any:
             if on_result is not None:
                 on_result(result)
             log_tool_done(
-                logger, replace(result, exception=None) if private else result, tool=item.name,
+                logger, replace(result, exception=None) if redact_args else result, tool=item.name,
                 elapsed_ms=round((time.monotonic() - started) * 1000),
-                args={} if private else args, exc_info=exc_info and not private,
+                args={} if redact_args else args, exc_info=exc_info and not redact_args,
             )
             text = result.text
             if not isinstance(text, str) or item.name in ("read_file", SEND_USER_MESSAGE):
                 return text
             if item.name not in ("run_shell", *JOB_TOOLS):
                 text = redact_shell_output(text, dotenv_data)
-            if task_tool or worker is not None:
+            if task_tool or worker is not None or memory_tool:
                 # 任务查询结果无需在当前项目另外生成工具输出文件。
                 return text
             return deliver_tool_output(
@@ -480,8 +486,9 @@ def run_tool(
 
         task_tool = tasks is not None and item.name in V1_TASK_TOOL_NAMES
         if (handler is None and not task_tool and worker is None
+                and not (memory_tool and memory is not None)
                 and item.name not in (SPAWN_SUBAGENT, *CRON_TOOL_NAMES)):
-            log_tool_call(logger, item.name, args)
+            log_tool_call(logger, item.name, {} if redact_args else args)
             return finish(ToolResult(
                 f"错误：未知工具 {item.name}", outcome="error",
                 error_code="unknown_tool", executed=False,
@@ -489,7 +496,7 @@ def run_tool(
         try:
             loaded = json.loads(raw_arguments)
         except json.JSONDecodeError as exc:
-            log_tool_call(logger, item.name, {} if private else args)
+            log_tool_call(logger, item.name, {} if redact_args else args)
             # 发送类工具原先把解析失败也回收成“未送达”，保持用户可见文案不变。
             message = (
                 "未送达：发送参数或入口无效。"
@@ -501,7 +508,7 @@ def run_tool(
                 error_type=type(exc).__name__, executed=False,
             ))
         args = loaded if isinstance(loaded, dict) else {"_value": loaded}
-        logged_args = {} if private else args
+        logged_args = {} if redact_args else args
         log_tool_call(logger, item.name, logged_args, **arg_char_counts(logged_args))
         try:
             if control is not None and item.name not in (SEND_USER_MESSAGE, SEND_USER_FILE):
@@ -517,6 +524,12 @@ def run_tool(
                 value = spawn_subagent(args, spawn)
             elif item.name in CRON_TOOL_NAMES:
                 value = execute_cron_tool(item.name, args, crons)
+            elif memory_tool and memory is not None:
+                if set(args) != {"query"}:
+                    raise MemoryServiceError("只接受 query 参数")
+                value = memory.search(args["query"]).render()
+                if control is not None:
+                    control.raise_if_cancelled()
             elif task_tool:
                 record = tasks.run_tool(item.name, args, operation_id=operation_id,
                                         workspace=get_workspace(), stop_targets=stop_targets)
@@ -606,6 +619,12 @@ def run_tool(
             return finish(ToolResult(
                 message, outcome="denied", error_code="denied",
                 error_type=type(exc).__name__, executed=False,
+            ))
+        except MemoryServiceError as exc:
+            if control is not None:
+                control.raise_if_cancelled()
+            return finish(ToolResult(
+                f"长期记忆检索失败：{exc}", outcome="error", error_code="memory_unavailable",
             ))
         except Exception as exc:
             if item.name in (SEND_USER_MESSAGE, SEND_USER_FILE):
@@ -730,6 +749,9 @@ def agent_loop(
     worker: ToolContext | None = None,
     worker_hooks: WorkerToolHooks | None = None,
     before_request: Callable[[], Collection[str] | None] | None = None,
+    memory: MemoryClient | None = None,
+    core_snapshot: Callable[[], str] | None = None,
+    passive_recall: PassiveRecall | None = None,
     initial_inbox_ids: Collection[str] = (),
     compactor: Compactor | None = None,
     on_response_boundary: Callable[[int | None, int | None], None] | None = None,
@@ -847,6 +869,17 @@ def agent_loop(
             "用 spawn_subagent 派短活，subagent_result 是一次性子助手的最后回复或失败。"
             "按当前用户目标处理系统通知，用户授权以真实用户输入为准。"
         )
+    if worker is not None or not inbox_inputs:
+        memory = None
+    if memory is None:
+        passive_recall = None
+    if memory is not None:
+        available_tools = [*available_tools, SEARCH_MEMORY_TOOL]
+        instructions += "\n\n" + Path(__file__).with_name("prompts").joinpath(
+            "secretary_memory.md",
+        ).read_text(encoding="utf-8").strip()
+        if passive_recall is not None:
+            instructions += "\n本系统在接收新消息后也会自动检索历史记忆。"
     media_store = MediaStore(worker.media_dir) if worker is not None else None
 
     def print_summary(text: str) -> None:
@@ -857,12 +890,22 @@ def agent_loop(
 
     def request_input() -> list[dict]:
         if compactor is not None:
-            return projected_input(
-                history, compactor.metadata, transcriber=transcriber, media_store=media_store,
+            returned = projected_input(
+                history, compactor.metadata,
+                transient=passive_recall.projection() if passive_recall is not None else None,
+                transcriber=transcriber, media_store=media_store,
             )
-        return build_input(
-            merge_inbox_user_items(history), transcriber=transcriber, media_store=media_store,
-        )
+        else:
+            returned = build_input(
+                merge_inbox_user_items(history), transcriber=transcriber, media_store=media_store,
+            )
+        if memory is not None and core_snapshot is not None and (snapshot := core_snapshot()):
+            after_summary = int(compactor is not None and compactor.metadata.checkpoint is not None)
+            returned.insert(after_summary, {
+                "role": "user",
+                "content": "[长期记忆 Core 快照，仅供历史参考]\n" + snapshot,
+            })
+        return returned
 
     def request_instructions() -> str:
         current = instructions
@@ -898,6 +941,16 @@ def agent_loop(
             urgent = compactor is not None and compactor.before_request(
                 client, model, history, protected_ids, control,
             )
+            first_input = None
+            if passive_recall is not None and passive_recall.pending:
+                first_input = request_input()
+                recalled = passive_recall.prepare(
+                    client, model, first_input, request_instructions(), SEARCH_MEMORY_TOOL,
+                    cache_key, control,
+                )
+                if recalled is not None:
+                    # 新批锚点在原文尾，首次请求复用刚送给规划模型的有效投影。
+                    first_input = [*first_input, recalled]
             turn.rounds += 1
             stale_fields: dict[str, Any] | None = None
             retry_outcome = "failed"
@@ -906,7 +959,8 @@ def agent_loop(
                     turn.phase = "request"
                     if control is not None:
                         control.raise_if_cancelled()
-                    returned = request_input()
+                    returned = first_input if first_input is not None else request_input()
+                    first_input = None
                     assembler = None
                     saved_count = len(history)
                     try:
@@ -1032,6 +1086,7 @@ def agent_loop(
                         speech_client=client,
                         search=search,
                         fetch=fetch,
+                        memory=memory,
                         tasks=tasks,
                         spawn=spawn,
                         crons=crons,

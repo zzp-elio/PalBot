@@ -33,3 +33,6 @@
 - [task-067：四个 OSS 完整控制流程只读笔记（Codex，尚未批准实施）](task-067-oss-control-flows.md)
 - [task-068 固定轮数复核](pi-agent-loop.md#2026-11-19固定轮数与退出条件复核task-068)：Pi / nanobot 与既有 Hermes 证据对照；[决定 028](../decisions/028-默认不限制模型工具循环轮数.md)。
 - [task-069 Telegram 独立入口退出信号](task-069-telegram-shutdown-signals.md)：已有入口缺少 SIGTERM 清理的源码依据与窄范围开源对照。
+
+- [秘书长期记忆 V1（r2）](palbot-mirix-memory-v1.md) 是实施设计。[审查收口](palbot-mirix-memory-v1-review-resolution.md) 记录用户取舍。[Codex 独立审查](palbot-mirix-memory-v1-independent-review.md)、[初稿 r1](palbot-mirix-memory-v1-r1.md) 与[原审查委托](palbot-mirix-memory-v1-review.md) 供追溯。
+- [秘书长期记忆 V1 本机验收](palbot-mirix-memory-v1-validation.md) 记录隔离服务、压缩与重启恢复、真实首响和图/BM25 对照。

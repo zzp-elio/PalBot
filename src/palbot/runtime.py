@@ -22,7 +22,7 @@ from openai import OpenAI
 
 from palbot.agent import RequestHistory, StreamIncompleteError, agent_loop
 from palbot.compaction import DREAM_IDLE_SECONDS, DREAM_TOKENS, Compactor
-from palbot.config import load_config, load_environment
+from palbot.config import isolate_memory_secrets, load_config, load_environment
 from palbot.crons import CronRule, CronScheduler
 from palbot.input import QueuedInput, merge_queued_inputs
 from palbot.jobs import (
@@ -34,6 +34,8 @@ from palbot.jobs import (
 )
 from palbot.logs import app_logging, event, setup_logging
 from palbot.media import DEFAULT_MEDIA_DIR, create_multimodal_message
+from palbot.memory import MemoryClient, MemoryServiceError, PassiveRecall
+from palbot.memory_sync import MemorySync
 from palbot.output import clean_tool_results, prepare_tmp_dir
 from palbot.session import (
     SessionFormatError,
@@ -124,11 +126,18 @@ class Runtime:
         agent_inbox: AgentInbox | None = None,
         cron_path: Path | None = None,
         session_metadata: SessionMetadata | None = None,
+        memory: MemoryClient | None = None,
+        memory_sync: MemorySync | None = None,
+        passive_recall: PassiveRecall | None = None,
     ) -> None:
         if agent_inbox is not None and agent_inbox.recipient_id != "secretary":
             raise ValueError("Runtime 需要秘书 Inbox")
         self.client = client
         self.model = model
+        self.memory = memory if agent_inbox is not None else None
+        self.memory_sync = memory_sync if self.memory is not None else None
+        self.passive_recall = passive_recall if self.memory is not None else None
+        self._core_snapshot = ""
         self.session_path = session_path
         self.history = history
         self.session_metadata = session_metadata or SessionMetadata()
@@ -137,6 +146,7 @@ class Runtime:
             self.session_metadata, "secretary", self._save_compaction,
             partial(redact_shell_output, dotenv_data=self.dotenv_data),
             read_transcript=getattr(transcriber, "read_cached_transcript", None),
+            before_summary=partial(self._consider_memory, force=True),
         ) if agent_inbox is not None else None
         self._last_activity = time.monotonic()
         self.sandbox_read_paths = sandbox_read_paths
@@ -199,6 +209,8 @@ class Runtime:
         jobs = self.jobs
         if self.crons is not None:
             protected_paths += (self.crons.path.resolve(),)
+        if self.memory_sync is not None:
+            protected_paths += (self.memory_sync.path,)
         coordinator = V1TaskCoordinator(
             store, protected_paths=(self.session_path, jobs.root, *protected_paths),
             history_root=history_root,
@@ -233,6 +245,8 @@ class Runtime:
         if self.v1_dispatch is not None:
             self.v1_dispatch.start()
         set_approval_handler(self._approve)
+        if self.memory_sync is not None:
+            self.memory_sync.start()
         self._thread.start()
 
     def finish_then(self, callback: Callable[[], None]) -> None:
@@ -256,12 +270,16 @@ class Runtime:
             self._closed = True
             self._wake.set()
         self.cancel()
+        if self.memory_sync is not None:
+            self.memory_sync.stop()
         if isinstance(self.jobs, SharedShellJobs):
             self.jobs.request_shutdown()
 
     def close(self) -> None:
         """停止运行时、回收 ShellJobs，并等待回合结束。"""
         self.stop()
+        if self.memory_sync is not None:
+            self.memory_sync.close()
         if self.crons is not None:
             self.crons.close()
         if self.subagents is not None:
@@ -563,6 +581,22 @@ class Runtime:
             except (OSError, SessionFormatError):
                 self._history_write_failed = True
                 raise
+        self._refresh_memory_core()
+
+    def _refresh_memory_core(self) -> None:
+        if self.memory is None:
+            return
+        try:
+            self._core_snapshot = self.memory.read_core()
+        except MemoryServiceError as exc:
+            event(logger, "memory.core_unavailable", level=logging.WARNING, reason=str(exc))
+
+    def _memory_core(self) -> str:
+        return self._core_snapshot
+
+    def _consider_memory(self, *, force: bool = False) -> None:
+        if self.memory_sync is not None and not self._history_write_failed:
+            self.memory_sync.consider(force=force)
 
     def _pending_v1(self) -> list[AgentMessage]:
         now = time.monotonic()
@@ -595,6 +629,8 @@ class Runtime:
         ids = [message.message_id for message in messages]
         self.agent_inbox.claim(ids)
         self._processing.extend(ids)
+        if self.passive_recall is not None:
+            self.passive_recall.accepted(len(self.history))
         if any(message.kind == "user_input" for message in messages):
             self._inbox_wakes = MAX_NOTIFICATION_WAKES
         elif idle:
@@ -657,6 +693,7 @@ class Runtime:
             self._last_activity = compactor.clock()
 
     def _run(self) -> None:
+        self._refresh_memory_core()
         last_error = None
         while True:
             inbox = self.agent_inbox
@@ -761,6 +798,8 @@ class Runtime:
         ))
         if scope is not None:
             protected += (*scope.protected_paths, scope.history_root)
+        if self.memory_sync is not None:
+            protected += (self.memory_sync.path,)
         return self.subagents.spawn(instruction, get_workspace(), protected_paths=protected)
 
     def _turn(
@@ -804,11 +843,14 @@ class Runtime:
                 self._save_response_boundary if self.agent_inbox is not None else None
             ),
             inbox_inputs=self.agent_inbox is not None,
+            memory=self.memory, core_snapshot=self._memory_core,
+            passive_recall=self.passive_recall,
         )
         if self.agent_inbox is not None:
             self.agent_inbox.finish(self._processing)
         if final_text:
             view.reply("\n\n".join(final_text))
+        self._consider_memory()
 
 
 @contextmanager
@@ -832,8 +874,19 @@ def open_runtime(
     """所有启动方式共用配置、初始化与清理。"""
     with instance_lock():
         dotenv_data = load_environment() if dotenv_path is None else load_environment(dotenv_path)
-        config = load_config()
+        try:
+            config = load_config()
+        finally:
+            isolate_memory_secrets(dotenv_data)
         setup_logging(dotenv_data, level=config.log_level)
+        memory = None
+        if config.memory is not None:
+            try:
+                memory = MemoryClient(
+                    config.memory, redact=partial(redact_shell_output, dotenv_data=dotenv_data),
+                )
+            except MemoryServiceError as exc:
+                event(logger, "memory.config_unavailable", level=logging.WARNING, reason=str(exc))
         skill_warnings = prepare_skills(config.builtin_skills)
         transcriber = prepare_transcriber(config, DEFAULT_MEDIA_DIR)
         set_workspace(config.workspace_dir)
@@ -854,6 +907,12 @@ def open_runtime(
             clean_tool_results(config.workspace_dir, retained=retained)
             prepare_tmp_dir(config.workspace_dir, retained=retained)
             service = make_tavily_search()
+            memory_sync = (
+                MemorySync(
+                    config.session_path, memory,
+                    read_transcript=getattr(transcriber, "read_cached_transcript", None),
+                ) if memory is not None else None
+            )
             runtime = Runtime(
                 OpenAI(api_key=config.api_key, base_url=config.base_url),
                 config.model, config.session_path, loaded.history, agent_inbox=AgentInbox(store),
@@ -862,6 +921,11 @@ def open_runtime(
                 dotenv_data=dotenv_data, sandbox_read_paths=config.sandbox_read_paths,
                 transcriber=transcriber, skill_warnings=skill_warnings,
                 search=service, fetch=None if service is None else service.fetch,
+                memory=memory, memory_sync=memory_sync,
+                passive_recall=(
+                    PassiveRecall(memory) if memory is not None and memory.settings.passive_enabled
+                    else None
+                ),
             )
             runtime.connect_workers(
                 api_key=config.api_key, base_url=config.base_url, environment=os.environ,

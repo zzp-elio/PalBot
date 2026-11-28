@@ -31,6 +31,7 @@ def test_worker_model_tools_and_execution_use_same_role_boundary(tmp_path, shell
         call("get_task", "get", task_id="other"),
         call("update_task", "update", task_id="other", title="禁止改名"),
         call("report_to_secretary", "forged", kind="note", text="hi", task_id="other"),
+        call("search_memory", "memory", query="隔离样例"),
     ]
 
     def create(**kwargs):
@@ -47,7 +48,7 @@ def test_worker_model_tools_and_execution_use_same_role_boundary(tmp_path, shell
             return turn(*forbidden)
         results = [item for item in kwargs["input"] if item["type"] == "function_call_output"]
         assert [item["call_id"] for item in results] == [
-            "send", "file", "delegate", "get", "update", "forged",
+            "send", "file", "delegate", "get", "update", "forged", "memory",
         ]
         assert all("权限拒绝" in item["output"] for item in results)
         return turn(reply("已记录"))

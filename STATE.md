@@ -6,6 +6,18 @@
 
 ## 当前焦点
 
+- [task-110](docs/tasks/task-110.md) `done`。秘书长期记忆 V1 完成，隔离全量 1053 项通过。合成数据跑通压缩、重启恢复、主动与自动召回、Worker 汇报及故障降级。真实等待和图/BM25 对照见 [V1 验收](docs/research/palbot-mirix-memory-v1-validation.md)。
+
+- [task-109](docs/tasks/task-109.md) `done`。实际 Inbox 认领驱动固定投影，61 项定向回归通过。合成自动召回正确，首字 28.76 秒，等待体验留 task-110 对照。
+
+- [task-108](docs/tasks/task-108.md) `done`。秘书后台同步和压缩前登记接通，66 项定向回归通过。
+
+- [task-107](docs/tasks/task-107.md) `done`。秘书 Core 快照与主动检索接通，78 项定向回归通过。
+
+- [task-106](docs/tasks/task-106.md) `done`。固定 MIRIX 版本的薄适配层已通过 46 项定向回归，隔离合成数据真实写入并召回，确认图写读、Core 只读和 Procedural 零条目。
+
+- [决定 045](docs/decisions/045-秘书长期记忆接入MIRIX.md) 已采纳。秘书长期记忆按 [task-106](docs/tasks/task-106.md) 至 [task-110](docs/tasks/task-110.md) 实施。设计与取舍见 [r2](docs/research/palbot-mirix-memory-v1.md) 和[审查收口](docs/research/palbot-mirix-memory-v1-review-resolution.md)。
+
 - [task-105](docs/tasks/task-105.md) `done`，秘书的压缩摘要材料现可复用已有 STT 缓存，定向回归 81 项通过。
 
 - 上下文压缩 V1 [task-101](docs/tasks/task-101.md)–[task-104](docs/tasks/task-104.md) 均为 `done`。秘书自动压缩与 Dream、长期 Worker 跨班接续已接通。隔离全量 1026 项通过，真实中转三组小阈值验证通过。范围和用量见 [task-104 验收](docs/tasks/task-104.md)。
@@ -164,6 +176,11 @@
 - [task-103](docs/tasks/task-103.md) | done | 秘书正常压缩、紧急保护与空闲 Dream
 - [task-104](docs/tasks/task-104.md) | done | 长期 Worker 压缩、跨班次恢复与端到端验收
 - [task-105](docs/tasks/task-105.md) | done | 压缩摘要材料复用已有语音转写缓存
+- [task-106](docs/tasks/task-106.md) | done | MIRIX 固定版本部署与薄适配层
+- [task-107](docs/tasks/task-107.md) | done | 秘书 Core 快照与主动记忆检索
+- [task-108](docs/tasks/task-108.md) | done | 秘书原始 JSONL 异步记忆同步
+- [task-109](docs/tasks/task-109.md) | done | 每批 Inbox 被动检索与固定位置投影
+- [task-110](docs/tasks/task-110.md) | done | MIRIX 长期记忆端到端验收与调参
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
@@ -178,7 +195,7 @@
 - 调研并实现：agent team / 子 agent，但是我觉得什么事情应该直接交给当前正在跟我对话的这个“主”Agent，什么事情应该使用agent team，这个是一个应该讨论的事情，要不要设计为Agentic的形式让Agent自己判断？相关调研见 task-067，实施另议
 - 权限等后续事项见 [task-042](docs/tasks/task-042.md) 待讨论备忘，已裁决事项拆入 [task-046](docs/tasks/task-046.md) 至 [task-049](docs/tasks/task-049.md)
 - 调研并实现：用一个速度很快的审阅模型判断命令是否该执行（防 LLM 手抖，不是防黑客；需先详细调研，现在不定方案）
-- 调研并实现：记忆系统（参考备忘见 [agent-memory-references](docs/research/agent-memory-references.md)）
+- 长期记忆 V1 已移入任务索引 task-106～110。旧历史回填、明确忘记及自动整理另议。
 - Skills 第一版见 [task-052](docs/tasks/task-052.md)（[决定 021](docs/decisions/021-Skills第一版.md)）；以下为第一版不做、以后再做：产品说明书 skill（palbot-guide，等 PalBot 稳定后）、skill 安装器与自动学习、项目级 skill、手动调用 `/skill:名字`
 - 定时任务第一版见 [task-098](docs/tasks/task-098.md)；规则落盘、进程在才触发、关机不补跑。
 - 聊天渠道第一版见 [task-057](docs/tasks/task-057.md) 与 [task-058](docs/tasks/task-058.md)（[决定 024](docs/decisions/024-单后端多入口与Telegram私聊.md)）：同一后端与主会话接入 Telegram owner 私聊；058 覆盖图片、语音/音频和最小相册聚合，普通文档与视频暂不做。[task-059](docs/tasks/task-059.md) 只改善 Telegram 展示层（输入状态、审批卡片、关闭链接预览、命令菜单与本地说明），不改后端。[task-060](docs/tasks/task-060.md) 增加通用中途正文工具，历史不复制 message，见 [决定 025](docs/decisions/025-回合中途正文工具不复制历史消息.md)。[task-061](docs/tasks/task-061.md) 增加通用出站文件工具（第一版只发本地单文件：图片默认预览，需要原文件时用 `as_document`；Telegram 适配层上传，工具经通用回调注入；TUI/CLI 保留普通工具记录、不专门展示路径。实现时收尾 060 文案与测试预期）。[task-062](docs/tasks/task-062.md) 只在 Telegram 适配层为短回复做常见排版（成熟库 + entities，长文仍纯文本拆分），不改历史或后端。以下为第一版不做、以后再做：群聊、webhook、把 TUI 旧对话补发到 Telegram、入站普通文档与视频、出站语音或相册、URL 下载、微信/QQ 等其他渠道、多槽渲染不同的 item 流、Telegram 正文流式，以及表格/公式/长文格式化拆分等完整排版

@@ -18,3 +18,16 @@ base_url = "https://your-provider.example.com/v1"
 # stt_provider = "local"  # local | none，首次启动下载本地语音模型
 # stt_hotwords = ["read_file", "STATE.md"]  # 写了就整体替换默认词表
 # stt_timeout_s = 30
+
+# MIRIX 秘书长期记忆。实例、身份和范围设置见 docs/deployment/mirix-local.md。
+# memory_enabled = false
+# memory_base_url = "http://127.0.0.1:8531"
+# memory_user_id = "palbot-owner"
+# memory_organization_id = "实际 MIRIX organization_id"
+# memory_read_scopes = ["实际 client read_scope"]
+# memory_namespace = "local-mirix-v1"
+# memory_meta_agent_id = "实际 MIRIX meta agent ID"
+# memory_search_limit = 10
+# memory_bm25_enabled = true
+# memory_passive_enabled = true
+# memory_extract_soft_tokens = 8192
