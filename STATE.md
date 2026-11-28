@@ -6,6 +6,8 @@
 
 ## 当前焦点
 
+- [task-111](docs/tasks/task-111.md) `todo`。长期记忆 V1 小幅修复：将已有语音转写计入 8K 触发和 32K 批次估算，其他设计保持不变。
+
 - [task-110](docs/tasks/task-110.md) `done`。秘书长期记忆 V1 完成，隔离全量 1053 项通过。合成数据跑通压缩、重启恢复、主动与自动召回、Worker 汇报及故障降级。真实等待和图/BM25 对照见 [V1 验收](docs/research/palbot-mirix-memory-v1-validation.md)。
 
 - [task-109](docs/tasks/task-109.md) `done`。实际 Inbox 认领驱动固定投影，61 项定向回归通过。合成自动召回正确，首字 28.76 秒，等待体验留 task-110 对照。
@@ -181,6 +183,7 @@
 - [task-108](docs/tasks/task-108.md) | done | 秘书原始 JSONL 异步记忆同步
 - [task-109](docs/tasks/task-109.md) | done | 每批 Inbox 被动检索与固定位置投影
 - [task-110](docs/tasks/task-110.md) | done | MIRIX 长期记忆端到端验收与调参
+- [task-111](docs/tasks/task-111.md) | todo | 记忆提取的 Token 估算计入已有语音转写
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
