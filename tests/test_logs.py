@@ -17,14 +17,15 @@ import pytest
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
 from textual.widgets import Input
 
-from palbot import cli, tools, tui
 from palbot import runtime as runtime_module
+from palbot import tools
 from palbot.agent import RequestHistory, StreamFailedError, agent_loop, run_tool
+from palbot.channels import cli, tui
 from palbot.config import load_config, load_environment
+from palbot.context.session import append_items
 from palbot.jobs import ShellJobs
 from palbot.logs import MAX_ARG_VALUE_CHARS, event, format_tool_args, setup_logging, worker_log_path
 from palbot.sandbox import is_seatbelt_available
-from palbot.session import append_items
 from palbot.tavily_search import TavilyError
 from palbot.tools import ApprovalRequest, FileDeliveryError
 from palbot.turn_control import TurnControl, TurnInterrupted
@@ -730,7 +731,7 @@ def test_approval_and_attachment_failures_are_structured(log_home, monkeypatch):
         raise ConnectionError(f"GET https://api.telegram.org/file/bot{bot}/x")
     except ConnectionError as exc:
         log_event(
-            logging.getLogger("palbot.telegram"), "telegram.attachment_failed",
+            logging.getLogger("palbot.channels.telegram"), "telegram.attachment_failed",
             level=logging.WARNING, exc_info=True, stack_only=True,
             error_type=type(exc).__name__, error_code="receive_failed",
         )

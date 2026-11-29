@@ -13,8 +13,9 @@ from uuid import uuid4
 
 import openai
 
-from palbot.compaction import SUMMARY_INSTRUCTION, Compactor, projected_input
 from palbot.config import available_dotenv_names
+from palbot.context.compaction import SUMMARY_INSTRUCTION, Compactor, projected_input
+from palbot.context.wire import build_input, make_stale_marker
 from palbot.crons import CronScheduler
 from palbot.input import QueuedInput, merge_queued_inputs
 from palbot.jobs import ShellJobs, TaskNotification
@@ -31,12 +32,13 @@ from palbot.logs import (
     tool_was_started,
     turn_context,
 )
-from palbot.media import MediaStore, create_multimodal_message
-from palbot.memory import MemoryClient, MemoryServiceError, PassiveRecall
+from palbot.media.store import MediaStore, create_multimodal_message
+from palbot.media.stt import Transcriber
+from palbot.media.tts import TEXT_TO_SPEECH, VoiceDelivery
+from palbot.memory.client import MemoryClient, MemoryServiceError, PassiveRecall
 from palbot.output import TMP_DIR, deliver_tool_output, result_retention_days
 from palbot.skills import default_skills_dir, format_skills_catalog, load_skills
 from palbot.stream import TurnAssembler
-from palbot.stt import Transcriber
 from palbot.task_messages import merge_inbox_user_items
 from palbot.task_store import StopTarget
 from palbot.tasks import V1TaskCoordinator
@@ -75,9 +77,7 @@ from palbot.tools import (
     remember_memory,
     spawn_subagent,
 )
-from palbot.tts import TEXT_TO_SPEECH, VoiceDelivery
 from palbot.turn_control import TurnControl, TurnInterrupted
-from palbot.wire import build_input, make_stale_marker
 
 logger = logging.getLogger(__name__)
 

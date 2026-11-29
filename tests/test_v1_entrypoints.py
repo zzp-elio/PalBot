@@ -14,19 +14,20 @@ import pytest
 from telegram import Update
 from telegram.error import BadRequest, RetryAfter, TimedOut
 
-from palbot import __main__, media
+from palbot import __main__
 from palbot import runtime as runtime_module
-from palbot import telegram as telegram_module
+from palbot.channels import telegram as telegram_module
+from palbot.channels.telegram import TelegramConfig, TelegramEntrance
+from palbot.channels.telegram_inbox import TelegramInbox
+from palbot.channels.tui import PalBotApp, TurnUpdate
+from palbot.context.session import append_items, load_history
 from palbot.jobs import SharedShellJobs
+from palbot.media import store as media
 from palbot.runtime import Runtime, TurnView, open_runtime
-from palbot.session import append_items, load_history
 from palbot.task_messages import AgentInbox
 from palbot.task_schema import V1_SCHEMA_V11
 from palbot.task_store import TaskStoreError, V1TaskStore
 from palbot.tasks import V1TaskCoordinator
-from palbot.telegram import TelegramConfig, TelegramEntrance
-from palbot.telegram_inbox import TelegramInbox
-from palbot.tui import PalBotApp, TurnUpdate
 from palbot.worker_shell import group_alive
 from tests.test_runtime import reply, turn, until
 from tests.test_telegram import _FAKE_TOKEN, _OWNER, attach_fake_bot, fake_environment
@@ -178,7 +179,7 @@ def test_selected_wrong_schema_is_rejected_without_client_or_rewrite(monkeypatch
 
 
 def test_batch_commits_prefix_and_handles_cursor_expiry(tmp_path, monkeypatch, caplog):
-    caplog.set_level(logging.DEBUG, logger="palbot.telegram")
+    caplog.set_level(logging.DEBUG, logger="palbot.channels.telegram")
     with inbox_runtime(tmp_path) as (store, runtime):
         async def drive():
             bot, adapter = attach_fake_bot(runtime)

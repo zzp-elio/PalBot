@@ -6,8 +6,7 @@ from contextlib import closing
 import pytest
 
 from palbot import worker_main
-from palbot.runtime import Runtime, TurnView
-from palbot.session import (
+from palbot.context.session import (
     SessionWriteError,
     append_durable_item,
     append_items,
@@ -15,6 +14,7 @@ from palbot.session import (
     load_session,
     read_worker_history,
 )
+from palbot.runtime import Runtime, TurnView
 from palbot.task_messages import AgentInbox
 from palbot.task_store import V1TaskStore
 from palbot.tool_context import ToolContext

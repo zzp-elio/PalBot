@@ -18,9 +18,9 @@ from openai.types.responses import ResponseFunctionToolCall, ResponseReasoningIt
 
 from palbot import tools
 from palbot.agent import run_tool
+from palbot.context.session import load_history
 from palbot.logs import worker_log_path
 from palbot.runtime import Runtime, TurnView
-from palbot.session import load_history
 from palbot.task_messages import AgentInbox
 from palbot.task_store import V1TaskStore
 from palbot.worker_main import main

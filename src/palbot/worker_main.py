@@ -14,9 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from palbot.agent import agent_loop
-from palbot.compaction import CompactionError, Compactor
-from palbot.logs import ToolResult, current_turn, event, setup_logging, turn_context
-from palbot.session import (
+from palbot.context.compaction import CompactionError, Compactor
+from palbot.context.session import (
     SessionFormatError,
     SessionWriteError,
     append_compaction,
@@ -24,6 +23,7 @@ from palbot.session import (
     append_response_boundary,
     load_session,
 )
+from palbot.logs import ToolResult, current_turn, event, setup_logging, turn_context
 from palbot.tool_context import ToolContext, WorkerToolHooks
 from palbot.tools import _redact_shell_values, _shell_secret_values
 from palbot.turn_control import TurnControl, TurnInterrupted

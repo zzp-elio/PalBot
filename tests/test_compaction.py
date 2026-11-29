@@ -3,8 +3,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from palbot.compaction import CompactionError, generate_summary, prepare_compaction, projected_input
-from palbot.session import (
+from palbot.context.compaction import (
+    CompactionError,
+    generate_summary,
+    prepare_compaction,
+    projected_input,
+)
+from palbot.context.session import (
     SessionMetadata,
     append_compaction,
     append_items,

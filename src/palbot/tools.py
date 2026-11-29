@@ -28,7 +28,8 @@ from palbot.config import load_session_path
 from palbot.crons import CronScheduler
 from palbot.jobs import JobUnavailable, ShellJobs
 from palbot.logs import ToolResult, begin_tool_execution, event
-from palbot.media import DEFAULT_MEDIA_DIR
+from palbot.media.store import DEFAULT_MEDIA_DIR
+from palbot.media.tts import TEXT_TO_SPEECH, text_to_speech
 from palbot.output import MAX_OUTPUT_CHARS, RESULT_DIR, ensure_tmp_dir, result_retention_days
 from palbot.sandbox import is_seatbelt_available, wrap_seatbelt
 from palbot.security import (
@@ -44,7 +45,6 @@ from palbot.tool_context import (
     WorkerToolHooks,
     worker_environment,
 )
-from palbot.tts import TEXT_TO_SPEECH, text_to_speech
 from palbot.turn_control import TurnControl, TurnInterrupted
 
 logger = logging.getLogger(__name__)
@@ -549,7 +549,7 @@ def read_file(
     )
     begin_tool_execution(logger, tool="read_file")
     if public_history:
-        from palbot.session import read_worker_history
+        from palbot.context.session import read_worker_history
 
         if type(offset) is not int or offset < 1 or type(limit) is not int or limit < 1:
             raise ValueError("offset 和 limit 必须是大于 0 的整数")
@@ -566,7 +566,7 @@ def read_file(
 
     ext = full.suffix.lower()
     if ext in SUPPORTED_IMAGE_EXTS or ext in SUPPORTED_AUDIO_EXTS:
-        from palbot.media import MediaStore
+        from palbot.media.store import MediaStore
 
         store = MediaStore(worker.media_dir) if worker is not None else MediaStore()
     if ext in SUPPORTED_IMAGE_EXTS:

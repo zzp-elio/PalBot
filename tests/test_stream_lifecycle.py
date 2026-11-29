@@ -24,8 +24,8 @@ from openai.types.responses import (
 
 import palbot.agent as agent_module
 from palbot.agent import StreamFailedError, StreamIncompleteError, agent_loop
+from palbot.context.wire import build_input, make_stale_marker
 from palbot.stream import TurnAssembler
-from palbot.wire import build_input, make_stale_marker
 
 
 class FakeStreamClient:

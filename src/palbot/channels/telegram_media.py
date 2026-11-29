@@ -13,7 +13,7 @@ import httpx
 from PIL import Image
 from telegram import Bot, Message
 
-from palbot.media import (
+from palbot.media.store import (
     AUDIO_MIME_EXT_MAP,
     IMAGE_MIME_EXT_MAP,
     SUPPORTED_AUDIO_EXTS,

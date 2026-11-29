@@ -4,14 +4,14 @@ from pathlib import Path
 
 from PIL import Image
 
-from palbot.media import MediaStore
-from palbot.session import append_items, load_history
+from palbot.context.session import append_items, load_history
+from palbot.context.wire import to_wire
+from palbot.media.store import MediaStore
 from palbot.tools import (
     ToolPermissionError,
     read_file,
     set_workspace,
 )
-from palbot.wire import to_wire
 
 
 def test_read_file_text(tmp_path: Path):
@@ -44,7 +44,7 @@ def test_read_file_image_and_cas_blob_copy(tmp_path: Path):
         # 临时在 tools.py 内部注入该 media store
         from unittest.mock import patch
 
-        with patch("palbot.media.MediaStore", return_value=store):
+        with patch("palbot.media.store.MediaStore", return_value=store):
             return orig_read_file(path)
 
     res = wrapped_read("diagram.png")
@@ -142,7 +142,7 @@ def test_read_file_audio_and_cas_blob_copy(tmp_path: Path):
 
     import palbot.tools
 
-    with patch("palbot.media.MediaStore", return_value=store):
+    with patch("palbot.media.store.MediaStore", return_value=store):
         res = palbot.tools.read_file("sound.wav")
 
     assert isinstance(res, list)
@@ -159,7 +159,7 @@ def test_read_file_audio_and_cas_blob_copy(tmp_path: Path):
     assert (media_dir / "blobs" / f"{digest}.wav").exists()
 
     # 请求保留工具结果列表，音频在原位置转为文字。
-    from palbot.wire import build_input
+    from palbot.context.wire import build_input
 
     history = [
         {

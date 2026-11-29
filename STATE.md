@@ -216,7 +216,7 @@
 - [task-126](docs/tasks/task-126.md) | done | 按白名单退役旧秘书执行分支
 - [task-127](docs/tasks/task-127.md) | done | 确认无用的辅助接口与测试文档收口
 - [task-128](docs/tasks/task-128.md) | done | 目录边界复核与迁移清单
-- [task-129](docs/tasks/task-129.md) | todo | 渠道与上下文记忆媒体目录整理
+- [task-129](docs/tasks/task-129.md) | done | 渠道与上下文记忆媒体目录整理
 - [task-130](docs/tasks/task-130.md) | todo | 任务账本与Worker执行目录整理
 - [task-131](docs/tasks/task-131.md) | todo | Agent核心与工具目录整理
 - [task-132](docs/tasks/task-132.md) | todo | 目录迁移全量验收与现行导航

@@ -4,8 +4,8 @@ from pathlib import Path
 
 from PIL import Image
 
-from palbot.media import MediaStore
-from palbot.wire import build_input
+from palbot.context.wire import build_input
+from palbot.media.store import MediaStore
 
 
 def test_wire_pure_text():

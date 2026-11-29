@@ -11,12 +11,12 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from palbot.context.session import parse_recorded_at
 from palbot.logs import event
-from palbot.media import MediaStore
-from palbot.session import parse_recorded_at
+from palbot.media.store import MediaStore
 
 if TYPE_CHECKING:
-    from palbot.stt import Transcriber
+    from palbot.media.stt import Transcriber
 
 logger = logging.getLogger(__name__)
 

@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from shutil import rmtree
 
-from palbot.session import sync_directory
+from palbot.context.session import sync_directory
 
 INITIAL_DOCUMENTS = (
     ("agents_md", "agents_path", "AGENTS.md", "工作约定"),

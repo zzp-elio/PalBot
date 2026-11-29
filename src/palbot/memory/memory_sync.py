@@ -16,17 +16,17 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from palbot.jobs import TaskNotification
-from palbot.logs import ToolResult, actor_context, current_call, current_turn, event
-from palbot.media import MediaStore
-from palbot.memory import MemoryClient, MemoryServiceError
-from palbot.session import (
+from palbot.context.session import (
     SessionFormatError,
     parse_recorded_at,
     read_session_range,
     session_extent,
     sync_directory,
 )
+from palbot.jobs import TaskNotification
+from palbot.logs import ToolResult, actor_context, current_call, current_turn, event
+from palbot.media.store import MediaStore
+from palbot.memory.client import MemoryClient, MemoryServiceError
 from palbot.tools import REMEMBER, SEARCH_MEMORY
 
 logger = logging.getLogger(__name__)

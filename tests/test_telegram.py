@@ -19,16 +19,16 @@ from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, Ti
 from telegram.request import HTTPXRequest
 
 from palbot import runtime as runtime_module
-from palbot import telegram as telegram_module
 from palbot import tools
 from palbot.__main__ import main
+from palbot.channels import telegram as telegram_module
+from palbot.channels.telegram import TelegramConfig, TelegramEntrance, load_telegram_config
+from palbot.channels.tui import PalBotApp, SystemNoticeCard
 from palbot.config import Config
+from palbot.context.session import load_history
 from palbot.logs import setup_logging
 from palbot.runtime import Runtime, TurnView
 from palbot.security import SessionApprovals
-from palbot.session import load_history
-from palbot.telegram import TelegramConfig, TelegramEntrance, load_telegram_config
-from palbot.tui import PalBotApp, SystemNoticeCard
 from tests.test_runtime import reply, turn, until
 
 _FAKE_TOKEN = "99999:fake-PalBot-test-token"
@@ -511,7 +511,7 @@ def test_tui_startup_and_shutdown_share_process(monkeypatch, tmp_path, configure
         asyncio.run(drive())
 
     monkeypatch.setattr(PalBotApp, "run", run)
-    from palbot.tui import main as tui_main
+    from palbot.channels.tui import main as tui_main
     with caplog.at_level(logging.WARNING):
         tui_main()
     if configured:
@@ -575,7 +575,7 @@ def test_startup_failure_keeps_token_out_of_diagnostics(
 
 
 def test_tui_keeps_local_turn_after_telegram_exit(monkeypatch, tmp_path):
-    from palbot.tui import main as tui_main
+    from palbot.channels.tui import main as tui_main
 
     fake_environment(monkeypatch, tmp_path)
     model = SimpleNamespace(responses=SimpleNamespace(create=lambda **_: turn(reply("本地回复"))))

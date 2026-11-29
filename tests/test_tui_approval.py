@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
 from textual.widgets import Button, Input, Static
 
+from palbot.channels.tui import ApprovalModal, PalBotApp
 from palbot.security import SessionApprovals
 from palbot.tools import (
     ApprovalRequest,
@@ -25,7 +26,6 @@ from palbot.tools import (
     set_sandbox_terminal,
     set_workspace,
 )
-from palbot.tui import ApprovalModal, PalBotApp
 from palbot.turn_control import TurnControl
 
 

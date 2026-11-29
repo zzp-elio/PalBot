@@ -16,10 +16,10 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import Any
 
+from palbot.context.session import SessionWriteError
 from palbot.jobs import JobUnavailable, SharedShellJobs
 from palbot.logs import ToolResult, actor_context, event, turn_context, worker_log_path
 from palbot.output import deliver_tool_output, read_regular
-from palbot.session import SessionWriteError
 from palbot.subagents import Subagents
 from palbot.task_messages import AgentInbox
 from palbot.task_store import TaskStoreError, V1TaskStore, repository_key, resolve_workspace

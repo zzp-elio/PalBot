@@ -2,8 +2,8 @@ import json
 
 import pytest
 
-from palbot.session import append_items, load_history
-from palbot.wire import build_input
+from palbot.context.session import append_items, load_history
+from palbot.context.wire import build_input
 
 
 def test_load_history_nonexistent(tmp_path):

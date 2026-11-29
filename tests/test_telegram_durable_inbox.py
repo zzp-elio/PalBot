@@ -4,8 +4,8 @@ from types import SimpleNamespace
 import pytest
 from telegram import Update
 
-from palbot.media import MediaStore
-from palbot.telegram_media import MediaRejected, _Attachment, _download
+from palbot.channels.telegram_media import MediaRejected, _Attachment, _download
+from palbot.media.store import MediaStore
 from tests.test_telegram import _OWNER, owner_update
 
 
@@ -44,7 +44,7 @@ def test_media_atomic_publish_rejects_symlink_and_disk_full(tmp_path, monkeypatc
     def full(_fd):
         raise OSError("fixture disk full")
 
-    monkeypatch.setattr("palbot.media.os.fsync", full)
+    monkeypatch.setattr("palbot.media.store.os.fsync", full)
     with pytest.raises(OSError, match="disk full"):
         store.save_file(b"fixture", filename="fixture.png", durable=True)
     assert not list(store.blobs_dir.iterdir()) and not list(store.meta_dir.iterdir())

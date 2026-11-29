@@ -15,11 +15,13 @@ from openai.types.responses import ResponseFunctionToolCall
 from PIL import Image
 from telegram import Update
 
-from palbot import media, telegram_media, tools
+from palbot import tools
+from palbot.channels import telegram_media
+from palbot.channels.telegram import TelegramConfig, TelegramEntrance
+from palbot.channels.tui import PalBotApp, UserMessageCard
+from palbot.context.session import load_history
+from palbot.media import store as media
 from palbot.runtime import Runtime
-from palbot.session import load_history
-from palbot.telegram import TelegramConfig, TelegramEntrance
-from palbot.tui import PalBotApp, UserMessageCard
 from tests.test_runtime import reply, turn, until
 from tests.test_telegram import (
     _FAKE_TOKEN,
@@ -98,7 +100,7 @@ class Chunks(httpx.AsyncByteStream):
 @pytest.fixture
 def downloads(monkeypatch, tmp_path):
     monkeypatch.setattr(media, "DEFAULT_MEDIA_DIR", tmp_path / "media")
-    monkeypatch.setattr("palbot.telegram._ALBUM_WINDOW", 0.08)
+    monkeypatch.setattr("palbot.channels.telegram._ALBUM_WINDOW", 0.08)
     real_client = httpx.AsyncClient
     source = SimpleNamespace(
         files={}, fetched=[], directory=tmp_path / "staging",

@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from palbot import stt
 from palbot.jobs import ShellJobs
+from palbot.media import stt
 from palbot.task_messages import AgentInbox
 from palbot.task_store import V1TaskStore
 

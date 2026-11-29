@@ -41,19 +41,19 @@ from telegram.error import (
 )
 from telegram.ext import Application, ContextTypes
 
-from palbot.logs import actor_context, actor_value, current_turn, event, turn_context
-from palbot.media import create_multimodal_message
-from palbot.output import read_regular
-from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView
-from palbot.task_messages import user_payload
-from palbot.task_store import TaskStoreError
-from palbot.telegram_format import MESSAGE_LIMIT, format_short_message
-from palbot.telegram_inbox import TelegramInbox
-from palbot.telegram_media import (
+from palbot.channels.telegram_format import MESSAGE_LIMIT, format_short_message
+from palbot.channels.telegram_inbox import TelegramInbox
+from palbot.channels.telegram_media import (
     MediaRejected,
     download_attachments,
     media_descriptor,
 )
+from palbot.logs import actor_context, actor_value, current_turn, event, turn_context
+from palbot.media.store import create_multimodal_message
+from palbot.output import read_regular
+from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView
+from palbot.task_messages import user_payload
+from palbot.task_store import TaskStoreError
 from palbot.tools import (
     ApprovalDecision,
     ApprovalRequest,

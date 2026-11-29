@@ -12,8 +12,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from palbot import __main__, telegram, tui
+from palbot import __main__
 from palbot import runtime as runtime_module
+from palbot.channels import telegram, tui
 from palbot.runtime import TurnView
 from palbot.task_store import V1TaskStore
 from palbot.tools import get_workspace
@@ -266,8 +267,8 @@ def test_invalid_env_file_options_stop_before_opening_any_backend(
     for target in (
         "palbot.__main__._run_telegram", "palbot.config.load_environment",
         "palbot.runtime.open_runtime", "palbot.runtime.instance_lock", "palbot.runtime.OpenAI",
-        "palbot.telegram.open_telegram", "palbot.tui.run_history_viewer",
-        "palbot.tui.main", "palbot.cli.main",
+        "palbot.channels.telegram.open_telegram", "palbot.channels.tui.run_history_viewer",
+        "palbot.channels.tui.main", "palbot.channels.cli.main",
     ):
         monkeypatch.setattr(target, forbidden)
     with pytest.raises(SystemExit) as exc:
@@ -291,7 +292,7 @@ def test_history_stays_readonly_after_help_includes_env_file(monkeypatch, tmp_pa
     for target in (
         "palbot.config.load_environment", "palbot.runtime.load_environment",
         "palbot.runtime.open_runtime", "palbot.runtime.instance_lock", "palbot.runtime.OpenAI",
-        "palbot.telegram.open_telegram",
+        "palbot.channels.telegram.open_telegram",
     ):
         monkeypatch.setattr(target, forbidden)
     monkeypatch.setattr(tui, "run_history_viewer", fake_viewer)

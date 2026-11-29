@@ -13,7 +13,7 @@ from httpx2 import Request, Response
 from openai import BadRequestError
 
 from palbot.agent import agent_loop, run_tool
-from palbot.session import append_items, load_history
+from palbot.context.session import append_items, load_history
 from palbot.task_store import V1TaskStore
 from palbot.tasks import V1TaskCoordinator
 from palbot.tool_context import ToolContext

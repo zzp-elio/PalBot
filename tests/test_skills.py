@@ -9,9 +9,10 @@ from types import SimpleNamespace
 import pytest
 from openai.types.responses import ResponseFunctionToolCall
 
-from palbot import cli, tools, tui
 from palbot import runtime as runtime_module
+from palbot import tools
 from palbot.agent import SYSTEM_PROMPT, agent_loop, build_system_prompt
+from palbot.channels import cli, tui
 from palbot.skills import (
     MAX_CATALOG_CHARS,
     Skill,

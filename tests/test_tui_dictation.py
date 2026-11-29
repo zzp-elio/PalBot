@@ -9,7 +9,7 @@ from openai.types.responses import ResponseOutputMessage
 from textual import events
 from textual.widgets import Button, Input, Label
 
-from palbot.tui import PalBotApp
+from palbot.channels.tui import PalBotApp
 
 
 class FakeTranscriber:
@@ -256,7 +256,7 @@ def test_dictation_microphone_failure_only_disables_voice(
 
 
 def test_dictation_close_timeout_unlocks_prompt(tmp_path, microphone, monkeypatch):
-    monkeypatch.setattr("palbot.tui._RECORDING_CLOSE_TIMEOUT", 0.01)
+    monkeypatch.setattr("palbot.channels.tui._RECORDING_CLOSE_TIMEOUT", 0.01)
 
     async def run():
         transcriber = FakeTranscriber()
@@ -301,7 +301,7 @@ def test_dictation_exit_discards_capture_or_result(tmp_path, microphone, during)
 
 
 def test_dictation_while_agent_streams(tmp_path, microphone, monkeypatch):
-    monkeypatch.setattr("palbot.media.DEFAULT_MEDIA_DIR", tmp_path / "media")
+    monkeypatch.setattr("palbot.media.store.DEFAULT_MEDIA_DIR", tmp_path / "media")
     streaming = threading.Event()
     release = threading.Event()
     message = ResponseOutputMessage(

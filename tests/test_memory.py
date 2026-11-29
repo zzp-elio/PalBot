@@ -7,11 +7,11 @@ import httpx
 import psycopg
 import pytest
 
-import palbot.memory as memory_module
+import palbot.memory.client as memory_module
 from palbot.agent import run_tool
 from palbot.config import MemoryConfig
 from palbot.logs import turn_context
-from palbot.memory import MemoryClient, MemorySearchResult, MemoryServiceError, PassiveRecall
+from palbot.memory.client import MemoryClient, MemorySearchResult, MemoryServiceError, PassiveRecall
 
 
 @pytest.fixture

@@ -17,10 +17,10 @@ from openai.types.responses import (
 )
 
 import palbot.agent
-from palbot import stt
 from palbot.agent import StreamIncompleteError, agent_loop, build_input, run_tool
-from palbot.media import MediaStore
-from palbot.memory import MemorySearchResult, MemoryServiceError
+from palbot.media import stt
+from palbot.media.store import MediaStore
+from palbot.memory.client import MemorySearchResult, MemoryServiceError
 from palbot.sandbox import is_seatbelt_available
 from palbot.turn_control import TurnControl, TurnInterrupted
 
@@ -88,7 +88,7 @@ def test_memory_tool_returns_error_and_preserves_cancellation():
 
 def test_agent_sends_cached_transcript_on_both_requests(tmp_path, monkeypatch, shell_jobs):
     media_dir = tmp_path / "media"
-    monkeypatch.setattr("palbot.media.DEFAULT_MEDIA_DIR", media_dir)
+    monkeypatch.setattr("palbot.media.store.DEFAULT_MEDIA_DIR", media_dir)
     ref = MediaStore(media_dir).save_file(b"fake audio", filename="a.wav")
     history = [{"role": "user", "content": [{
         "type": "input_audio", "file_name": "a.wav", "media_id": ref["media_id"],

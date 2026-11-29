@@ -23,10 +23,7 @@ from textual.containers import VerticalScroll
 from textual.widgets import Button, Input, Label
 
 import palbot.__main__
-from palbot.input import QueuedInput
-from palbot.session import load_history
-from palbot.tools import TOOL_HANDLERS
-from palbot.tui import (
+from palbot.channels.tui import (
     AssistantMessageCard,
     CacheStatsCard,
     HistoryInput,
@@ -37,6 +34,9 @@ from palbot.tui import (
     ToolCallCard,
     UserMessageCard,
 )
+from palbot.context.session import load_history
+from palbot.input import QueuedInput
+from palbot.tools import TOOL_HANDLERS
 from palbot.turn_control import TurnControl
 
 
@@ -315,7 +315,7 @@ def test_tui_app_busy_interjection_handling(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("command", ["/mode", "/permission", "/permissions"])
 def test_tui_only_mode_shows_permission_status(tmp_path, monkeypatch, command):
-    monkeypatch.setattr("palbot.media.DEFAULT_MEDIA_DIR", tmp_path / "media")
+    monkeypatch.setattr("palbot.media.store.DEFAULT_MEDIA_DIR", tmp_path / "media")
     monkeypatch.setattr("palbot.runtime.Runtime._turn", lambda *_: None)
 
     async def drive():
@@ -339,7 +339,7 @@ def test_tui_only_mode_shows_permission_status(tmp_path, monkeypatch, command):
 def test_tui_busy_interjection_sends_attachment(tmp_path, monkeypatch, caplog, after_tool, prompt):
     photo = tmp_path / "photo.png"
     Image.new("RGB", (8, 8), "blue").save(photo)
-    monkeypatch.setattr("palbot.media.DEFAULT_MEDIA_DIR", tmp_path / "media")
+    monkeypatch.setattr("palbot.media.store.DEFAULT_MEDIA_DIR", tmp_path / "media")
     monkeypatch.setitem(TOOL_HANDLERS, "read_file", lambda path: "测试工具结果")
     ready = threading.Event()
     released = threading.Event()
@@ -441,8 +441,8 @@ def test_main_routing_behavior(monkeypatch):
     # 1. 传入 --cli 参数时调用 cli_main
     mock_cli = MagicMock()
     mock_tui = MagicMock()
-    monkeypatch.setattr("palbot.cli.main", mock_cli)
-    monkeypatch.setattr("palbot.tui.main", mock_tui)
+    monkeypatch.setattr("palbot.channels.cli.main", mock_cli)
+    monkeypatch.setattr("palbot.channels.tui.main", mock_tui)
     monkeypatch.setattr(sys, "argv", ["palbot", "--cli"])
     palbot.__main__.main()
     mock_cli.assert_called_once()
@@ -733,7 +733,7 @@ def test_tui_stick_to_bottom_scroll_policy(tmp_path):
 
 
 def test_tui_restores_refusal_from_saved_session(tmp_path):
-    from palbot.session import append_items, load_history
+    from palbot.context.session import append_items, load_history
 
     async def _run():
         session_file = tmp_path / "session.jsonl"
@@ -783,7 +783,7 @@ def test_tui_displays_escaped_stream_failure_details(tmp_path, monkeypatch):
 def test_tui_restores_interrupted_refusal_after_restart(tmp_path):
     from types import SimpleNamespace
 
-    from palbot.session import append_items, load_history
+    from palbot.context.session import append_items, load_history
     from palbot.stream import TurnAssembler
 
     async def _run():
@@ -938,7 +938,7 @@ def test_tui_exit_waits_for_current_turn(tmp_path, monkeypatch):
                         break
                     await asyncio.sleep(0.01)
                 assert exit_called.is_set()
-                from palbot.session import load_history
+                from palbot.context.session import load_history
 
                 assert load_history(app.runtime.session_path)[-1]["content"] == "正常完成"
         finally:
@@ -959,7 +959,7 @@ def test_ctrl_q_waits_then_forces_stuck_worker_exit(tmp_path, monkeypatch):
             monkeypatch.setattr(
                 app, "set_timer", lambda delay, callback: scheduled.append((delay, callback))
             )
-            monkeypatch.setattr("palbot.tui.os._exit", lambda code: forced.set())
+            monkeypatch.setattr("palbot.channels.tui.os._exit", lambda code: forced.set())
             app.action_quit_app()
             assert app.runtime.stopping
             assert app.runtime._control.cancelled

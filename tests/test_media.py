@@ -4,8 +4,8 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from palbot import media
-from palbot.media import MediaStore, detect_mime_type
+from palbot.media import store as media
+from palbot.media.store import MediaStore, detect_mime_type
 
 
 def test_detect_mime_type():
@@ -135,7 +135,7 @@ def test_compress_image_if_needed():
 
 
 def test_create_multimodal_message(tmp_path: Path):
-    from palbot.media import create_multimodal_message
+    from palbot.media.store import create_multimodal_message
 
     store = MediaStore(base_dir=tmp_path)
 

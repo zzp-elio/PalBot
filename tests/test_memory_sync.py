@@ -11,14 +11,20 @@ import pytest
 from openai.types.responses import ResponseFunctionToolCall
 from PIL import Image
 
-from palbot import compaction, memory_sync
 from palbot.agent import agent_loop, run_tool
-from palbot.media import MediaStore
-from palbot.memory import MemoryServiceError
-from palbot.memory_sync import MemorySync
+from palbot.context import compaction
+from palbot.context.session import (
+    append_compaction,
+    append_items,
+    append_response_boundary,
+    load_session,
+)
+from palbot.media.store import MediaStore
+from palbot.media.stt import Transcriber
+from palbot.memory import memory_sync
+from palbot.memory.client import MemoryServiceError
+from palbot.memory.memory_sync import MemorySync
 from palbot.runtime import Runtime, TurnView
-from palbot.session import append_compaction, append_items, append_response_boundary, load_session
-from palbot.stt import Transcriber
 from palbot.task_messages import AgentInbox
 from palbot.task_store import V1TaskStore
 from palbot.tool_context import ToolContext

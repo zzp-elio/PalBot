@@ -7,8 +7,8 @@ import os
 
 import pytest
 
-from palbot import session
 from palbot.config import load_history_path
+from palbot.context import session
 
 
 def fingerprint(path):

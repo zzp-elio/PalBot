@@ -2,8 +2,8 @@
 
 import pytest
 
-from palbot import telegram_format
-from palbot.telegram_format import format_short_message
+from palbot.channels import telegram_format
+from palbot.channels.telegram_format import format_short_message
 
 
 def test_formatting_and_utf16_offsets():

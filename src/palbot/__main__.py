@@ -29,8 +29,8 @@ def _run_telegram(dotenv_path: Path | None = None) -> None:
             previous = signal.signal(signum, request_stop)
             resources.callback(signal.signal, signum, previous)
 
+        from palbot.channels.telegram import open_telegram
         from palbot.runtime import open_runtime
-        from palbot.telegram import open_telegram
 
         if stopping:
             return
@@ -85,17 +85,17 @@ def main() -> None:
         if not args.env_file.is_absolute():
             parser.error("--env-file 需要绝对路径")
     if args.history:
-        from palbot.tui import run_history_viewer
+        from palbot.channels.tui import run_history_viewer
 
         run_history_viewer(args.history_file)
     elif args.telegram:
         _run_telegram(args.env_file)
     elif args.cli or not sys.stdin.isatty():
-        from palbot.cli import main as cli_main
+        from palbot.channels.cli import main as cli_main
 
         cli_main()
     else:
-        from palbot.tui import main as tui_main
+        from palbot.channels.tui import main as tui_main
 
         tui_main()
 

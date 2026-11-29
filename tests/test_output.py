@@ -12,9 +12,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from palbot import cli, output, tools, tui
+from palbot import output, tools
 from palbot import runtime as runtime_module
 from palbot.agent import run_tool
+from palbot.channels import cli, tui
 from palbot.config import Config
 
 

@@ -14,9 +14,10 @@ import pytest
 from openai import OpenAI
 from telegram.error import BadRequest
 
-from palbot import tools, tts
+from palbot import tools
 from palbot.agent import agent_loop, run_tool
 from palbot.config import load_config
+from palbot.media import tts
 from palbot.runtime import Runtime, TurnView
 from palbot.tool_context import ToolContext
 from palbot.turn_control import TurnControl
@@ -67,7 +68,7 @@ def fake_openlux(monkeypatch, tmp_path):
 
 
 def test_local_tts_actual_request_and_path(fake_openlux, tmp_path, caplog):
-    caplog.set_level(logging.INFO, logger="palbot.tts")
+    caplog.set_level(logging.INFO, logger="palbot.media.tts")
     client, body, calls, credential = fake_openlux
     outcome = []
     result = run_tool(call("text_to_speech", text="恭喜完成！"), jobs=None, speech_client=client,

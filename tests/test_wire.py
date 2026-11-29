@@ -6,10 +6,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from palbot import media, session
 from palbot.agent import build_system_prompt
-from palbot.compaction import projected_input
-from palbot.wire import build_input, format_recorded_time, make_stale_marker, to_wire
+from palbot.context import session
+from palbot.context.compaction import projected_input
+from palbot.context.wire import build_input, format_recorded_time, make_stale_marker, to_wire
+from palbot.media import store as media
 
 RECORDED_AT = "2026-11-15T10:31:59.123456+08:00"
 PREFIX = "[2026-11-15 10:31 UTC+08:00]"

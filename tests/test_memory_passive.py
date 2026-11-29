@@ -7,11 +7,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from palbot import agent, memory
-from palbot.compaction import projected_input
-from palbot.memory import RECALL_PLAN_TOOL, MemorySearchResult, MemoryServiceError, PassiveRecall
+from palbot import agent
+from palbot.context.compaction import projected_input
+from palbot.context.session import CompactionCheckpoint, SessionMetadata
+from palbot.memory import client as memory
+from palbot.memory.client import (
+    RECALL_PLAN_TOOL,
+    MemorySearchResult,
+    MemoryServiceError,
+    PassiveRecall,
+)
 from palbot.runtime import Runtime, TurnView
-from palbot.session import CompactionCheckpoint, SessionMetadata
 from palbot.task_messages import AgentInbox, record_cron_due
 from palbot.task_store import V1TaskStore
 from palbot.tools import SEARCH_MEMORY_TOOL

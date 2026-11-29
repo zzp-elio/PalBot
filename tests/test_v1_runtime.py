@@ -9,9 +9,9 @@ from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessa
 from PIL import Image
 
 from palbot import agent, runtime
-from palbot.memory import MemorySearchResult
+from palbot.context.session import append_items, load_history
+from palbot.memory.client import MemorySearchResult
 from palbot.runtime import Runtime, TurnView
-from palbot.session import append_items, load_history
 from palbot.task_messages import AgentInbox, record_job_result
 from palbot.task_store import V1TaskStore
 from tests.test_agent import FakeClient, completed_event, item_done_event

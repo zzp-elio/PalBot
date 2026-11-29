@@ -21,8 +21,17 @@ from uuid import uuid4
 from openai import OpenAI
 
 from palbot.agent import RequestHistory, StreamIncompleteError, agent_loop
-from palbot.compaction import DREAM_IDLE_SECONDS, DREAM_TOKENS, Compactor
 from palbot.config import isolate_memory_secrets, load_config, load_environment
+from palbot.context.compaction import DREAM_IDLE_SECONDS, DREAM_TOKENS, Compactor
+from palbot.context.session import (
+    SessionFormatError,
+    SessionMetadata,
+    SessionWriteError,
+    append_compaction,
+    append_items,
+    append_response_boundary,
+    load_session,
+)
 from palbot.crons import CronRule, CronScheduler
 from palbot.input import QueuedInput, merge_queued_inputs
 from palbot.jobs import (
@@ -41,21 +50,13 @@ from palbot.logs import (
     setup_logging,
     turn_context,
 )
-from palbot.media import DEFAULT_MEDIA_DIR, create_multimodal_message
-from palbot.memory import MemoryClient, MemoryServiceError, PassiveRecall
-from palbot.memory_sync import MemorySync
+from palbot.media.store import DEFAULT_MEDIA_DIR, create_multimodal_message
+from palbot.media.stt import Transcriber, prepare_transcriber
+from palbot.media.tts import VoiceDelivery
+from palbot.memory.client import MemoryClient, MemoryServiceError, PassiveRecall
+from palbot.memory.memory_sync import MemorySync
 from palbot.output import clean_tool_results, prepare_tmp_dir
-from palbot.session import (
-    SessionFormatError,
-    SessionMetadata,
-    SessionWriteError,
-    append_compaction,
-    append_items,
-    append_response_boundary,
-    load_session,
-)
 from palbot.skills import prepare_skills
-from palbot.stt import Transcriber, prepare_transcriber
 from palbot.subagents import Subagents
 from palbot.task_messages import AgentInbox, AgentMessage, record_cron_due, user_payload
 from palbot.task_notifications import QUEUE_REASONS, V1TaskDispatch
@@ -79,7 +80,6 @@ from palbot.tools import (
     set_sandbox_terminal,
     set_workspace,
 )
-from palbot.tts import VoiceDelivery
 from palbot.turn_control import TurnControl, TurnInterrupted
 
 logger = logging.getLogger(__name__)

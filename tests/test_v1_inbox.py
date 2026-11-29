@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from palbot.session import append_durable_item, append_items, load_history
+from palbot.context.session import append_durable_item, append_items, load_history
 from palbot.task_messages import AgentInbox
 from palbot.task_store import TaskStoreError, V1TaskStore
 

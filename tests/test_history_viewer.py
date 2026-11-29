@@ -11,7 +11,8 @@ from textual.containers import VerticalScroll
 from textual.widgets import Input, Static
 
 from palbot import __main__ as entrypoint
-from palbot import session, tui
+from palbot.channels import tui
+from palbot.context import session
 from tests.test_runtime import until
 from tests.test_session_readonly import fingerprint, forbid
 
@@ -45,9 +46,10 @@ def test_explicit_cli_viewer_skips_config_backend_and_other_history(tmp_path, mo
         "palbot.config.load_environment", "palbot.config.load_config", "palbot.config._read_toml",
         "palbot.config.load_dotenv", "palbot.config.dotenv_values",
         "palbot.runtime.load_environment", "palbot.runtime.OpenAI", "palbot.runtime.instance_lock",
-        "palbot.runtime.open_runtime", "palbot.telegram.open_telegram", "palbot.tui.OpenAI",
-        "palbot.tui.open_runtime", "palbot.tui.Runtime", "palbot.session.load_history",
-        "palbot.session.append_items",
+        "palbot.runtime.open_runtime", "palbot.channels.telegram.open_telegram",
+        "palbot.channels.tui.OpenAI", "palbot.channels.tui.open_runtime",
+        "palbot.channels.tui.Runtime",
+        "palbot.context.session.load_history", "palbot.context.session.append_items",
     ):
         monkeypatch.setattr(hook, forbid)
     opens = []

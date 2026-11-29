@@ -18,16 +18,16 @@ from PIL import Image
 from textual import events
 from textual.widgets import Button, Label
 
-from palbot.media import (
+from palbot.channels.tui import PalBotApp
+from palbot.context.session import load_history
+from palbot.context.wire import build_input, format_recorded_time, to_wire
+from palbot.media.store import (
     MediaStore,
     create_multimodal_message,
 )
 from palbot.runtime import Runtime, TurnView
-from palbot.session import load_history
 from palbot.task_messages import AgentInbox
 from palbot.task_store import V1TaskStore
-from palbot.tui import PalBotApp
-from palbot.wire import build_input, format_recorded_time, to_wire
 from tests.test_agent import FakeClient
 from tests.test_v1_runtime import answer
 
@@ -196,7 +196,7 @@ def test_tui_attachment_tray_and_input_interception(
     sample_png: Path, sample_png2: Path, tmp_path: Path, monkeypatch,
 ):
     """测试路径回车、快捷指令、点击移除和提交重置。"""
-    monkeypatch.setattr("palbot.media.DEFAULT_MEDIA_DIR", tmp_path / "media")
+    monkeypatch.setattr("palbot.media.store.DEFAULT_MEDIA_DIR", tmp_path / "media")
     async def _run():
         session_file = tmp_path / "session.jsonl"
         app = PalBotApp(
@@ -413,7 +413,7 @@ def test_tui_attachment_click_updates_status_and_excludes_removed_media(
     tmp_path, sample_png, sample_wav, monkeypatch,
 ):
     media_dir = tmp_path / "media"
-    monkeypatch.setattr("palbot.media.DEFAULT_MEDIA_DIR", media_dir)
+    monkeypatch.setattr("palbot.media.store.DEFAULT_MEDIA_DIR", media_dir)
     store = MediaStore(media_dir)
     calls = []
 

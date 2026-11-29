@@ -3,9 +3,9 @@ import threading
 
 import pytest
 
-from palbot import cli
 from palbot import runtime as runtime_module
-from palbot.cli import cli_approval_handler, flush_pending_tty_input, suppress_echo
+from palbot.channels import cli
+from palbot.channels.cli import cli_approval_handler, flush_pending_tty_input, suppress_echo
 from palbot.config import Config
 from palbot.input import drain_queue_steer, drain_queued_inputs
 from palbot.tools import ApprovalRequest
@@ -110,7 +110,7 @@ def test_cli_only_mode_shows_permission_status(tmp_path, monkeypatch, capsys, co
     monkeypatch.setattr(runtime_module, "load_environment", dict)
     monkeypatch.setattr(runtime_module, "setup_logging", lambda *args, **kwargs: None)
     monkeypatch.setattr(runtime_module, "OpenAI", lambda **kwargs: object())
-    monkeypatch.setattr("palbot.media.DEFAULT_MEDIA_DIR", tmp_path / "media")
+    monkeypatch.setattr("palbot.media.store.DEFAULT_MEDIA_DIR", tmp_path / "media")
     # 等 CLI 进入空闲读输入的分支，避免把斜杠命令作为排队的旧输入合并。
     waiting = threading.Event()
     monkeypatch.setattr(cli, "flush_pending_tty_input", waiting.set)

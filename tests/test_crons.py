@@ -15,7 +15,7 @@ from openai import OpenAI
 
 from palbot.agent import agent_loop, run_tool
 from palbot.crons import SHANGHAI, TICK_SECONDS, CronSchedule, CronScheduler
-from palbot.memory_sync import MemorySync
+from palbot.memory.memory_sync import MemorySync
 from palbot.runtime import Runtime, TurnView
 from palbot.task_messages import AgentInbox, record_cron_due, record_subagent_result
 from palbot.task_schema import V1_SCHEMA_V12

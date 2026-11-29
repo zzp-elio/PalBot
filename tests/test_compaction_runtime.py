@@ -9,17 +9,17 @@ import pytest
 
 from palbot import agent
 from palbot.agent import StreamFailedError, agent_loop
-from palbot.compaction import CompactionError, Compactor
-from palbot.memory import MemoryServiceError
-from palbot.runtime import Runtime, TurnView
-from palbot.session import (
+from palbot.context.compaction import CompactionError, Compactor
+from palbot.context.session import (
     SessionFormatError,
     append_compaction,
     append_items,
     append_response_boundary,
     load_session,
 )
-from palbot.stt import Transcriber
+from palbot.media.stt import Transcriber
+from palbot.memory.client import MemoryServiceError
+from palbot.runtime import Runtime, TurnView
 from palbot.task_messages import AgentInbox, record_cron_due
 from palbot.task_store import V1TaskStore
 from tests.test_agent import FakeClient, item_done_event

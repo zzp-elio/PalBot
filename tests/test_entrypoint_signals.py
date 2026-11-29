@@ -14,7 +14,7 @@ import pytest
 from telegram.error import BadRequest, InvalidToken, NetworkError
 
 from palbot import __main__, runtime
-from palbot import telegram as telegram_module
+from palbot.channels import telegram as telegram_module
 from palbot.task_messages import AgentInbox
 from palbot.task_store import V1TaskStore
 
@@ -276,7 +276,7 @@ def test_startup_error_propagates_and_restores_signal_handlers(monkeypatch):
     (["--cli"], True, "cli"), ([], False, "cli"), ([], True, "tui"),
 ])
 def test_other_modes_preserve_dispatch_and_signal_handlers(monkeypatch, args, tty, expected):
-    from palbot import cli, tui
+    from palbot.channels import cli, tui
 
     modes = []
     monkeypatch.setattr(cli, "main", lambda: modes.append("cli"))

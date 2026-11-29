@@ -13,11 +13,12 @@ from types import SimpleNamespace
 import av
 import pytest
 
-from palbot import cli, stt, tui
 from palbot import runtime as runtime_module
+from palbot.channels import cli, tui
 from palbot.config import Config
-from palbot.media import MediaStore
-from palbot.wire import build_input
+from palbot.context.wire import build_input
+from palbot.media import stt
+from palbot.media.store import MediaStore
 
 
 class FakeRecognizer:

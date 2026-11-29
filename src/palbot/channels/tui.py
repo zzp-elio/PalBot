@@ -40,17 +40,17 @@ from textual.timer import Timer
 from textual.widgets import Button, Input, Label, Static
 
 from palbot.config import available_dotenv_names, load_history_path
+from palbot.context.session import read_history_readonly
 from palbot.jobs import TaskNotification
 from palbot.logs import event as log_event
 from palbot.logs import redact_log_text
-from palbot.media import (
+from palbot.media.store import (
     SUPPORTED_AUDIO_EXTS,
     SUPPORTED_MEDIA_EXTS,
 )
+from palbot.media.stt import Transcriber
 from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView, open_runtime
-from palbot.session import read_history_readonly
 from palbot.stream import REFUSAL_PREFIX
-from palbot.stt import Transcriber
 from palbot.tools import (
     MESSAGE_DELIVERED,
     SEND_USER_MESSAGE,
@@ -1559,7 +1559,7 @@ def run_history_viewer(session_path: Path | None = None) -> None:
 
 def main() -> None:
     """在一个 Runtime 内运行 TUI 和已配置的 Telegram 长轮询。"""
-    from palbot.telegram import open_telegram
+    from palbot.channels.telegram import open_telegram
 
     with open_runtime("tui") as runtime:
         def report(notice: str) -> None:

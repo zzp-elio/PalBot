@@ -16,16 +16,17 @@ import pytest
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
 from textual.widgets import Input
 
-from palbot import cli, tools
 from palbot import runtime as runtime_module
+from palbot import tools
 from palbot.agent import agent_loop, run_tool
+from palbot.channels import cli
+from palbot.channels.tui import AssistantMessageCard, PalBotApp, SystemNoticeCard, UserMessageCard
 from palbot.config import Config
+from palbot.context.session import load_history, read_history_readonly
 from palbot.jobs import ShellJobs, TaskNotification
 from palbot.sandbox import is_seatbelt_available
-from palbot.session import load_history, read_history_readonly
 from palbot.task_messages import AgentInbox
 from palbot.task_store import V1TaskStore
-from palbot.tui import AssistantMessageCard, PalBotApp, SystemNoticeCard, UserMessageCard
 from palbot.turn_control import TurnControl
 
 
@@ -472,7 +473,7 @@ def test_force_quit_cleans_jobs_before_os_exit(workspace, monkeypatch):
             running_at_exit.append(True)
         forced.set()
 
-    monkeypatch.setattr("palbot.tui.os._exit", exit_process)
+    monkeypatch.setattr("palbot.channels.tui.os._exit", exit_process)
 
     async def drive():
         nonlocal pid

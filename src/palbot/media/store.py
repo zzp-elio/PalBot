@@ -16,7 +16,7 @@ from typing import Any
 
 from PIL import Image
 
-from palbot.session import sync_directory
+from palbot.context.session import sync_directory
 
 logger = logging.getLogger(__name__)
 
