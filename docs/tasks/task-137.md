@@ -1,7 +1,7 @@
 ---
 id: task-137
 title: 发布安全与候选版本验收
-status: todo
+status: done
 depends_on: [task-136]
 created: 2026-11-29
 ---
@@ -28,8 +28,8 @@ docs/research/palbot-v1-release-readiness.md、本卡/STATE、必要现行文档
 
 ## 验收标准
 
-- [ ] 完整候选发布报告与脱敏安全/许可审查、实际 SHA/CI/全量测试/构建收据、待用户决定事项；未通过的发布门槛明确标注。若发现阻断，记录状态并停发布，不将准备完成等同正式发布。
-- [ ] 按卡定向检查、Ruff（如涉及代码）、任务一致性与 diff；最终 137 统一隔离全量。
+- [x] 完整候选发布报告与脱敏安全/许可审查、实际 SHA/CI/全量测试/构建收据、待用户决定事项；未通过的发布门槛明确标注。若发现阻断，记录状态并停发布，不将准备完成等同正式发布。
+- [x] 按卡定向检查、Ruff（如涉及代码）、任务一致性与 diff；最终 137 统一隔离全量。
 
 ## 不要做的事
 
@@ -38,3 +38,5 @@ docs/research/palbot-v1-release-readiness.md、本卡/STATE、必要现行文档
 ## 备注
 
 [决定052](../decisions/052-V1文档测试与发布准备.md)；[预审范围](../research/palbot-v1-release-preparation-scope.md)。
+
+候选验收完成。1110 项全量通过，新环境离线构建、安装包资源与真实 Worker/Shell 合成闭环通过。[发布验收](../research/palbot-v1-release-readiness.md)标记现有路径/提交邮箱与 nanobot 通知的公开阻断。授权、公开历史范围、Tag、Release 和正式服务升级待用户决定。GitHub Actions 首跑待统一推送触发。
