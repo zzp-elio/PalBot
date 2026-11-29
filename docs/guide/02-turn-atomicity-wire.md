@@ -2,7 +2,7 @@
 
 > **文档定位**：PalBot 底层线缆协议与请求事务核心解析。  
 > 本文介绍 PalBot 的协议清洗、推理失效标记和回合提交时机。这里的回合级提交不提供磁盘事务。
-> **涉及核心源码**：[`src/palbot/wire.py`](../../src/palbot/wire.py)、[`src/palbot/agent.py`](../../src/palbot/agent.py)。
+> **涉及核心源码**：[`src/palbot/context/wire.py`](../../src/palbot/context/wire.py)、[`src/palbot/core/agent.py`](../../src/palbot/core/agent.py)。
 
 ---
 
@@ -15,7 +15,7 @@
 1. **本地存储世界（Local Session History）**：运行在本地 `~/.palbot/main.jsonl` 中，它是**富状态的、只追加的（Append-Only）**，包含了调试 ID、用户中途按 Ctrl+C 的打断标记（`interrupted: True`）、完成状态（`status: "completed"`）以及失效墓碑（`reasoning_stale`）；
 2. **线缆通信世界（Wire Input）**：通过 HTTP 报文发往 OpenAI Responses API 的请求体，它必须受到**极其严苛的格式约束**，任何多余字段或失效密文都会招致网关直接拒绝。
 
-[`src/palbot/wire.py`](../../src/palbot/wire.py) 就是驻守在两个世界交界处的**协议海关（Wire Adapter）**。
+[`src/palbot/context/wire.py`](../../src/palbot/context/wire.py) 就是驻守在两个世界交界处的**协议海关（Wire Adapter）**。
 
 ### 【直观对比用例】：清洗前后的真实数据切片
 
@@ -53,7 +53,7 @@ history = [
 ]
 ```
 
-经过 [`build_input(history)`](../../src/palbot/wire.py) 清洗后，实际发往 OpenAI Responses API 的网络载荷变成了这样：
+经过 [`build_input(history)`](../../src/palbot/context/wire.py) 清洗后，实际发往 OpenAI Responses API 的网络载荷变成了这样：
 
 ```python
 # 真正发往 OpenAI API 的纯净线缆报文 (Wire Input)
@@ -178,7 +178,7 @@ flowchart TD
 
 ### 机制 1：`build_input` 协议清洗流水线
 
-在 [`src/palbot/wire.py`](../../src/palbot/wire.py) 中，核心逻辑由两个纯函数构成：
+在 [`src/palbot/context/wire.py`](../../src/palbot/context/wire.py) 中，核心逻辑由两个纯函数构成：
 
 ```python
 # 本地专有字段元组：绝不能泄漏给网络
@@ -226,7 +226,7 @@ def build_input(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 面对中转站抛出的 `400 invalid_encrypted_content`，PalBot 的处理哲学是**“只追加，不修改；追加墓碑，无感自愈”**。
 
-在 [`src/palbot/agent.py`](../../src/palbot/agent.py) 中：
+在 [`src/palbot/core/agent.py`](../../src/palbot/core/agent.py) 中：
 
 ```python
 try:
@@ -284,7 +284,7 @@ create_kwargs = {
 在 PalBot 中，收流期间只在内存中装配；收到 `response.completed` 后才按顺序提交完整项，并执行工具。这里的“回合级”指提交时机：`on_item` 逐条追加文件，**不是具有崩溃回滚能力的磁盘原子事务**。
 
 ```python
-# src/palbot/agent.py
+# src/palbot/core/agent.py
 for event in stream:
     assembler.feed(event)  # 仅在内存 slots 中分拣拼装
     if assembler.completed or assembler.failure is not None:
@@ -311,13 +311,13 @@ for item in assembler.done_items:
 
 | 机制 / 设计要点 | 源码文件 | 核心函数 / 类 / 常量 | 核心职责 |
 |---|---|---|---|
-| **本地专有键白名单** | [`src/palbot/wire.py`](../../src/palbot/wire.py) | `LOCAL_KEYS` | 定义不准发往远端网络的本地字段（如 `interrupted`） |
-| **单条数据线缆转换** | [`src/palbot/wire.py`](../../src/palbot/wire.py) | `to_wire()` | 剥离 `id`，清洗掉 `LOCAL_KEYS` |
-| **全历史线缆流水线** | [`src/palbot/wire.py`](../../src/palbot/wire.py) | `build_input()` | 寻找最后墓碑，剔除失效旧推理，产出合规列表 |
-| **推理失效墓碑构造器** | [`src/palbot/wire.py`](../../src/palbot/wire.py) | `make_stale_marker()` | 构造带自解释理由的 `reasoning_stale` 标记字典 |
-| **400 密文失效自愈拦截** | [`src/palbot/agent.py`](../../src/palbot/agent.py) | `except openai.BadRequestError` | 捕获 `invalid_encrypted_content`，追加墓碑并重试 |
-| **Prompt Cache 锁定** | [`src/palbot/cli.py`](../../src/palbot/cli.py)<br>[`src/palbot/agent.py`](../../src/palbot/agent.py) | `cache_key` 参数 | 基于会话路径锁定网关缓存，节省 80% 计费 |
-| **回合成功后提交** | [`src/palbot/agent.py`](../../src/palbot/agent.py) | `for item in assembler.done_items:` | `completed` 到达后逐条提交，不提供磁盘事务 |
+| **本地专有键白名单** | [`src/palbot/context/wire.py`](../../src/palbot/context/wire.py) | `LOCAL_KEYS` | 定义不准发往远端网络的本地字段（如 `interrupted`） |
+| **单条数据线缆转换** | [`src/palbot/context/wire.py`](../../src/palbot/context/wire.py) | `to_wire()` | 剥离 `id`，清洗掉 `LOCAL_KEYS` |
+| **全历史线缆流水线** | [`src/palbot/context/wire.py`](../../src/palbot/context/wire.py) | `build_input()` | 寻找最后墓碑，剔除失效旧推理，产出合规列表 |
+| **推理失效墓碑构造器** | [`src/palbot/context/wire.py`](../../src/palbot/context/wire.py) | `make_stale_marker()` | 构造带自解释理由的 `reasoning_stale` 标记字典 |
+| **400 密文失效自愈拦截** | [`src/palbot/core/agent.py`](../../src/palbot/core/agent.py) | `except openai.BadRequestError` | 捕获 `invalid_encrypted_content`，追加墓碑并重试 |
+| **Prompt Cache 锁定** | [`src/palbot/channels/cli.py`](../../src/palbot/channels/cli.py)<br>[`src/palbot/core/agent.py`](../../src/palbot/core/agent.py) | `cache_key` 参数 | 基于会话路径锁定网关缓存，节省 80% 计费 |
+| **回合成功后提交** | [`src/palbot/core/agent.py`](../../src/palbot/core/agent.py) | `for item in assembler.done_items:` | `completed` 到达后逐条提交，不提供磁盘事务 |
 
 ---
 

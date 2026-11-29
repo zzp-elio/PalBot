@@ -63,7 +63,7 @@ Worker 的工具接口默认使用 Turbo，终端沙箱默认关闭。Worker 可
 | `default` | 已知只读命令可自动执行。变更、未知或无法可靠判断的命令需要审批 | 非敏感文件可读。写或改 Shell 启动脚本、`~/.palbot/` 内的文件需审批，普通文件直接放行 |
 | `turbo` | 命中安全底线的命令拒绝，其余直接放行 | 敏感路径拒绝，其余直接放行 |
 
-文件工具先解析绝对路径，再检查敏感路径、模式和授权。模式本身不按工作区内外区分。开启沙箱后，[safe_path](../../src/palbot/tools.py) 还会拒绝工作区外的文件操作。
+文件工具先解析绝对路径，再检查敏感路径、模式和授权。模式本身不按工作区内外区分。开启沙箱后，[safe_path](../../src/palbot/tooling/tools.py) 还会拒绝工作区外的文件操作。
 
 ```mermaid
 flowchart TD
@@ -85,7 +85,7 @@ default 模式对支持的复合命令按 `&&`、`||`、`;`、`|` 拆段。每�
 
 `git branch` 只自动放行白名单里的查询，例如列分支、显示当前分支和指定已知过滤选项。创建分支、修改上游和未知选项都需要审批。Git 通用审批规则仍优先。 [决定 014](../decisions/014-git-branch只读参数白名单.md)
 
-所有模式先按 `SAFETY_FLOOR_PATTERNS` 和 `SENSITIVE_COMMAND_REGEXES` 检查整条命令，再检查能拆出的各段和去引号后的文本。已有底线还会检查各段内的明显命令边界，包括括号内的命令。拆不开时，从整条命令的换行、分隔符和命令替换等边界提取片段来检查。底线包含匹配到的递归删除、磁盘清除或分区、格式化、写设备、特定 fork bomb、提权及危险权限修改，也包括命令文本中匹配到的敏感路径。精确匹配范围见 [security.py](../../src/palbot/security.py) · [决定 018](../decisions/018-拆不开的命令按边界检查底线.md)。
+所有模式先按 `SAFETY_FLOOR_PATTERNS` 和 `SENSITIVE_COMMAND_REGEXES` 检查整条命令，再检查能拆出的各段和去引号后的文本。已有底线还会检查各段内的明显命令边界，包括括号内的命令。拆不开时，从整条命令的换行、分隔符和命令替换等边界提取片段来检查。底线包含匹配到的递归删除、磁盘清除或分区、格式化、写设备、特定 fork bomb、提权及危险权限修改，也包括命令文本中匹配到的敏感路径。精确匹配范围见 [security.py](../../src/palbot/tooling/security.py) · [决定 018](../decisions/018-拆不开的命令按边界检查底线.md)。
 
 #### 后台 Shell
 
@@ -95,13 +95,13 @@ Shell 命令默认先等约 10 秒，仍在运行就交给后台，并返回任�
 
 #### 本会话允许
 
-TUI 通过 [ApprovalModal](../../src/palbot/tui.py) 展示命令或文件操作，按钮为「允许本次 [y]」「本会话允许 [a]」「拒绝执行 [n]」。
+TUI 通过 [ApprovalModal](../../src/palbot/channels/tui.py) 展示命令或文件操作，按钮为「允许本次 [y]」「本会话允许 [a]」「拒绝执行 [n]」。
 
 选择「本会话允许」时，Shell 只记去掉首尾空白后一字不差的完整命令，文件工具按解析后的绝对路径和读取或编辑动作记忆。manual 模式也适用。明确拒绝优先于记忆。授权只存内存，重启或切换工作区会清空。旧授权目录的处理见 [决定 011](../decisions/011-审批记忆只记完整命令且仅本会话.md)。
 
 ### 沙箱管文件访问范围
 
-开启沙箱后，macOS 上具备 `sandbox-exec` 时，Shell 子进程使用 [Seatbelt](../../src/palbot/sandbox.py)。文件工具仍在 Python 的 `safe_path()` 中检查工作区范围。Seatbelt 不可用时，Shell 走普通执行路径。
+开启沙箱后，macOS 上具备 `sandbox-exec` 时，Shell 子进程使用 [Seatbelt](../../src/palbot/tooling/sandbox.py)。文件工具仍在 Python 的 `safe_path()` 中检查工作区范围。Seatbelt 不可用时，Shell 走普通执行路径。
 
 Seatbelt 将 Shell 的 `HOME` 指向工作区，`TMPDIR` 指向工作区的 `.palbot/tmp/`，临时目录准备失败时回退到工作区根目录。系统工具链或工作区外的只读依赖可用 `~/.palbot/config.toml` 中的 `sandbox_read_paths` 配置。未填该项时可用环境变量 `PALBOT_SANDBOX_READ_PATHS`。规则屏蔽 `~/.palbot`，单独对媒体和技能目录开放读取，并保护实际会话目录。会话目录包含工作区，或自定义会话目录覆盖媒体库时，规则生成会报错，Shell 不会在该配置下启动。规则顺序见 [task-034 的规则表](../tasks/task-034.md#讲解) 和 [决定 007](../decisions/007-Seatbelt沙箱路径策略.md)。
 
@@ -116,7 +116,7 @@ Seatbelt 将 Shell 的 `HOME` 指向工作区，`TMPDIR` 指向工作区的 `.pa
 | 文件工具 | `is_sensitive_path()` 按不分大小写的文件名及目录段检查。拒绝 `.git`、`.ssh` 目录，`.env`、`.env.*` 和以 `.env` 结尾的名称，常见 `id_rsa`、`id_ed25519`、`id_ecdsa`、`id_dsa` 前缀，以及 `.pem`、`.key`。文件名 `.env.example` 先走模板例外。 |
 | Shell | 文本检测覆盖匹配到的 `.env` 及其变体、`~/.ssh`、常见 SSH 密钥名和 `/etc/passwd`、`/etc/shadow`、`/etc/sudoers` 等。模板豁免不分大小写（task-043）。Shell 文本检测不含 PEM、KEY 或 Git 目录规则。 |
 
-因此 default 模式可自动放行读取 `k.PEM` 或 `.GIT/config` 的普通查询。实际文件访问取决于沙箱和路径。Seatbelt 的 PEM/KEY 规则有其路径与名称范围，工作区内的 Git 元数据也可被 Shell 读取以支持 Git 操作。不要把文件工具的不分大小写规则套到 Seatbelt 上。 [security.py](../../src/palbot/security.py) · [sandbox.py](../../src/palbot/sandbox.py)
+因此 default 模式可自动放行读取 `k.PEM` 或 `.GIT/config` 的普通查询。实际文件访问取决于沙箱和路径。Seatbelt 的 PEM/KEY 规则有其路径与名称范围，工作区内的 Git 元数据也可被 Shell 读取以支持 Git 操作。不要把文件工具的不分大小写规则套到 Seatbelt 上。 [security.py](../../src/palbot/tooling/security.py) · [sandbox.py](../../src/palbot/tooling/sandbox.py)
 
 ### 环境变量和保护边界
 
@@ -133,7 +133,7 @@ Shell 子进程继承 PalBot 环境，开启 Seatbelt 后会覆盖子进程的 `
 | 位置 | 职责 |
 |---|---|
 | [config.py](../../src/palbot/config.py) | 读取模式、沙箱开关和额外只读路径 |
-| [security.py](../../src/palbot/security.py) | 命令拆段、底线、模式、只读参数和精确授权 |
-| [sandbox.py](../../src/palbot/sandbox.py) | 生成 Seatbelt 规则并包装 Shell 命令 |
-| [tools.py](../../src/palbot/tools.py) | 应用审批判定、限制文件路径、执行 Shell 并隐藏输出中的原值 |
-| [tui.py](../../src/palbot/tui.py) | 模式和沙箱命令、审批弹窗、协作式中断入口 |
+| [security.py](../../src/palbot/tooling/security.py) | 命令拆段、底线、模式、只读参数和精确授权 |
+| [sandbox.py](../../src/palbot/tooling/sandbox.py) | 生成 Seatbelt 规则并包装 Shell 命令 |
+| [tools.py](../../src/palbot/tooling/tools.py) | 应用审批判定、限制文件路径、执行 Shell 并隐藏输出中的原值 |
+| [tui.py](../../src/palbot/channels/tui.py) | 模式和沙箱命令、审批弹窗、协作式中断入口 |

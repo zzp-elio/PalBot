@@ -55,6 +55,8 @@ docs/testing.md           # 测试说明
 README.md                 # 项目入口与常用命令
 scripts/check_tasks.py    # 任务卡与 STATE.md 一致性检查
 src/palbot/  tests/       # 源码 / 测试
+  channels/ context/ core/ media/ memory/ tasks/ tooling/
+  prompts/ builtin_skills/  # 随包提示词和内置技能
 ```
 
 ## 6. 任务系统规则（必须遵守）

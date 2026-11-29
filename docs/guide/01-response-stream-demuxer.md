@@ -2,7 +2,7 @@
 
 > **文档定位**：PalBot 底层流式通信核心解析。  
 > 本文以一个**覆盖“思考 ➔ 中途回复 ➔ 工具调用 ➔ 网络乱序 ➔ 中途打断”全部情况的标准端到端真实用例（Canonical Example）**为主线，逐事件剖析底层数据流转、内存插槽状态机与终端渲染逻辑。  
-> **涉及核心源码**：[`src/palbot/stream.py`](../../src/palbot/stream.py)、[`src/palbot/cli.py`](../../src/palbot/cli.py)（CLI 渲染入口）、[`src/palbot/tui.py`](../../src/palbot/tui.py)（TUI 使用相同回调接口）、[`src/palbot/agent.py`](../../src/palbot/agent.py)。
+> **涉及核心源码**：[`src/palbot/core/stream.py`](../../src/palbot/core/stream.py)、[`src/palbot/channels/cli.py`](../../src/palbot/channels/cli.py)（CLI 渲染入口）、[`src/palbot/channels/tui.py`](../../src/palbot/channels/tui.py)（TUI 使用相同回调接口）、[`src/palbot/core/agent.py`](../../src/palbot/core/agent.py)。
 
 ---
 
@@ -71,7 +71,7 @@ uv run python scripts/probe_responses_stream.py \
 
 ## 2. 逐事件解密：裸跑直接处理的痛点 vs PalBot 的拦截方案
 
-面对上述抓包结果中的每一组关键帧，如果 Agent 只是简单地把所有 delta 拼在一起、收到调用就直接执行，会引发哪些翻车灾难？PalBot 的 [`TurnAssembler`](../../src/palbot/stream.py) 又是如何化解的？
+面对上述抓包结果中的每一组关键帧，如果 Agent 只是简单地把所有 delta 拼在一起、收到调用就直接执行，会引发哪些翻车灾难？PalBot 的 [`TurnAssembler`](../../src/palbot/core/stream.py) 又是如何化解的？
 
 | 抓包事件序号与类型 | 携带数据与 output_index | 裸跑直出的灾难与痛点 | PalBot `TurnAssembler` 的核心逻辑 |
 |---|---|---|---|
@@ -86,7 +86,7 @@ uv run python scripts/probe_responses_stream.py \
 
 ## 3. 内存插槽状态机流转（OutputSlot Lifecycle）
 
-在 [`src/palbot/stream.py`](../../src/palbot/stream.py) 中，`TurnAssembler` 维护着一个纯内存的插槽字典：
+在 [`src/palbot/core/stream.py`](../../src/palbot/core/stream.py) 中，`TurnAssembler` 维护着一个纯内存的插槽字典：
 ```python
 self.slots: dict[int, OutputSlot] = {}
 ```
@@ -171,7 +171,7 @@ uv run python scripts/probe_responses_stream.py --dump-items "..."
 
 ## 4. 终端渲染状态机：屏幕上的每一行是如何产生的？
 
-在 [`src/palbot/cli.py`](../../src/palbot/cli.py) 中，终端渲染层通过两个布尔状态变量，精确解耦控制台打印：
+在 [`src/palbot/channels/cli.py`](../../src/palbot/channels/cli.py) 中，终端渲染层通过两个布尔状态变量，精确解耦控制台打印：
 - `reasoning_streaming: bool`（当前是否正在流式输出思考内容）
 - `streaming: bool`（当前是否正在流式输出正文内容）
 
@@ -227,7 +227,7 @@ PalBot> 文件读取完毕，tools.py 包含了工具注册表与核心实现。
 
 ### 分支 A：流在思考中途被中断
 - `output_item.added` 确定槽位类型；推理增量进入 `reasoning_buffer`，正文和拒答增量按类型和收到的顺序进入 `content_parts`。缺少 added 的推理增量也会把槽位标记为 reasoning。
-- [`settle_interrupt()`](../../src/palbot/stream.py) 按 `output_index` 排序：已完成正文保留 done 快照，未完成正文保留增量并标记 `interrupted`，推理与工具调用全部丢弃。
+- [`settle_interrupt()`](../../src/palbot/core/stream.py) 按 `output_index` 排序：已完成正文保留 done 快照，未完成正文保留增量并标记 `interrupted`，推理与工具调用全部丢弃。
 - 这描述的是流接收层的结算行为。TUI 的 Ctrl+C 协作式取消已由 [task-032](../tasks/task-032.md) 实现，见 [决定 005](../decisions/005-当前回合的协作式中断.md)。
 
 ### 分支 B：用户在“中途说明与工具之间”按下 Ctrl+C
@@ -266,14 +266,14 @@ PalBot> 文件读取完毕，tools.py 包含了工具注册表与核心实现。
 
 | 全景用例中的步骤 / 机制 | 对应源码文件 | 真实的类 / 函数 / 属性 | 职责 |
 |---|---|---|---|
-| **每个 output_index 独立托盘** | [`src/palbot/stream.py`](../../src/palbot/stream.py) | `class OutputSlot` | 维护单一编号的槽位缓冲区与最终 item |
-| **事件分拣调度核心** | [`src/palbot/stream.py`](../../src/palbot/stream.py) | `TurnAssembler.feed` | 分发 `[000]` ~ `[024]` 抓包事件到对应槽位与 UI 回调 |
-| **双重思考事件监听** | [`src/palbot/stream.py`](../../src/palbot/stream.py) | `feed` 内 `in ("response.reasoning_summary_text.delta", ...)` | 兼容官方与自建网关的思考增量 |
-| **思考流式刷屏** | [`src/palbot/cli.py`](../../src/palbot/cli.py) | `on_reasoning_delta` | 负责终端打印 `  [思考] ` 与 `print(delta, end="")` |
-| **思考结束强制换行** | [`src/palbot/cli.py`](../../src/palbot/cli.py) | `on_reasoning_done` | 负责 `print()` 换行，阻断后续正文粘连 |
-| **正文流式刷屏** | [`src/palbot/cli.py`](../../src/palbot/cli.py) | `on_delta` / `on_text` | 负责终端打印 `PalBot> ` 与正文完成收尾 |
-| **中断丢弃推理与孤儿工具** | [`src/palbot/stream.py`](../../src/palbot/stream.py) | `TurnAssembler.settle_interrupt` | 实现分支 A 与分支 B 的安全自愈 |
-| **回合成功后提交** | [`src/palbot/agent.py`](../../src/palbot/agent.py) | `agent_loop` 内 `for item in assembler.done_items:` | 收到 completed 后逐条调用写盘回调 |
+| **每个 output_index 独立托盘** | [`src/palbot/core/stream.py`](../../src/palbot/core/stream.py) | `class OutputSlot` | 维护单一编号的槽位缓冲区与最终 item |
+| **事件分拣调度核心** | [`src/palbot/core/stream.py`](../../src/palbot/core/stream.py) | `TurnAssembler.feed` | 分发 `[000]` ~ `[024]` 抓包事件到对应槽位与 UI 回调 |
+| **双重思考事件监听** | [`src/palbot/core/stream.py`](../../src/palbot/core/stream.py) | `feed` 内 `in ("response.reasoning_summary_text.delta", ...)` | 兼容官方与自建网关的思考增量 |
+| **思考流式刷屏** | [`src/palbot/channels/cli.py`](../../src/palbot/channels/cli.py) | `on_reasoning_delta` | 负责终端打印 `  [思考] ` 与 `print(delta, end="")` |
+| **思考结束强制换行** | [`src/palbot/channels/cli.py`](../../src/palbot/channels/cli.py) | `on_reasoning_done` | 负责 `print()` 换行，阻断后续正文粘连 |
+| **正文流式刷屏** | [`src/palbot/channels/cli.py`](../../src/palbot/channels/cli.py) | `on_delta` / `on_text` | 负责终端打印 `PalBot> ` 与正文完成收尾 |
+| **中断丢弃推理与孤儿工具** | [`src/palbot/core/stream.py`](../../src/palbot/core/stream.py) | `TurnAssembler.settle_interrupt` | 实现分支 A 与分支 B 的安全自愈 |
+| **回合成功后提交** | [`src/palbot/core/agent.py`](../../src/palbot/core/agent.py) | `agent_loop` 内 `for item in assembler.done_items:` | 收到 completed 后逐条调用写盘回调 |
 
 ---
 

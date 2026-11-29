@@ -62,7 +62,7 @@
 - `memory.py`、`media.py`、`tasks.py` 迁至各自子包的 `client.py`、`store.py`、`coordinator.py`。原模块不与同名包并存，无转发或 `sys.modules` 别名，模块内可变状态仍有唯一归属。核对 `tools` 的工作区/权限/审批状态，`logs` 的 ContextVar，以及 `media.store` 的默认目录；测试给相同模块对象或调用绑定打补丁。
 - 包根保留 `prompts/secretary_memory.md`、`prompts/secretary_compaction.md`、`prompts/worker_compaction.md`、`builtin_skills/skill-creator/SKILL.md`。压缩和技能已有包根资源读取；`agent.py:898` 迁移时借用 `compaction.py:314` 的 `importlib.resources` 方式。提示词和技能文本、用户技能路径均保持原样。
 - `palbot` console script 和 `python -m palbot` 保留；`__main__.py` 路径仍适用 LaunchAgent，`--telegram`、`--cli`、`--history` 等参数照常。TUI 源文件直启和 Worker/Shell `-m` 不是 README 或部署文档的公开入口。会话、账本、媒体、模型缓存、配置和日志的磁盘位置与格式保持。
-- 检查 `Runtime` 与 `TaskCoordinator` 两个 Worker 默认入口，以及 `SharedShellJobs` 的 Shell guard 字符串，原名分别见基线 `runtime.py:209`、`task_notifications.py:34`、`jobs.py:502`。Worker `_spawn_worker`、环境白名单和 socket FD 传递由原实现执行。Shell `worker_shell.py` 仅依赖协议模块启动，包初始化必须保持空。独立 wheel 验收需实际见证两个默认入口。
+- 检查 `Runtime.connect_workers` 与 `V1TaskDispatch` 两个 Worker 默认入口，以及 `SharedShellJobs` 的 Shell guard 字符串，原名分别见基线 `runtime.py:209`、`task_notifications.py:34`、`jobs.py:502`。Worker `_spawn_worker`、环境白名单和 socket FD 传递由原实现执行。Shell `worker_shell.py` 仅依赖协议模块启动，包初始化必须保持空。独立 wheel 验收需实际见证两个默认入口。
 - 字符串补丁和 logger 目标按原查找位置映射。重点包括 `test_tui`、`test_headless_config_paths`、`test_history_viewer` 的入口，`test_telegram_media`、`test_tools_multimodal` 的媒体，`test_worker_jobs` 的 Timer，以及 `test_agent`、`test_sandbox`、`test_security`、`test_tools`、`test_web_fetch` 的核心和工具。日志过滤使用上下文字段与标准日志级别，SDK 另设名称阈值；PalBot 的模块日志名随 `__name__` 改变，事件名与脱敏规则保持。
 - 所有测试、脚本和资产原位。现行源码链接主要见 `docs/guide/README.md`、`01` 至 `05` 技术指南。历史任务、决定和研究引用可按当时 commit 查阅。
 
@@ -84,3 +84,109 @@
 | 130 | tasks | 真实默认 Worker/Shell 入口、进程见证、派工续做与同仓席位、账本与通知、停止 RPC、短助手与父级、Cron/Worker 压缩 |
 | 131 | core、tooling | 共享循环、流式/中断、权限与沙箱、工具、日志、三份提示词与内置技能、真实后台子进程 |
 | 132 | 导航及验证 | 基线对照、完整隔离测试、离线构建、wheel 外部工作目录实测入口/资源/真实 Worker 和 Shell |
+## 最终目录树
+
+```text
+src/palbot/
+├── __init__.py
+├── __main__.py
+├── config.py
+├── crons.py
+├── input.py
+├── logs.py
+├── runtime.py
+├── channels/
+│   ├── __init__.py
+│   ├── cli.py
+│   ├── telegram.py
+│   ├── telegram_format.py
+│   ├── telegram_inbox.py
+│   ├── telegram_media.py
+│   └── tui.py
+├── context/
+│   ├── __init__.py
+│   ├── compaction.py
+│   ├── session.py
+│   └── wire.py
+├── core/
+│   ├── __init__.py
+│   ├── agent.py
+│   ├── stream.py
+│   └── turn_control.py
+├── media/
+│   ├── __init__.py
+│   ├── store.py
+│   ├── stt.py
+│   └── tts.py
+├── memory/
+│   ├── __init__.py
+│   ├── client.py
+│   └── memory_sync.py
+├── tasks/
+│   ├── __init__.py
+│   ├── coordinator.py
+│   ├── jobs.py
+│   ├── subagents.py
+│   ├── task_messages.py
+│   ├── task_notifications.py
+│   ├── task_schema.py
+│   ├── task_store.py
+│   ├── worker_documents.py
+│   ├── worker_main.py
+│   ├── worker_progress.py
+│   ├── worker_protocol.py
+│   ├── worker_runtime.py
+│   └── worker_shell.py
+├── tooling/
+│   ├── __init__.py
+│   ├── output.py
+│   ├── sandbox.py
+│   ├── security.py
+│   ├── skills.py
+│   ├── tavily_search.py
+│   ├── tool_context.py
+│   └── tools.py
+├── prompts/
+│   ├── secretary_compaction.md
+│   ├── secretary_memory.md
+│   └── worker_compaction.md
+└── builtin_skills/skill-creator/SKILL.md
+```
+
+## 实际改动与定向测试
+
+| 卡 | 提交 | 收据 |
+| --- | --- | --- |
+| 128 | `6537067` | 完成只读清单和本机 OSS 复核 |
+| 129 | `8c05e7f` | 15 个模块。首轮 479 通过、1 失败，修回测试中被误替换的 LaunchAgent 文件名及 label 后，该文件 16 项复跑通过。部署模板无改动。 |
+| 130 | `9f6d0b7` | 13 个模块。251 项定向通过。真实默认 Worker 模块核对 hello、正常取消、拒绝错误许可；假模型集成使用真实 Worker 实现和 Shell guard，345 个见证 PID、141 个进程组均无残留。 |
+| 131 | `261db41` | 9 个模块。定向命令初次包含不存在的测试文件，修正选择后 584 项通过。 |
+
+Git 识别 37 次重命名，新增 7 个空的子包标识，7 个根模块原位。以 `8b5540b` 的原模块为输入，逐文件还原指定导入映射、字符串路径和资源替换，对照 44 个源码文件、65 个测试文件和 3 个 Python 脚本的 AST。导入比较保留函数/类和条件作用域；忽略同一导入组的排序差异。原有实现、测试用例和断言在这些已知替换外一致。包内资产、依赖锁、配置示例和 LaunchAgent 模板逐字节一致。
+
+秘书记忆提示词的读取由相对 `__file__` 改为 `files("palbot").joinpath("prompts", "secretary_memory.md")`，读取编码和裁剪方式照旧。三个 `-m` 字符串和基于模块限定名的 logger/monkeypatch 随目录更新。现行指南更新源码链接，历史记录沿对应 commit 阅读。
+
+## 安装包验证
+
+离线使用锁定依赖创建独立临时 venv，再安装当次构建的 wheel。
+
+```sh
+uv build --offline --no-sources --out-dir "$scratch/dist"
+UV_PROJECT_ENVIRONMENT="$scratch/wheel-env" uv sync --offline --frozen --no-install-project
+uv pip install --offline --no-deps --python "$scratch/wheel-env/bin/python" \
+    "$scratch/dist/palbot-0.1.0-py3-none-any.whl"
+(cd "$scratch/run" && env -i HOME="$scratch/home" PATH=/usr/bin:/bin \
+    "$scratch/wheel-env/bin/palbot" --help)
+(cd "$scratch/run" && env -i HOME="$scratch/home" PATH=/usr/bin:/bin \
+    "$scratch/wheel-env/bin/python" -m palbot --help)
+```
+
+- sdist、wheel 构建与 wheel 安装通过，两种帮助入口均退出 0。wheel 含 51 个 Python 模块和 4 项资源；四项资源与源码逐字节相同。
+- 使用临时 HOME、仓外工作目录、空 `PYTHONPATH` 和假模型。在新 venv 内安装临时审计夹具，拦截 Python IP/DNS 及源码/正式私有目录读取。通过实际 `agent_loop` 检查秘书记忆 prompt 进入模型请求，两种 `generate_summary` 核对各自压缩 prompt，再通过 `install_builtin_skills` 和 `load_skills` 安装并读取 `skill-creator`。合成旧 JSONL 可只读读取，原字节相同。
+- 使用 `Runtime.connect_workers` 的默认启动参数派发临时 SQLite 任务。审计见证真实启动 `python -m palbot.tasks.worker_main` 和 `python -m palbot.tasks.worker_shell`。Worker 模型替身发出 `printf wheel-shell-ok`，实际工具结果进入下一次模型请求及 Worker JSONL，班次以 `wheel-worker-ok` 完成，秘书收到 SQLite 入箱结果并落入 JSONL、回复 `wheel-parent-ok`。两个 PID 和进程组结束后均无残留。导入全部 51 个规范名称，模块文件来自临时 wheel 环境且各唯一；旧工具和子进程模块名不可导入。
+- 首轮 wheel 工作流替身用 tuple 充当终止输出，触发已有的流边界检查。改用与 API 相同的 list 后工作流通过；模块路径核对也统一解析 macOS 的 `/tmp` 与 `/private/tmp` 后复跑通过。两处修正只在临时验收夹具。
+- LaunchAgent 的 `src/palbot/__main__.py` 位置、plist 内容和 label 与基线相同，`plutil -lint` 通过。验证范围为本地合成数据与替身，生产 Telegram、模型中转和 MIRIX 不参与。
+
+## 统一隔离验收
+
+`sh scripts/test_background_workflow.sh tests` 首跑 1110 项通过，149.75 秒，6 条既有 PTB 弃用提示。比基线的 1110 项相同，无新增或删除测试。570 个见证 PID、198 个独立进程组均无残留。Ruff、131 张任务卡一致性、基线 diff 和 80 个现行源码链接通过。源码对照与上述 wheel 收据覆盖[既有核心合同矩阵](palbot-v1-legacy-cleanup-plan.md#必须保护的功能矩阵)，task-132 用本提交记录结果。

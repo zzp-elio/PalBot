@@ -2,9 +2,9 @@
 
 > **文档定位**：PalBot 本地交互通道与异步插话核心解析。  
 > 本文深入剖析：**为什么传统命令行 Agent 在执行工具时会“假死”**、**Python 信号机制与阻塞 I/O 的深层矛盾**、**中途插话为何绝不能在工具中途随意强插**，以及 PalBot 如何通过**后台守护线程队列**与**安全事务边界注入（Steering Boundary）**实现“干活中途随时吩咐，纠偏随时生效”。  
-> **涉及核心源码**：[`src/palbot/input.py`](../../src/palbot/input.py)、[`src/palbot/agent.py`](../../src/palbot/agent.py)、[`src/palbot/cli.py`](../../src/palbot/cli.py)。
+> **涉及核心源码**：[`src/palbot/input.py`](../../src/palbot/input.py)、[`src/palbot/core/agent.py`](../../src/palbot/core/agent.py)、[`src/palbot/channels/cli.py`](../../src/palbot/channels/cli.py)。
 
-> 本篇讲的是 `--cli` 入口。TUI 通过 [`src/palbot/tui.py`](../../src/palbot/tui.py) 的 `@work(thread=True)` 在 worker 线程运行 Agent，Ctrl+C 由 `TurnControl` 协作式取消。 [决定 005](../decisions/005-当前回合的协作式中断.md)
+> 本篇讲的是 `--cli` 入口。TUI 通过 [`src/palbot/channels/tui.py`](../../src/palbot/channels/tui.py) 的 `@work(thread=True)` 在 worker 线程运行 Agent，Ctrl+C 由 `TurnControl` 协作式取消。 [决定 005](../decisions/005-当前回合的协作式中断.md)
 
 ---
 
@@ -170,10 +170,10 @@ def input_reader(q: queue.Queue) -> None:
 
 ### 机制 2：安全插话事务边界（Steering Boundary）
 
-在 [`src/palbot/agent.py`](../../src/palbot/agent.py) 中，插话的提取时机经过了严格的数学级考证：
+在 [`src/palbot/core/agent.py`](../../src/palbot/core/agent.py) 中，插话的提取时机经过了严格的数学级考证：
 
 ```python
-# src/palbot/agent.py
+# src/palbot/core/agent.py
 # 步骤 1：依次按序执行完当前回合的所有工具声明
 for i, call in enumerate(calls):
     tool_output = run_tool(call)
@@ -212,7 +212,7 @@ on_item(user_msg)
 
 在主线程没有任务、等待用户在终端发起新话题的空闲状态下，如何既能等待后台输入，又能保证按 `Ctrl+C` 立刻秒退？
 
-在 [`src/palbot/cli.py`](../../src/palbot/cli.py) 中：
+在 [`src/palbot/channels/cli.py`](../../src/palbot/channels/cli.py) 中：
 
 ```python
 # 为什么不使用无限阻塞的 input_queue.get()：
@@ -244,9 +244,9 @@ except KeyboardInterrupt:
 | **后台输入采集体** | [`src/palbot/input.py`](../../src/palbot/input.py) | `input_reader()` | 后台 daemon 线程循环，持续读取 stdin 并推入队列 |
 | **插话安全排空提取** | [`src/palbot/input.py`](../../src/palbot/input.py) | `drain_queue_steer()` | 非阻塞排空排队文字，识别 `/exit`、`/quit` 退出指令 |
 | **多行就绪输入排空** | [`src/palbot/input.py`](../../src/palbot/input.py) | `drain_queued_inputs()` | 主线程启动时提取多行批处理输入 |
-| **插话安全事务边界** | [`src/palbot/agent.py`](../../src/palbot/agent.py) | `merge_queued_inputs(drain_steer())` | 工具结果完整闭合后，在调模型前注入 `user` 消息 |
-| **主线程短超时监听** | [`src/palbot/cli.py`](../../src/palbot/cli.py) | `input_queue.get(timeout=0.5)` | 兼顾等待输入与 Ctrl+C 秒级响应 |
-| **守护线程初始化** | [`src/palbot/cli.py`](../../src/palbot/cli.py) | `threading.Thread(daemon=True)` | 确保主线程退出时操作系统自动回收子线程 |
+| **插话安全事务边界** | [`src/palbot/core/agent.py`](../../src/palbot/core/agent.py) | `merge_queued_inputs(drain_steer())` | 工具结果完整闭合后，在调模型前注入 `user` 消息 |
+| **主线程短超时监听** | [`src/palbot/channels/cli.py`](../../src/palbot/channels/cli.py) | `input_queue.get(timeout=0.5)` | 兼顾等待输入与 Ctrl+C 秒级响应 |
+| **守护线程初始化** | [`src/palbot/channels/cli.py`](../../src/palbot/channels/cli.py) | `threading.Thread(daemon=True)` | 确保主线程退出时操作系统自动回收子线程 |
 
 ---
 

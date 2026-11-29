@@ -2,7 +2,7 @@
 
 > **文档定位**：PalBot 本地存储持久化与崩溃自愈核心解析。  
 > 本文深入剖析：**为什么全量覆写保存是“删库自杀”行为**、**工具执行中途被强杀（kill -9 / 断电）为何会导致会话永久死锁 400**、**单窗口长生命周期的抗造哲学**，以及 PalBot 如何通过 **Append-Only JSONL 格式**与**启动自愈修复器（`repair_unpaired_calls`）**让会话坚不可摧。  
-> **涉及核心源码**：[`src/palbot/session.py`](../../src/palbot/session.py)、[`src/palbot/cli.py`](../../src/palbot/cli.py)、[`src/palbot/tui.py`](../../src/palbot/tui.py)。
+> **涉及核心源码**：[`src/palbot/context/session.py`](../../src/palbot/context/session.py)、[`src/palbot/channels/cli.py`](../../src/palbot/channels/cli.py)、[`src/palbot/channels/tui.py`](../../src/palbot/channels/tui.py)。
 
 ---
 
@@ -24,7 +24,7 @@
 // ⚠️ 进程在此处被强杀！本应随后出现的 function_call_output 丢失！
 ```
 
-当用户重新通电、再次打开 PalBot 时，[`load_history()`](../../src/palbot/session.py) 会在毫秒级自动完成自愈：
+当用户重新通电、再次打开 PalBot 时，[`load_history()`](../../src/palbot/context/session.py) 会在毫秒级自动完成自愈：
 
 ```text
 启动检测 ─────────────────────────────────────────────────────────────────────────────►
@@ -106,7 +106,7 @@ with open("history.json", "w") as f:
 
 ## 3. 如何做到（How）—— Append-Only 哲学与自动补齐算法
 
-为了实现“单文件长跑不崩溃”、“异常强杀自愈”与“断电零损毁”，PalBot 在 [`src/palbot/session.py`](../../src/palbot/session.py) 中构建了坚固的闭环：
+为了实现“单文件长跑不崩溃”、“异常强杀自愈”与“断电零损毁”，PalBot 在 [`src/palbot/context/session.py`](../../src/palbot/context/session.py) 中构建了坚固的闭环：
 
 ```mermaid
 flowchart TD
@@ -133,7 +133,7 @@ flowchart TD
 
 ### 机制 1：Append-Only JSONL 格式与信封包装
 
-在 [`src/palbot/session.py`](../../src/palbot/session.py) 中，所有写操作一律采用追加写（`"a"` 模式）：
+在 [`src/palbot/context/session.py`](../../src/palbot/context/session.py) 中，所有写操作一律采用追加写（`"a"` 模式）：
 
 ```python
 def append_items(path: Path, items: list[dict]) -> None:
@@ -239,10 +239,10 @@ def repair_unpaired_calls(
 
 | 机制 / 环节 | 对应源码文件 | 核心函数 / 类 / 逻辑 | 职责 |
 |---|---|---|---|
-| **会话历史加载与容错** | [`src/palbot/session.py`](../../src/palbot/session.py) | `load_history()` | 逐行容错读取 JSONL，过滤坏行，触发启动自愈 |
-| **孤儿调用扫描与缝合** | [`src/palbot/session.py`](../../src/palbot/session.py) | `repair_unpaired_calls()` | 扫描缺失 output 的 `function_call`，构造补偿项缝合闭环 |
-| **单行原子追加写盘** | [`src/palbot/session.py`](../../src/palbot/session.py) | `append_items()` | 以 `"a"` 模式写入信封包裹的带时区时间戳数据，强制 `flush` |
-| **默认会话路径引导** | [`src/palbot/tui.py`](../../src/palbot/tui.py)、[`src/palbot/cli.py`](../../src/palbot/cli.py) | `session_path` 引导配置 | 引导默认指向 `~/.palbot/main.jsonl`，落实单窗口定位 |
+| **会话历史加载与容错** | [`src/palbot/context/session.py`](../../src/palbot/context/session.py) | `load_history()` | 逐行容错读取 JSONL，过滤坏行，触发启动自愈 |
+| **孤儿调用扫描与缝合** | [`src/palbot/context/session.py`](../../src/palbot/context/session.py) | `repair_unpaired_calls()` | 扫描缺失 output 的 `function_call`，构造补偿项缝合闭环 |
+| **单行原子追加写盘** | [`src/palbot/context/session.py`](../../src/palbot/context/session.py) | `append_items()` | 以 `"a"` 模式写入信封包裹的带时区时间戳数据，强制 `flush` |
+| **默认会话路径引导** | [`src/palbot/channels/tui.py`](../../src/palbot/channels/tui.py)、[`src/palbot/channels/cli.py`](../../src/palbot/channels/cli.py) | `session_path` 引导配置 | 引导默认指向 `~/.palbot/main.jsonl`，落实单窗口定位 |
 
 ---
 
