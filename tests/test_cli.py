@@ -5,14 +5,9 @@ import pytest
 
 from palbot import cli
 from palbot import runtime as runtime_module
-from palbot.cli import (
-    cli_approval_handler,
-    drain_queue_steer,
-    drain_queued_inputs,
-    flush_pending_tty_input,
-    suppress_echo,
-)
+from palbot.cli import cli_approval_handler, flush_pending_tty_input, suppress_echo
 from palbot.config import Config
+from palbot.input import drain_queue_steer, drain_queued_inputs
 from palbot.tools import ApprovalRequest
 
 

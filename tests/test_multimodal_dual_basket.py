@@ -8,6 +8,8 @@
 """
 
 import asyncio
+import queue
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -16,13 +18,18 @@ from PIL import Image
 from textual import events
 from textual.widgets import Button, Label
 
-from palbot.agent import step
 from palbot.media import (
     MediaStore,
     create_multimodal_message,
 )
+from palbot.runtime import Runtime, TurnView
+from palbot.session import load_history
+from palbot.task_messages import AgentInbox
+from palbot.task_store import V1TaskStore
 from palbot.tui import PalBotApp
 from palbot.wire import build_input, format_recorded_time, to_wire
+from tests.test_agent import FakeClient
+from tests.test_v1_runtime import answer
 
 
 @pytest.fixture
@@ -154,97 +161,35 @@ def test_wire_audio_codex_envelope(sample_wav: Path, tmp_path: Path):
     ]
 
 
-def test_step_direct_multimodal_zero_tool_call(sample_png: Path, shell_jobs):
-    """验证携带附件调用 step 时，模型第 0 轮直读图片张量，不调用 read_file 工具。"""
+def test_v1_direct_multimodal_zero_tool_call(sample_png: Path, tmp_path: Path):
+    """持久入箱后，模型第一轮直收原生图片，无需调用 read_file。"""
 
-    # 构造假 Stream 与假 Event
-    class FakeEvent:
-        def __init__(self, type_: str, **kwargs):
-            self.type = type_
-            for k, v in kwargs.items():
-                setattr(self, k, v)
-
-    done_msg = MagicMock()
-    done_msg.type = "message"
-    done_msg.role = "assistant"
-    done_msg.model_dump.return_value = {
-        "id": "msg_done",
-        "type": "message",
-        "role": "assistant",
-        "content": [{"type": "output_text", "text": "这张图片是一张红色背景测试图。"}],
-    }
-
-    class FakeStream:
-        def __iter__(self):
-            # 直接返回模型解答，零 function_call
-            yield FakeEvent(
-                "response.output_item.added",
-                output_index=0,
-                item=done_msg,
-            )
-            yield FakeEvent(
-                "response.content_part.added",
-                output_index=0,
-                content_index=0,
-                part=MagicMock(type="output_text"),
-            )
-            yield FakeEvent(
-                "response.output_text.delta",
-                output_index=0,
-                content_index=0,
-                delta="这张图片是一张红色背景测试图。",
-            )
-            yield FakeEvent(
-                "response.output_item.done",
-                output_index=0,
-                item=done_msg,
-            )
-            yield FakeEvent(
-                "response.completed",
-                response=MagicMock(
-                    usage=MagicMock(
-                        input_tokens=10,
-                        input_tokens_details=MagicMock(cached_tokens=0),
-                    )
-                ),
-            )
-
-    sent_input_holder = []
-
-    class FakeResponses:
-        def create(self, **kwargs):
-            sent_input_holder.append(kwargs.get("input", []))
-            return FakeStream()
-
-    fake_client = MagicMock()
-    fake_client.responses = FakeResponses()
-
-    history: list[dict] = []
-    items_saved: list[dict] = []
-
-    ans = step(
-        client=fake_client,
-        model="gpt-test",
-        text="阅读一下这张图",
-        history=history,
-        on_item=items_saved.append,
-        on_text=lambda t, p: None,
-        on_delta=lambda d: None,
-        cache_key="test-key",
-        attachments=[sample_png],
-        jobs=shell_jobs,
-    )
-
-    assert "红色背景测试图" in ans
-    assert len(sent_input_holder) == 1
-    api_input = sent_input_holder[0]
+    fake_client = FakeClient([answer("这张图片是一张红色背景测试图。")])
+    path = tmp_path / "session.jsonl"
+    replies = queue.Queue()
+    view = TurnView(reply=replies.put)
+    with closing(V1TaskStore(tmp_path / "tasks.sqlite", tmp_path / "tasks")) as store:
+        inbox = AgentInbox(store)
+        with closing(Runtime(fake_client, "gpt-test", path, [], agent_inbox=inbox)) as runtime:
+            runtime.start(view)
+            runtime.submit("阅读一下这张图", view, [sample_png])
+            assert "红色背景测试图" in replies.get(timeout=5)
+        with store._database() as db:
+            [row] = db.execute("SELECT state FROM agent_messages")
+            assert row["state"] == "handled"
+    [request] = fake_client.calls
+    api_input = request["input"]
 
     # 验证发给 API 的 input 直含 input_image
     user_wire_msg = api_input[0]
     content = user_wire_msg["content"]
-    assert any(b.get("type") == "input_image" for b in content)
-    # 验证模型未调用 read_file 工具
-    assert not any(item.get("type") == "function_call" for item in history)
+    [image] = [block for block in content if block.get("type") == "input_image"]
+    assert image["image_url"].startswith("data:image/png;base64,")
+    assert not {"media_id", "file_path", "envelope"} & image.keys()
+    assert content[-1]["text"] == "阅读一下这张图"
+    user, assistant = load_history(path, durable=True)
+    assert user["content"][0]["media_id"].startswith("sha256:")
+    assert assistant["role"] == "assistant" and assistant.get("type") == "message"
 
 
 def test_tui_attachment_tray_and_input_interception(

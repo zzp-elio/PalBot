@@ -132,12 +132,13 @@ def test_no_callback_does_not_apply_telegram_limits(workspace, shell_jobs):
 def test_upload_routing_and_explicit_fallback(
     workspace, monkeypatch, shell_jobs, name, as_document, size, caption, problem,
     attempts, expected,
+    telegram_tasks,
 ):
     path = workspace / name
     with path.open("wb") as stream:
         stream.write(b"fixture")
         stream.truncate(size)
-    runtime = Runtime(None, "fake", workspace / "session.jsonl", [])
+    runtime = Runtime(None, "fake", workspace / "session.jsonl", [], agent_inbox=telegram_tasks)
     seen = []
     opened = []
 
@@ -210,7 +211,9 @@ def test_upload_routing_and_explicit_fallback(
 
 
 @pytest.mark.parametrize("case", ["success", "cancel", "timeout", "no_callback"])
-def test_file_waits_for_current_entrance_and_preserves_tool_pair(case, workspace, monkeypatch):
+def test_file_waits_for_current_entrance_and_preserves_tool_pair(
+    case, workspace, monkeypatch, telegram_tasks,
+):
     path = workspace / "sample.png"
     path.write_bytes(b"fake-file-content")
     monkeypatch.setattr(tools, "MESSAGE_TIMEOUT", 0)
@@ -230,6 +233,7 @@ def test_file_waits_for_current_entrance_and_preserves_tool_pair(case, workspace
     runtime = Runtime(
         SimpleNamespace(responses=SimpleNamespace(create=create)),
         "fake", workspace / "session.jsonl", [], dotenv_data={"DEMO_KEY": "fake-secret"},
+        agent_inbox=telegram_tasks,
     )
 
     async def drive():
@@ -270,7 +274,9 @@ def test_file_waits_for_current_entrance_and_preserves_tool_pair(case, workspace
                 assert not follow_up.is_set()
             else:
                 await until(follow_up.is_set)
-                assert requests[1]["tools"] is tools.TOOLS
+                assert requests[0]["tools"] == requests[1]["tools"] == [
+                    *tools.TOOLS, tools.SUBAGENT_SPAWN_TOOL, *tools.CRON_TOOLS,
+                ]
                 assert [item["type"] for item in requests[1]["input"][1:]] == [
                     "function_call", "function_call_output",
                 ]
@@ -284,8 +290,16 @@ def test_file_waits_for_current_entrance_and_preserves_tool_pair(case, workspace
             bot.send_document.assert_not_awaited()
 
             snapshot = runtime.snapshot()
-            assert load_history(runtime.session_path) == snapshot
-            _, call, output = snapshot
+            user, call, output = snapshot
+            history = load_history(runtime.session_path, durable=True)
+            if case == "cancel":
+                assert user["interrupted"] is True
+                assert telegram_tasks.interrupted_history_ids() == {user["message_id"]}
+                assert history == [
+                    {k: v for k, v in user.items() if k != "interrupted"}, call, output,
+                ]
+            else:
+                assert history == snapshot
             assert call["type"] == "function_call" and output["type"] == "function_call_output"
             assert call["call_id"] == output["call_id"] == "file-1"
             assert json.loads(call["arguments"])["path"] == "sample.png"

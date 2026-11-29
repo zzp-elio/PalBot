@@ -28,10 +28,7 @@ from tests.test_telegram import (
     attach_fake_bot,
     install_fake_application,
     owner_update,
-    telegram_tasks,
 )
-
-__all__ = ["telegram_tasks"]
 
 
 def png(color):
@@ -138,7 +135,7 @@ def setup(bot):
     ))
 
 
-def recording_runtime(tmp_path, transcriber=None, *, tasks=None):
+def recording_runtime(tmp_path, transcriber=None, *, tasks):
     seen = []
 
     def create(**request):
@@ -152,34 +149,32 @@ def recording_runtime(tmp_path, transcriber=None, *, tasks=None):
     return runtime, seen
 
 
-def test_album_and_late_member_keep_caption_order_and_refresh(tmp_path, downloads):
+def test_album_and_late_member_keep_caption_order_and_refresh(tmp_path, downloads, telegram_tasks):
     downloads.files.update(first=png("red"), second=png("green"), late=png("blue"))
-    runtime, seen = recording_runtime(tmp_path)
+    runtime, seen = recording_runtime(tmp_path, tasks=telegram_tasks)
 
     async def drive():
         bot, adapter = attach_fake_bot(runtime)
         setup(bot)
         app = PalBotApp(runtime=runtime)
         async with app.run_test() as pilot:
-            await adapter.on_message(
-                media_update(2, media_group_id="a", photo=photo("second"), caption="第二张"), None,
-            )
-            await adapter.on_message(owner_update("单发文字"), None)
-            await adapter.on_message(
-                media_update(1, media_group_id="a", photo=photo("first"), caption="第一张"), None,
-            )
+            # 用轮询入口排序同一批更新，接收后逐条持久化，投影时再合并相册。
+            bot.get_updates = AsyncMock(return_value=[
+                media_update(2, media_group_id="a", photo=photo("second"), caption="第二张"),
+                owner_update("单发文字", number=3),
+                media_update(1, media_group_id="a", photo=photo("first"), caption="第一张"),
+            ])
+            await adapter._poll_once(adapter._app)
+            assert adapter._inbox.offset(adapter._scope) == 4
             assert not seen
-            await until(lambda: not runtime.busy and len(seen) >= 1 and not adapter._incoming)
+            await until(lambda: bot.texts.count("收到") == 1)
             await adapter.on_message(media_update(5, media_group_id="a", photo=photo("late")), None)
-            await until(
-                lambda: adapter._receiver is None and not runtime.busy
-                and downloads.fetched == ["first", "second", "late"],
-            )
+            await until(lambda: bot.texts.count("收到") == 2 and not runtime.busy)
             before = runtime.session_path.read_bytes()
             app.query_one("#prompt-input").value = "/refresh"
             await pilot.press("enter")
             cards = [str(card.render()) for card in app.query(UserMessageCard)]
-            assert any("第一张" in card and "第二张" in card for card in cards)
+            assert "第一张" in cards[0] and "第二张" in cards[1] and "单发文字" in cards[2]
             assert runtime.session_path.read_bytes() == before
 
     try:
@@ -187,16 +182,18 @@ def test_album_and_late_member_keep_caption_order_and_refresh(tmp_path, download
     finally:
         runtime.close()
     users = [item for item in load_history(runtime.session_path) if item["role"] == "user"]
-    assert len(users) in (2, 3)
-    blocks = users[0]["content"]
-    assert [block["type"] for block in blocks] == ["input_image", "input_image", "input_text"]
-    caption = blocks[-1]["text"]
-    assert caption.startswith("第一张\n第二张")
-    assert "单发文字" in caption or users[1]["content"] == "单发文字"
+    first, second, text, late = users
+    assert first["content"][-1]["text"] == "第一张"
+    assert second["content"][-1]["text"] == "第二张"
+    assert text["content"] == "单发文字"
+    wire = seen[0]["input"][-1]["content"]
+    assert sum(block["type"] == "input_image" for block in wire) == 2
+    assert wire[-1]["text"] == "第一张\n第二张\n单发文字"
     assert runtime.history == load_history(runtime.session_path)
-    assert len(users[-1]["content"]) == 1
-    assert users[-1]["content"][0]["type"] == "input_image"
-    for block, color in zip(blocks, ("first", "second"), strict=False):
+    assert [block["type"] for block in late["content"]] == ["input_image"]
+    assert downloads.fetched == ["first", "second", "late"]
+    for item, color in zip((first, second, late), ("first", "second", "late"), strict=True):
+        block = item["content"][0]
         assert media.MediaStore().read_bytes(block["media_id"]) == downloads.files[color]
         assert Path(block["file_path"]).is_file()
     assert not list(downloads.directory.iterdir())
@@ -260,9 +257,9 @@ def test_shared_wire_handles_supported_media(kind, tmp_path, downloads, telegram
 @pytest.mark.parametrize("case", ["unauthorized", "large", "overflow", "network", "pdf",
                                 "video", "video_document", "disguised", "partial_album"])
 def test_media_rejections_leave_no_history_or_assets(
-    case, tmp_path, downloads, monkeypatch, caplog,
+    case, tmp_path, downloads, monkeypatch, caplog, telegram_tasks,
 ):
-    runtime, seen = recording_runtime(tmp_path)
+    runtime, seen = recording_runtime(tmp_path, tasks=telegram_tasks)
     fixture = png("red")
     stream = Chunks([b"x" * 65536, b"x" * 65536, b"x" * 65536])
     downloads.files.update(first=fixture, second=b"%PDF-data", overflow=stream)
@@ -294,7 +291,7 @@ def test_media_rejections_leave_no_history_or_assets(
                     media_update(2, photo=photo("second"), media_group_id="a"), None,
                 )
             if case == "unauthorized":
-                assert adapter._receiver is None and not adapter._incoming and not bot.sent
+                assert adapter._receiver is None and not bot.sent
             else:
                 await until(lambda: bool(bot.sent))
                 assert len(bot.sent) == 1 and "说明不能单独发" not in bot.texts[0]
@@ -302,6 +299,10 @@ def test_media_rejections_leave_no_history_or_assets(
             if case in ("unauthorized", "large", "pdf", "video", "video_document"):
                 bot.get_file.assert_not_awaited()
             assert not seen and not runtime.snapshot()
+            with telegram_tasks.store._database() as db:
+                states = [row[0] for row in db.execute("SELECT state FROM agent_messages")]
+            assert states == ([] if case == "unauthorized" else
+                              ["failed"] * (2 if case == "partial_album" else 1))
         finally:
             runtime.close()
 
@@ -314,8 +315,8 @@ def test_media_rejections_leave_no_history_or_assets(
 
 
 @pytest.mark.parametrize("phase", ["album_window", "download"])
-def test_cancel_input_clears_album_and_partial_download(phase, tmp_path, downloads):
-    runtime, seen = recording_runtime(tmp_path)
+def test_cancel_input_clears_album_and_partial_download(phase, tmp_path, downloads, telegram_tasks):
+    runtime, seen = recording_runtime(tmp_path, tasks=telegram_tasks)
 
     async def drive():
         bot, adapter = attach_fake_bot(runtime)
@@ -338,11 +339,17 @@ def test_cancel_input_clears_album_and_partial_download(phase, tmp_path, downloa
             if phase == "download":
                 await asyncio.wait_for(started.wait(), 2)
                 assert list(downloads.directory.iterdir())
-            await adapter.on_message(owner_update("/cancel"), None)
+            await adapter.on_message(owner_update("保留排队的文字", number=2), None)
+            assert not seen and not telegram_tasks.pending()
+            await adapter.on_message(owner_update("/cancel", number=3), None)
             await asyncio.gather(task, return_exceptions=True)
-            assert adapter._receiver is None and not adapter._incoming and task.cancelled()
+            assert adapter._receiver is None and task.cancelled()
+            assert not adapter._inbox.preparing(adapter._scope)
             await until(lambda: "已取消待接收的附件。" in bot.texts)
-            assert not seen
+            await until(lambda: "收到" in bot.texts)
+            [request] = seen
+            assert request["input"][-1]["content"].endswith("保留排队的文字")
+            assert "input_image" not in str(request["input"])
             if phase == "download":
                 assert stream.closed
         finally:
@@ -432,5 +439,6 @@ def test_exit_cancels_download_and_closes_staging(tmp_path, downloads, monkeypat
     finally:
         adapter.close()
         runtime.close()
-    assert adapter._receiver is None and not adapter._incoming and stream.closed
+    assert adapter._receiver is None and stream.closed
+    assert len(adapter._inbox.preparing(adapter._scope)) == 1
     assert not list(downloads.directory.iterdir()) and not seen

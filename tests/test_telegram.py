@@ -7,7 +7,7 @@ import os
 import signal
 import sys
 import threading
-from contextlib import closing
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -27,14 +27,13 @@ from palbot.logs import setup_logging
 from palbot.runtime import Runtime, TurnView
 from palbot.security import SessionApprovals
 from palbot.session import load_history
-from palbot.task_messages import AgentInbox
-from palbot.task_store import V1TaskStore
 from palbot.telegram import TelegramConfig, TelegramEntrance, load_telegram_config
 from palbot.tui import PalBotApp, SystemNoticeCard
 from tests.test_runtime import reply, turn, until
 
 _FAKE_TOKEN = "99999:fake-PalBot-test-token"
 _OWNER = 54321
+_UPDATE_IDS = count(1)
 
 
 @pytest.fixture(autouse=True)
@@ -79,11 +78,12 @@ def attach_fake_bot(runtime, report=lambda _: None):
     return bot, adapter
 
 
-def owner_update(text, *, chat_id=_OWNER, user_id=_OWNER, chat_type="private"):
+def owner_update(text, *, number=None, chat_id=_OWNER, user_id=_OWNER, chat_type="private"):
+    number = next(_UPDATE_IDS) if number is None else number
     return Update.de_json({
-        "update_id": 1,
+        "update_id": number,
         "message": {
-            "message_id": 1, "date": 0, "text": text,
+            "message_id": number, "date": 0, "text": text,
             "chat": {"id": chat_id, "type": chat_type},
             "from": {"id": user_id, "is_bot": False, "first_name": "Fixture"},
         },
@@ -91,11 +91,13 @@ def owner_update(text, *, chat_id=_OWNER, user_id=_OWNER, chat_type="private"):
 
 
 def callback(data, message_id, *, user_id=_OWNER, chat_type="private"):
+    number = next(_UPDATE_IDS)
     query = SimpleNamespace(
-        data=data, message=SimpleNamespace(message_id=message_id),
+        id=str(number), data=data, message=SimpleNamespace(message_id=message_id),
         answer=AsyncMock(),
     )
     return SimpleNamespace(
+        update_id=number,
         effective_chat=SimpleNamespace(id=_OWNER, type=chat_type),
         effective_user=SimpleNamespace(id=user_id), callback_query=query,
     )
@@ -115,12 +117,12 @@ def test_bad_configuration_is_safe(monkeypatch, value):
     assert _FAKE_TOKEN not in repr(model_config)
 
 
-def test_unauthorized_updates_are_silent(tmp_path):
+def test_unauthorized_updates_are_silent(tmp_path, telegram_tasks):
     def create(**_request):
         pytest.fail("unauthorized update reached the model")
 
     runtime = Runtime(SimpleNamespace(responses=SimpleNamespace(create=create)), "fake",
-                      tmp_path / "main.jsonl", [])
+                      tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
 
     async def drive():
         bot, adapter = attach_fake_bot(runtime)
@@ -139,7 +141,7 @@ def test_unauthorized_updates_are_silent(tmp_path):
     asyncio.run(drive())
 
 
-def test_shared_commands_cancel_and_cannot_quit(tmp_path, monkeypatch):
+def test_shared_commands_cancel_and_cannot_quit(tmp_path, monkeypatch, telegram_tasks):
     for name in ("_PERMISSION_MODE", "_SANDBOX_TERMINAL"):
         monkeypatch.setattr(tools, name, getattr(tools, name))
 
@@ -162,7 +164,7 @@ def test_shared_commands_cancel_and_cannot_quit(tmp_path, monkeypatch):
         return SlowStream()
 
     runtime = Runtime(SimpleNamespace(responses=SimpleNamespace(create=create)), "fake",
-                      tmp_path / "main.jsonl", [])
+                      tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
 
     async def drive():
         bot, adapter = attach_fake_bot(runtime)
@@ -209,7 +211,7 @@ def test_shared_commands_cancel_and_cannot_quit(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "decision", ["once", "session", "reject", "timeout", "cancel", "send_error"],
 )
-def test_telegram_headless_approval(decision, tmp_path, monkeypatch):
+def test_telegram_headless_approval(decision, tmp_path, monkeypatch, telegram_tasks):
     monkeypatch.setattr(tools, "_WORKSPACE", tmp_path)
     monkeypatch.setattr(tools, "_APPROVAL_MEMORY", SessionApprovals())
     monkeypatch.setattr(tools, "_PERMISSION_MODE", "manual")
@@ -231,7 +233,7 @@ def test_telegram_headless_approval(decision, tmp_path, monkeypatch):
         return turn(reply("处理完成"))
 
     runtime = Runtime(SimpleNamespace(responses=SimpleNamespace(create=create)), "fake",
-                      tmp_path / "main.jsonl", [])
+                      tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
 
     async def drive():
         errors = []
@@ -322,7 +324,9 @@ def test_telegram_headless_approval(decision, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-def test_native_commentary_is_delivered_before_the_final_request_finishes(tmp_path, cancel):
+def test_native_commentary_is_delivered_before_the_final_request_finishes(
+    tmp_path, cancel, telegram_tasks,
+):
     entered, release = threading.Event(), threading.Event()
     commentary = "完整的中途说明"
     final = "最终回复"
@@ -352,7 +356,7 @@ def test_native_commentary_is_delivered_before_the_final_request_finishes(tmp_pa
         return turn(reply(final, phase="final_answer"))
 
     runtime = Runtime(SimpleNamespace(responses=SimpleNamespace(create=create)), "fake",
-                      tmp_path / "main.jsonl", [])
+                      tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
     local = []
     view = TurnView(text=lambda *args: local.append(args), reply=local.append)
 
@@ -382,7 +386,7 @@ def test_native_commentary_is_delivered_before_the_final_request_finishes(tmp_pa
     assert not local and len(calls) == 2
 
 
-def test_long_reply_and_send_failure_keep_jsonl(tmp_path, caplog):
+def test_long_reply_and_send_failure_keep_jsonl(tmp_path, caplog, telegram_tasks):
     text = "**原样**" + "中" * 8200
     requests = []
 
@@ -391,7 +395,7 @@ def test_long_reply_and_send_failure_keep_jsonl(tmp_path, caplog):
         return turn(reply(text))
 
     runtime = Runtime(SimpleNamespace(responses=SimpleNamespace(create=create)), "fake",
-                      tmp_path / "main.jsonl", [])
+                      tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
 
     async def drive():
         errors = []
@@ -552,8 +556,10 @@ def test_headless_missing_telegram_config(monkeypatch, tmp_path):
         main()
 
 
-def test_startup_failure_keeps_token_out_of_diagnostics(monkeypatch, tmp_path, caplog):
-    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [])
+def test_startup_failure_keeps_token_out_of_diagnostics(
+    monkeypatch, tmp_path, caplog, telegram_tasks,
+):
+    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
     notices = []
     adapter = TelegramEntrance(TelegramConfig(_FAKE_TOKEN, _OWNER), runtime, notices.append)
 
@@ -594,12 +600,6 @@ def test_tui_keeps_local_turn_after_telegram_exit(monkeypatch, tmp_path):
     tui_main()
 
 
-@pytest.fixture
-def telegram_tasks(tmp_path):
-    with closing(V1TaskStore(tmp_path / "ledger" / "tasks.sqlite", tmp_path / "tasks")) as store:
-        yield AgentInbox(store)
-
-
 @pytest.mark.parametrize("menu_fails", [False, True])
 def test_real_ptb_polling_retries_and_confirms_offsets(
     monkeypatch, tmp_path, caplog, menu_fails, telegram_tasks,
@@ -630,7 +630,7 @@ def test_real_ptb_polling_retries_and_confirms_offsets(
             if attempts == 1:
                 raise NetworkError(f"failed to reach {url}")
             if attempts == 2:
-                result = [owner_update("实际长轮询").to_dict()]
+                result = [owner_update("实际长轮询", number=1).to_dict()]
             elif not params.get("timeout"):
                 result = []
             else:
@@ -670,8 +670,8 @@ def test_real_ptb_polling_retries_and_confirms_offsets(
     assert not adapter._thread.is_alive()
 
 
-def test_start_and_help_stay_local(tmp_path, monkeypatch):
-    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [])
+def test_start_and_help_stay_local(tmp_path, monkeypatch, telegram_tasks):
+    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
     submit = AsyncMock()
     monkeypatch.setattr(runtime, "submit", submit)
 
@@ -725,6 +725,7 @@ def test_exit_cancels_inflight_typing(tmp_path, monkeypatch, telegram_tasks):
 @pytest.mark.parametrize("failed_turn", [False, True])
 def test_typing_renews_and_clears_even_if_send_chat_action_fails(
     tmp_path, monkeypatch, caplog, failed_turn,
+    telegram_tasks,
 ):
     release = threading.Event()
     monkeypatch.setattr(telegram_module, "_TYPING_INTERVAL", 0.01)
@@ -736,7 +737,7 @@ def test_typing_renews_and_clears_even_if_send_chat_action_fails(
         return turn(reply("最终正文"))
 
     runtime = Runtime(SimpleNamespace(responses=SimpleNamespace(create=create)), "fake",
-                      tmp_path / "main.jsonl", [])
+                      tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
 
     async def drive():
         bot, adapter = attach_fake_bot(runtime)
@@ -763,7 +764,7 @@ def test_typing_renews_and_clears_even_if_send_chat_action_fails(
     assert "Telegram 输入状态发送失败" in caplog.text and _FAKE_TOKEN not in caplog.text
 
 
-def test_file_log_and_runtime_error_hide_fake_token(monkeypatch, tmp_path):
+def test_file_log_and_runtime_error_hide_fake_token(monkeypatch, tmp_path, telegram_tasks):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", _FAKE_TOKEN)
     root = logging.getLogger()
     with monkeypatch.context() as patch:
@@ -778,7 +779,7 @@ def test_file_log_and_runtime_error_hide_fake_token(monkeypatch, tmp_path):
                 raise ValueError(f"fixture error: {_FAKE_TOKEN}")
 
             runtime = Runtime(SimpleNamespace(responses=SimpleNamespace(create=fail)), "fake",
-                              tmp_path / "main.jsonl", [])
+                              tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
             complete = threading.Event()
             output = []
             view = TurnView(notice=output.append, finished=complete.set)
@@ -798,10 +799,12 @@ def test_file_log_and_runtime_error_hide_fake_token(monkeypatch, tmp_path):
             log_handler.close()
 
 
-def test_only_model_body_uses_formatting_and_history_keeps_raw_markdown(tmp_path, monkeypatch):
+def test_only_model_body_uses_formatting_and_history_keeps_raw_markdown(
+    tmp_path, monkeypatch, telegram_tasks,
+):
     source = f"**正文** <b>原始 HTML</b> `{_FAKE_TOKEN}`"
     model = SimpleNamespace(responses=SimpleNamespace(create=lambda **_: turn(reply(source))))
-    runtime = Runtime(model, "fake", tmp_path / "main.jsonl", [])
+    runtime = Runtime(model, "fake", tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
     monkeypatch.setattr(telegram_module, "_HELP", "**固定帮助**")
 
     async def drive():
@@ -842,8 +845,10 @@ def test_only_model_body_uses_formatting_and_history_keeps_raw_markdown(tmp_path
     (Forbidden("chat forbidden"), False),
     (InvalidToken("invalid"), False),
 ])
-def test_formatted_send_retries_only_explicit_entity_rejection(tmp_path, error, fallback):
-    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [])
+def test_formatted_send_retries_only_explicit_entity_rejection(
+    tmp_path, error, fallback, telegram_tasks,
+):
+    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
 
     async def drive():
         reports = []
@@ -874,8 +879,8 @@ def test_formatted_send_retries_only_explicit_entity_rejection(tmp_path, error, 
     asyncio.run(drive())
 
 
-def test_plain_fallback_sends_raw_once_even_if_formatting_was_requested(tmp_path):
-    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [])
+def test_plain_fallback_sends_raw_once_even_if_formatting_was_requested(tmp_path, telegram_tasks):
+    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
 
     async def drive():
         bot, adapter = attach_fake_bot(runtime)

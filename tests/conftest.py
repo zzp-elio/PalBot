@@ -1,10 +1,13 @@
 from collections.abc import Callable, Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from palbot import stt
 from palbot.jobs import ShellJobs
+from palbot.task_messages import AgentInbox
+from palbot.task_store import V1TaskStore
 
 
 @pytest.fixture(autouse=True)
@@ -22,6 +25,13 @@ def isolate_palbot_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
 def shell_jobs(isolate_palbot_home: None) -> Iterator[ShellJobs]:
     with ShellJobs(lambda _: None) as jobs:
         yield jobs
+
+
+@pytest.fixture
+def telegram_tasks(tmp_path: Path) -> Iterator[AgentInbox]:
+    """为渠道测试提供真实持久收件箱，账本由夹具关闭。"""
+    with closing(V1TaskStore(tmp_path / "ledger" / "tasks.sqlite", tmp_path / "tasks")) as store:
+        yield AgentInbox(store)
 
 
 @pytest.fixture

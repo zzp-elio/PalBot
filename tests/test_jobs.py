@@ -8,6 +8,7 @@ import re
 import stat
 import threading
 import time
+from contextlib import closing
 from inspect import Parameter, signature
 from types import SimpleNamespace
 
@@ -21,8 +22,10 @@ from palbot.agent import agent_loop, run_tool, step
 from palbot.config import Config
 from palbot.jobs import ShellJobs, TaskNotification
 from palbot.sandbox import is_seatbelt_available
-from palbot.session import load_history
-from palbot.tui import PalBotApp, SystemNoticeCard
+from palbot.session import load_history, read_history_readonly
+from palbot.task_messages import AgentInbox
+from palbot.task_store import V1TaskStore
+from palbot.tui import AssistantMessageCard, PalBotApp, SystemNoticeCard, UserMessageCard
 from palbot.turn_control import TurnControl
 
 
@@ -324,35 +327,57 @@ def test_tui_displays_notice_while_streaming_and_delivers_at_boundary(workspace,
 
 def test_tui_real_idle_completion_and_wake_limit(workspace):
     calls = []
+    path = workspace / "session.jsonl"
 
     class Client:
         def create(self, **request):
             calls.append(request)
             return iter([done(response("收到")), completed()])
 
-    async def drive():
-        app = PalBotApp(
-            client=SimpleNamespace(responses=Client()), session_path=workspace / "session.jsonl",
-        )
+    async def drive(runtime, inbox):
+        app = PalBotApp(runtime=runtime)
+
+        def background(number):
+            assert tools.run_shell(
+                f"echo fixture-completed-{number}", background=True, jobs=runtime.jobs,
+            ).outcome == "background"
+
+        def displayed(number):
+            marker = f"fixture-completed-{number}"
+            return any(marker in str(card.render()) for card in app.query(UserMessageCard))
+
+        def durable_notices():
+            return [item for item in read_history_readonly(path).items
+                    if item.get("input_source") == "task_notification"]
+
+        def done_turn(number):
+            return not app.is_busy and len(app.query(AssistantMessageCard)) == number
+
         async with app.run_test() as pilot:
-            for n in range(1, 7):
-                assert f"#{n}" in tools.run_shell(
-                    "echo completed", background=True, jobs=app.runtime.jobs,
+            for n in range(1, 6):
+                background(n)
+                await until(
+                    lambda n=n: done_turn(n) and displayed(n) and len(durable_notices()) == n,
                 )
-                await until(lambda n=n: sum(
-                    item.get("input_source") == "task_notification" for item in app.runtime.history
-                ) == n and not app.is_busy)
-            assert len(calls) == 5
-            assert "#6" in str(list(app.query(SystemNoticeCard))[-1].render())
-            assert "#6" in str(load_history(app.runtime.session_path)[-1])
+            background(6)
+            await until(lambda: bool(inbox.pending()))
+            [waiting] = inbox.pending()
+            assert waiting.kind == "job_result" and "fixture-completed-6" in waiting.content["text"]
+            assert len(calls) == 5 and len(durable_notices()) == 5 and not displayed(6)
             app.query_one("#prompt-input", Input).value = "继续"
             await pilot.press("enter")
-            await until(lambda: len(calls) == 6 and not app.is_busy)
-            assert "#6" in str(calls[-1]["input"])
-            tools.run_shell("echo again", background=True, jobs=app.runtime.jobs)
-            await until(lambda: len(calls) == 7 and not app.is_busy)
+            await until(lambda: done_turn(6) and displayed(6) and len(durable_notices()) == 6)
+            assert "fixture-completed-6" in str(calls[-1]["input"])
+            background(7)
+            await until(lambda: done_turn(7) and displayed(7) and len(durable_notices()) == 7)
+            assert not inbox.pending()
 
-    asyncio.run(drive())
+    with closing(V1TaskStore(workspace / "tasks.sqlite", workspace / "tasks")) as store:
+        inbox = AgentInbox(store)
+        client = SimpleNamespace(responses=Client())
+        secretary = runtime_module.Runtime(client, "fake", path, [], agent_inbox=inbox)
+        with closing(secretary) as runtime:
+            asyncio.run(drive(runtime, inbox))
 
 
 def test_tui_ctrl_c_keeps_background_and_exit_reaps_it(workspace):

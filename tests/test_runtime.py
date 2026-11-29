@@ -42,7 +42,7 @@ async def until(check, timeout=4):
     await asyncio.wait_for(wait(), timeout=timeout)
 
 
-def test_tui_and_telegram_share_backend_and_refresh(tmp_path, monkeypatch):
+def test_tui_and_telegram_share_backend_and_refresh(tmp_path, monkeypatch, telegram_tasks):
     from tests.test_telegram import attach_fake_bot, owner_update
 
     workspace = tmp_path / "workspace"
@@ -87,7 +87,9 @@ def test_tui_and_telegram_share_backend_and_refresh(tmp_path, monkeypatch):
         base_url="https://fake.invalid/v1", responses=SimpleNamespace(create=create),
     )
     stt = Transcriber("none", (), 1, tmp_path / "models", tmp_path / "transcripts")
-    runtime = Runtime(client, "shared-model", session, [], transcriber=stt)
+    runtime = Runtime(
+        client, "shared-model", session, [], transcriber=stt, agent_inbox=telegram_tasks,
+    )
 
     async def drive():
         app = PalBotApp(runtime=runtime)
@@ -106,7 +108,10 @@ def test_tui_and_telegram_share_backend_and_refresh(tmp_path, monkeypatch):
                 await until(window.is_set)
                 await adapter.on_message(owner_update("排队插话"), None)
                 assert len(requests) == 2
-                assert runtime._input.qsize() == 1
+                [pending] = telegram_tasks.pending()
+                assert pending.content["text"] == "排队插话"
+                assert pending.dedupe_key.startswith("tg:")
+                assert "排队插话" not in session.read_text()
                 release.set()
                 await until(lambda: any("Telegram 的回复" == msg for msg in bot.texts))
                 assert not runtime.busy
@@ -144,7 +149,9 @@ def test_tui_and_telegram_share_backend_and_refresh(tmp_path, monkeypatch):
     assert [item["content"] for item in original_users] == ["同一个输入", "同一个输入", "排队插话"]
     assert first["input"][-1] == expected_users[0]
     assert second["input"][-1] == expected_users[1]
-    assert first["tools"] is second["tools"] is third["tools"] is tools.TOOLS
+    assert first["tools"] == second["tools"] == third["tools"] == [
+        *tools.TOOLS, tools.SUBAGENT_SPAWN_TOOL, *tools.CRON_TOOLS,
+    ]
     assert first["model"] == second["model"] == third["model"] == "shared-model"
     assert first["instructions"] == second["instructions"] == third["instructions"]
     assert SYSTEM_PROMPT in first["instructions"]
@@ -152,9 +159,12 @@ def test_tui_and_telegram_share_backend_and_refresh(tmp_path, monkeypatch):
     assert [item for item in third["input"] if item.get("role") == "user"] == expected_users
     assert "shared file" in third["input"][-2]["output"]
     assert history == runtime.snapshot()
-    restarted = Runtime(client, "shared-model", session, history)
-    assert restarted.snapshot() == runtime.snapshot()
-    assert restarted.cache_key == runtime.cache_key
+    restarted = Runtime(client, "shared-model", session, history, agent_inbox=telegram_tasks)
+    try:
+        assert restarted.snapshot() == runtime.snapshot()
+        assert restarted.cache_key == runtime.cache_key
+    finally:
+        restarted.close()
 
 
 def test_background_notification_wakes_recent_entrance(tmp_path):

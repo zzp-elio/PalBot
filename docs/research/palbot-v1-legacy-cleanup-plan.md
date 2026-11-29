@@ -40,3 +40,17 @@
 | Cron、读旧库、JSONL/SQLite 重启恢复、压缩/Dream | `test_crons`，`test_v1_inbox`，`test_v1_store`，`test_session_compaction`，`test_compaction_runtime`，`test_compaction_worker` |
 | 长期记忆主动/被动召回、同步游标、异步 remember | `test_memory`，`test_memory_passive`，`test_memory_sync`，`test_v1_runtime` |
 | 121–123 三项故障隔离 | `test_entrypoint_signals`，`test_crons` 故障矩阵，`test_v1_entrypoints` 坏媒体目录及 `test_wire` 投影 |
+
+## 测试合同迁移对照
+
+| 原测试入口或断言 | 持久路径中的验收 |
+| --- | --- |
+| `test_telegram` 的内存提交、固定 update ID 及无账本审批回调 | 同一现有 SQLite 夹具、真实 `TelegramInbox.receive` 和唯一更新身份。保留鉴权、控制命令、审批、原生 Commentary、限流、出站格式和脱敏。轮询游标用例继续断言特定 offset。 |
+| `test_runtime::test_tui_and_telegram_share_backend_and_refresh` 读内存队列长度 | 读账本中的单条等待插话和稳定来源键，断言尚未写入 JSONL。工具批闭合后回放原顺序，刷新保留字节与本地/Telegram 展示边界，重开同一 Runtime 仍可读。 |
+| `test_telegram_media` 的先合并相册再交内存队列 | 真实 `_poll_once` 排序、事务游标、按源消息原文落盘。模型投影仍按顺序合并两张图片、两条说明和后文。取消时前面的附件失败，后面的文字照常接收；退出时清理临时文件，准备中的记录保留供重启。 |
+| `test_jobs::test_tui_real_idle_completion_and_wake_limit` 在旧内存 history 与 busy 之后检查磁盘末条 | 实际 V1 Shell 进程。前五次分别等助手卡、通知卡和只读 JSONL 出现。第六条留在 SQLite 待处理且未进入磁盘会话，用户来信后仍被模型使用并展示，第七条可再次自主唤醒。无需固定等待来判定写盘。 |
+| `test_step_direct_multimodal_zero_tool_call` 的旧 step 和回调列表 | `test_v1_direct_multimodal_zero_tool_call` 使用真实资源文件、Runtime 和 SQLite/JSONL。确认第一且唯一请求含一个原生 data URL 且无本地字段，持久历史保留稳定引用，只含真人输入与最终答复，没有工具调用。 |
+| `test_user_file` 等创建旧 Runtime 后测试上传/语音/中途消息 | 同样的传输替身和原有失败、工具配对、脱敏断言通过真实账本。请求工具比较实际 V1 工具组，取消同时核对 SQLite 中断标记与未改写的 JSONL。启动故障子进程也装配临时账本。 |
+| `test_cli` 从 CLI 导入队列 helper | 同样的队列输入、退出、EOF 和回显断言从各自定义处验证。兼容 CLI 主入口及审批用例照常跑。 |
+
+第一轮定向 205 通过、5 失败，生产代码尚未改动。迁移查明图片流替身未提供 V1 预期的终止证据，三个文件投递用例比较的是旧工具表对象，取消用例未考虑 SQLite 的中断标记与原始 JSONL 分离。修正合成终止、预期工具清单及两处存储的断言，保留真实持久链路。

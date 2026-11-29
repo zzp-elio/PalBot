@@ -94,10 +94,11 @@ def test_local_tts_actual_request_and_path(fake_openlux, tmp_path, caplog):
 @pytest.mark.parametrize("seconds", [30, 31])
 def test_telegram_real_opus_with_duration_limit_and_regular_file_unchanged(
     fake_openlux, tmp_path, seconds,
+    telegram_tasks,
 ):
     client, body, _, _ = fake_openlux
     body.data = mp3(seconds)
-    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [])
+    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
 
     async def drive():
         bot, adapter = attach_fake_bot(runtime)
@@ -142,9 +143,11 @@ def test_telegram_real_opus_with_duration_limit_and_regular_file_unchanged(
         runtime.close()
 
 
-def test_voice_api_failure_preserves_local_path_without_document_fallback(fake_openlux, tmp_path):
+def test_voice_api_failure_preserves_local_path_without_document_fallback(
+    fake_openlux, tmp_path, telegram_tasks,
+):
     client, _, _, _ = fake_openlux
-    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [])
+    runtime = Runtime(None, "fake", tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
 
     async def drive():
         bot, adapter = attach_fake_bot(runtime)

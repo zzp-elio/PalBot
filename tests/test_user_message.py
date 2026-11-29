@@ -153,7 +153,9 @@ def test_tui_live_refresh_and_restart_render_success_by_call_id(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["success", "partial_failure", "timeout", "cancel", "no_entrance"])
-def test_telegram_delivery_waits_and_preserves_tool_pair(case, tmp_path, monkeypatch):
+def test_telegram_delivery_waits_and_preserves_tool_pair(
+    case, tmp_path, monkeypatch, telegram_tasks,
+):
     second_request = threading.Event()
     finish = threading.Event()
     request_count = 0
@@ -170,7 +172,7 @@ def test_telegram_delivery_waits_and_preserves_tool_pair(case, tmp_path, monkeyp
         return turn(reply("最终答复"))
 
     runtime = Runtime(SimpleNamespace(responses=SimpleNamespace(create=create)), "fake",
-                      tmp_path / "main.jsonl", [])
+                      tmp_path / "main.jsonl", [], agent_inbox=telegram_tasks)
 
     async def drive():
         bot, adapter = attach_fake_bot(runtime)

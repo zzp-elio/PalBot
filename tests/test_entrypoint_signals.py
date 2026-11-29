@@ -5,8 +5,9 @@ import signal
 import subprocess
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from os import read, write
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,8 @@ from telegram.error import BadRequest, InvalidToken, NetworkError
 
 from palbot import __main__, runtime
 from palbot import telegram as telegram_module
+from palbot.task_messages import AgentInbox
+from palbot.task_store import V1TaskStore
 
 
 def _fake_entrypoint(patch, record, *, busy=False, real_channel=False):
@@ -25,6 +28,7 @@ def _fake_entrypoint(patch, record, *, busy=False, real_channel=False):
     fake_runtime = SimpleNamespace(
         skill_warnings=[],
         agent_inbox=None,
+        v1_tasks=None,
         register_view=lambda *_: None,
         start=lambda _view: record("runtime.start"),
         stop=stop,
@@ -48,8 +52,11 @@ def _fake_entrypoint(patch, record, *, busy=False, real_channel=False):
         record("telegram.open")
         try:
             if real_channel:
-                with open_real_channel(current_runtime) as channel:
-                    yield channel
+                root = Path.home() / ".palbot"
+                with closing(V1TaskStore(root / "tasks.sqlite", root / "tasks")) as store:
+                    current_runtime.agent_inbox = AgentInbox(store)
+                    with open_real_channel(current_runtime) as channel:
+                        yield channel
             else:
                 yield fake_telegram, None
         finally:
