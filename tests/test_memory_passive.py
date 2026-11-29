@@ -18,8 +18,8 @@ from palbot.memory.client import (
     PassiveRecall,
 )
 from palbot.runtime import Runtime, TurnView
-from palbot.task_messages import AgentInbox, record_cron_due
-from palbot.task_store import V1TaskStore
+from palbot.tasks.task_messages import AgentInbox, record_cron_due
+from palbot.tasks.task_store import V1TaskStore
 from palbot.tools import SEARCH_MEMORY_TOOL
 from palbot.turn_control import TurnControl, TurnInterrupted
 from tests.test_agent import FakeClient

@@ -41,7 +41,6 @@ from textual.widgets import Button, Input, Label, Static
 
 from palbot.config import available_dotenv_names, load_history_path
 from palbot.context.session import read_history_readonly
-from palbot.jobs import TaskNotification
 from palbot.logs import event as log_event
 from palbot.logs import redact_log_text
 from palbot.media.store import (
@@ -51,6 +50,7 @@ from palbot.media.store import (
 from palbot.media.stt import Transcriber
 from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView, open_runtime
 from palbot.stream import REFUSAL_PREFIX
+from palbot.tasks.jobs import TaskNotification
 from palbot.tools import (
     MESSAGE_DELIVERED,
     SEND_USER_MESSAGE,

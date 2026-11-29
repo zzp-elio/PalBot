@@ -12,8 +12,8 @@ import pytest
 
 from palbot.agent import run_tool
 from palbot.skills import default_skills_dir
-from palbot.task_store import V1TaskStore
-from palbot.tasks import V1TaskCoordinator
+from palbot.tasks.coordinator import V1TaskCoordinator
+from palbot.tasks.task_store import V1TaskStore
 from palbot.tools import (
     ApprovalRequest,
     ToolPermissionError,

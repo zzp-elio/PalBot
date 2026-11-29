@@ -3,7 +3,7 @@ import struct
 
 import pytest
 
-from palbot.worker_protocol import MAX_FRAME, receive
+from palbot.tasks.worker_protocol import MAX_FRAME, receive
 
 
 @pytest.mark.parametrize("frame", [

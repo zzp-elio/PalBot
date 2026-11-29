@@ -20,8 +20,8 @@ from palbot.context.session import (
 from palbot.media.stt import Transcriber
 from palbot.memory.client import MemoryServiceError
 from palbot.runtime import Runtime, TurnView
-from palbot.task_messages import AgentInbox, record_cron_due
-from palbot.task_store import V1TaskStore
+from palbot.tasks.task_messages import AgentInbox, record_cron_due
+from palbot.tasks.task_store import V1TaskStore
 from tests.test_agent import FakeClient, item_done_event
 from tests.test_compaction import terminal
 from tests.test_session_compaction import call, reply

@@ -23,13 +23,13 @@ from uuid import uuid4
 
 from palbot.logs import current_call, current_turn, event, redact_log_text
 from palbot.output import deliver_tool_output
-from palbot.task_schema import ACTIVE_JOB_STATES
+from palbot.tasks.task_schema import ACTIVE_JOB_STATES
+from palbot.tasks.worker_protocol import receive, send
+from palbot.tasks.worker_shell import group_alive
 from palbot.tool_context import JobOwner, worker_environment
-from palbot.worker_protocol import receive, send
-from palbot.worker_shell import group_alive
 
 if TYPE_CHECKING:
-    from palbot.task_store import V1TaskStore
+    from palbot.tasks.task_store import V1TaskStore
 
 logger = logging.getLogger(__name__)
 MAX_RUNNING_JOBS = 32
@@ -499,7 +499,7 @@ class SharedShellJobs(ShellJobs):
             # 子进程启动在事务外。
             with child:
                 process = subprocess.Popen(
-                    [sys.executable, "-m", "palbot.worker_shell", str(child.fileno()), nonce],
+                    [sys.executable, "-m", "palbot.tasks.worker_shell", str(child.fileno()), nonce],
                     pass_fds=(child.fileno(),), start_new_session=True, env=guard_env,
                     stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.STDOUT,
                 )
@@ -544,8 +544,8 @@ class SharedShellJobs(ShellJobs):
             super().handoff(job)
 
     def _settle_guard(self, job_id: str, code: int | None) -> bool:
-        from palbot.task_messages import record_job_result
-        from palbot.worker_progress import job_tail
+        from palbot.tasks.task_messages import record_job_result
+        from palbot.tasks.worker_progress import job_tail
 
         with self.store._database() as db:
             row = db.execute("SELECT * FROM shell_jobs WHERE job_id=?", (job_id,)).fetchone()

@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
-from palbot.task_schema import (
+from palbot.tasks.task_schema import (
     ACTIVE_JOB_STATES,
     ACTIVE_RUN_STATES,
     V1_SCHEMA,
@@ -20,7 +20,7 @@ from palbot.task_schema import (
     V1_SCHEMA_VERSION,
     message_schema,
 )
-from palbot.worker_documents import INITIAL_DOCUMENTS, create_task_directory
+from palbot.tasks.worker_documents import INITIAL_DOCUMENTS, create_task_directory
 
 WORKER_LIMIT = 5
 _PAGE_SIZE = 20

@@ -5,8 +5,8 @@ import sqlite3
 import time
 from dataclasses import dataclass
 
-from palbot.task_store import V1TaskStore, _insert_agent_message, _json_payload
-from palbot.tasks import V1TaskCoordinator
+from palbot.tasks.coordinator import V1TaskCoordinator
+from palbot.tasks.task_store import V1TaskStore, _insert_agent_message, _json_payload
 
 _CURSOR_MAX_AGE = 6 * 24 * 60 * 60
 

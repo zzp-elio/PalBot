@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from palbot.worker_protocol import receive, send
+from palbot.tasks.worker_protocol import receive, send
 
 
 def group_alive(group: int) -> bool:

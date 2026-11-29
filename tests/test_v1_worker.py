@@ -21,10 +21,10 @@ from palbot.agent import run_tool
 from palbot.context.session import load_history
 from palbot.logs import worker_log_path
 from palbot.runtime import Runtime, TurnView
-from palbot.task_messages import AgentInbox
-from palbot.task_store import V1TaskStore
-from palbot.worker_main import main
-from palbot.worker_runtime import V1WorkerSupervisor, prune_worker_logs
+from palbot.tasks.task_messages import AgentInbox
+from palbot.tasks.task_store import V1TaskStore
+from palbot.tasks.worker_main import main
+from palbot.tasks.worker_runtime import V1WorkerSupervisor, prune_worker_logs
 from tests.test_runtime import reply, turn
 
 _INITIAL_DOCS = {
@@ -1003,7 +1003,7 @@ def crash_fixture(root):
 
 
 def test_backend_crash_closes_leases_and_never_restarts_old_run(tmp_path):
-    from palbot.worker_shell import group_alive
+    from palbot.tasks.worker_shell import group_alive
 
     with subprocess.Popen(
         [sys.executable, "-c", (

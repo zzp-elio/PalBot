@@ -10,10 +10,10 @@ from uuid import uuid4
 from openai import OpenAI
 
 from palbot.agent import agent_loop
-from palbot.jobs import SharedShellJobs, ShellJobs, TaskInbox
 from palbot.logs import actor_context, current_turn, event
-from palbot.task_messages import record_subagent_result
-from palbot.task_store import V1TaskStore
+from palbot.tasks.jobs import SharedShellJobs, ShellJobs, TaskInbox
+from palbot.tasks.task_messages import record_subagent_result
+from palbot.tasks.task_store import V1TaskStore
 from palbot.tool_context import JobOwner, ToolContext
 from palbot.tools import WebFetch, WebSearch, redact_shell_output
 from palbot.turn_control import TurnControl, TurnInterrupted

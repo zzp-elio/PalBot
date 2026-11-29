@@ -1,7 +1,7 @@
 import json
 import os
 
-from palbot.worker_progress import PREVIEW_BYTES, WorkerProgress, job_tail, preview
+from palbot.tasks.worker_progress import PREVIEW_BYTES, WorkerProgress, job_tail, preview
 
 SECRET = "fake-tail-secret"
 

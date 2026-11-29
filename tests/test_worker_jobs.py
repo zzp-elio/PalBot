@@ -1,7 +1,7 @@
 import time
 from types import SimpleNamespace
 
-from palbot.jobs import COMPLETED_JOB_TTL, ShellJob, ShellJobs
+from palbot.tasks.jobs import COMPLETED_JOB_TTL, ShellJob, ShellJobs
 
 
 def test_unacknowledged_worker_output_survives_old_ttl(tmp_path, monkeypatch):
@@ -13,7 +13,7 @@ def test_unacknowledged_worker_output_survives_old_ttl(tmp_path, monkeypatch):
             start=lambda: timers.append((clock[0] + delay, callback, args)),
         )
 
-    monkeypatch.setattr("palbot.jobs.threading.Timer", timer)
+    monkeypatch.setattr("palbot.tasks.jobs.threading.Timer", timer)
     jobs = ShellJobs(lambda _notice: None)
     worker_output, secretary_output = tmp_path / "worker.log", tmp_path / "secretary.log"
     for output in (worker_output, secretary_output):

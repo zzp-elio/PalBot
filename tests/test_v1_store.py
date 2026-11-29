@@ -7,12 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from palbot import task_store
 from palbot.agent import run_tool
-from palbot.task_messages import AgentInbox, record_cron_due, record_subagent_result
-from palbot.task_schema import V1_SCHEMA, V1_SCHEMA_V10, V1_SCHEMA_V11, V1_SCHEMA_V12
-from palbot.task_store import TaskStoreError, V1TaskStore
-from palbot.tasks import V1TaskCoordinator
+from palbot.tasks import task_store
+from palbot.tasks.coordinator import V1TaskCoordinator
+from palbot.tasks.task_messages import AgentInbox, record_cron_due, record_subagent_result
+from palbot.tasks.task_schema import V1_SCHEMA, V1_SCHEMA_V10, V1_SCHEMA_V11, V1_SCHEMA_V12
+from palbot.tasks.task_store import TaskStoreError, V1TaskStore
 from palbot.tool_context import JobOwner
 from tests.test_task_scheduler import git
 

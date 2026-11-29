@@ -8,8 +8,8 @@ import time
 from contextlib import nullcontext
 
 from palbot.input import flush_pending_tty_input, input_reader, suppress_echo
-from palbot.jobs import TaskNotification
 from palbot.runtime import APPROVAL_TIMEOUT, TurnView, open_runtime
+from palbot.tasks.jobs import TaskNotification
 from palbot.tools import (
     SEND_USER_MESSAGE,
     ApprovalDecision,

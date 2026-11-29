@@ -1,7 +1,7 @@
 ---
 id: task-130
 title: 任务账本与Worker执行目录整理
-status: todo
+status: done
 depends_on: [task-129]
 created: 2026-11-29
 ---
@@ -28,9 +28,9 @@ src/palbot/ 上述候选、新 tasks/__init__.py、必要运行/工具/渠道/�
 
 ## 验收标准
 
-- [ ] 实际子进程通过新的（或明确保留的）-m 入口，正常/异常停止及进程组回收验证；不只 mock Popen 参数。真实临时 SQLite/JSONL、Worker RPC、Shell guard、派工、续做、停写、同仓席位、重启恢复及父级汇报通过。
-- [ ] 子助手独立 TaskInbox/ShellJobs/后台通知与仅最终结果入父级合同回归；秘书插话/工具组、通知限流、cron、Telegram 停止/审批、压缩 Worker 及安全路径通过。
-- [ ] 无新 eager import 环、重复模块对象或资产路径变更；逐卡检查和独立提交。
+- [x] 实际子进程通过新的（或明确保留的）-m 入口，正常/异常停止及进程组回收验证；不只 mock Popen 参数。真实临时 SQLite/JSONL、Worker RPC、Shell guard、派工、续做、停写、同仓席位、重启恢复及父级汇报通过。
+- [x] 子助手独立 TaskInbox/ShellJobs/后台通知与仅最终结果入父级合同回归；秘书插话/工具组、通知限流、cron、Telegram 停止/审批、压缩 Worker 及安全路径通过。
+- [x] 无新 eager import 环、重复模块对象或资产路径变更；逐卡检查和独立提交。
 
 逐卡定向隔离回归、Ruff、任务一致性与 diff 检查，独立 commit；全批最后统一运行隔离全量，不要求每卡重跑全量。
 
@@ -48,3 +48,5 @@ git diff --check
 ## 备注
 
 [决定051](../decisions/051-V1源码目录按职责整理.md)。动态入口若不安全则保留原模块而非强制移动。
+
+完成 tasks 的 13 个模块迁移。实际 Worker 默认 -m 验证 hello 身份、取消、拒绝错误许可和进程组回收。现有假模型的真实 Worker 与真实 Shell guard、账本和恢复等 251 项隔离定向通过，6 条既有 PTB 提示。生产差异限导入和三个 -m 字符串；原许可以及进程、数据与回收协议保持。

@@ -25,8 +25,8 @@ from palbot.memory import memory_sync
 from palbot.memory.client import MemoryServiceError
 from palbot.memory.memory_sync import MemorySync
 from palbot.runtime import Runtime, TurnView
-from palbot.task_messages import AgentInbox
-from palbot.task_store import V1TaskStore
+from palbot.tasks.task_messages import AgentInbox
+from palbot.tasks.task_store import V1TaskStore
 from palbot.tool_context import ToolContext
 from palbot.tools import REMEMBER
 from tests.test_agent import FakeClient, completed_event, item_done_event

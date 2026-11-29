@@ -8,14 +8,14 @@ from uuid import uuid4
 
 from palbot.logs import event
 from palbot.output import read_regular
-from palbot.task_store import StopTarget, TaskStoreError, V1TaskStore
+from palbot.tasks.task_store import StopTarget, TaskStoreError, V1TaskStore
+from palbot.tasks.worker_documents import INITIAL_DOCUMENTS
+from palbot.tasks.worker_progress import preview
 from palbot.tool_context import TaskFileScope
 from palbot.tools import _shell_secret_values
-from palbot.worker_documents import INITIAL_DOCUMENTS
-from palbot.worker_progress import preview
 
 if TYPE_CHECKING:
-    from palbot.task_notifications import V1TaskDispatch
+    from palbot.tasks.task_notifications import V1TaskDispatch
 
 logger = logging.getLogger(__name__)
 NOT_SCHEDULED = "已登记，本阶段尚未接通后台执行。"
@@ -136,7 +136,7 @@ class V1TaskCoordinator:
             if include_recent or include_output:
                 task["progress_available"] = False
             return task
-        from palbot.worker_runtime import read_worker_progress
+        from palbot.tasks.worker_runtime import read_worker_progress
 
         live = None
         if (active := task["active_run"]) is not None:

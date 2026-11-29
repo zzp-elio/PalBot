@@ -18,7 +18,6 @@ from palbot.context.compaction import SUMMARY_INSTRUCTION, Compactor, projected_
 from palbot.context.wire import build_input, make_stale_marker
 from palbot.crons import CronScheduler
 from palbot.input import QueuedInput, merge_queued_inputs
-from palbot.jobs import ShellJobs, TaskNotification
 from palbot.logs import (
     ToolResult,
     actor_context,
@@ -39,9 +38,10 @@ from palbot.memory.client import MemoryClient, MemoryServiceError, PassiveRecall
 from palbot.output import TMP_DIR, deliver_tool_output, result_retention_days
 from palbot.skills import default_skills_dir, format_skills_catalog, load_skills
 from palbot.stream import TurnAssembler
-from palbot.task_messages import merge_inbox_user_items
-from palbot.task_store import StopTarget
-from palbot.tasks import V1TaskCoordinator
+from palbot.tasks.coordinator import V1TaskCoordinator
+from palbot.tasks.jobs import ShellJobs, TaskNotification
+from palbot.tasks.task_messages import merge_inbox_user_items
+from palbot.tasks.task_store import StopTarget
 from palbot.tool_context import WORKER_FILE_TOOLS, ToolContext, WorkerToolHooks
 from palbot.tools import (
     CRON_TOOL_NAMES,

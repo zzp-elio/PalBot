@@ -23,10 +23,10 @@ from palbot.channels import cli
 from palbot.channels.tui import AssistantMessageCard, PalBotApp, SystemNoticeCard, UserMessageCard
 from palbot.config import Config
 from palbot.context.session import load_history, read_history_readonly
-from palbot.jobs import ShellJobs, TaskNotification
 from palbot.sandbox import is_seatbelt_available
-from palbot.task_messages import AgentInbox
-from palbot.task_store import V1TaskStore
+from palbot.tasks.jobs import ShellJobs, TaskNotification
+from palbot.tasks.task_messages import AgentInbox
+from palbot.tasks.task_store import V1TaskStore
 from palbot.turn_control import TurnControl
 
 

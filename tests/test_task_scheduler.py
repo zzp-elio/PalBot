@@ -2,7 +2,7 @@ import subprocess
 
 import pytest
 
-from palbot.task_store import repository_key
+from palbot.tasks.task_store import repository_key
 
 
 def git(path, *args):

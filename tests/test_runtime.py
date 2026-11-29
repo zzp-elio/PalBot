@@ -16,10 +16,10 @@ from palbot.agent import SYSTEM_PROMPT
 from palbot.channels.tui import AssistantMessageCard, PalBotApp, UserMessageCard
 from palbot.context.session import load_history
 from palbot.context.wire import format_recorded_time
-from palbot.jobs import TaskNotification
 from palbot.media.stt import Transcriber
 from palbot.runtime import Runtime, TurnView, instance_lock
 from palbot.security import SessionApprovals
+from palbot.tasks.jobs import TaskNotification
 
 
 def reply(text, *, phase=None):

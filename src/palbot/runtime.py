@@ -34,13 +34,6 @@ from palbot.context.session import (
 )
 from palbot.crons import CronRule, CronScheduler
 from palbot.input import QueuedInput, merge_queued_inputs
-from palbot.jobs import (
-    MAX_NOTIFICATION_WAKES,
-    SharedShellJobs,
-    ShellJobs,
-    TaskInbox,
-    TaskNotification,
-)
 from palbot.logs import (
     ToolResult,
     actor_value,
@@ -57,11 +50,18 @@ from palbot.memory.client import MemoryClient, MemoryServiceError, PassiveRecall
 from palbot.memory.memory_sync import MemorySync
 from palbot.output import clean_tool_results, prepare_tmp_dir
 from palbot.skills import prepare_skills
-from palbot.subagents import Subagents
-from palbot.task_messages import AgentInbox, AgentMessage, record_cron_due, user_payload
-from palbot.task_notifications import QUEUE_REASONS, V1TaskDispatch
-from palbot.task_store import StopTarget, TaskStoreError, V1TaskStore
-from palbot.tasks import V1TaskCoordinator
+from palbot.tasks.coordinator import V1TaskCoordinator
+from palbot.tasks.jobs import (
+    MAX_NOTIFICATION_WAKES,
+    SharedShellJobs,
+    ShellJobs,
+    TaskInbox,
+    TaskNotification,
+)
+from palbot.tasks.subagents import Subagents
+from palbot.tasks.task_messages import AgentInbox, AgentMessage, record_cron_due, user_payload
+from palbot.tasks.task_notifications import QUEUE_REASONS, V1TaskDispatch
+from palbot.tasks.task_store import StopTarget, TaskStoreError, V1TaskStore
 from palbot.tavily_search import make_tavily_search
 from palbot.tools import (
     ApprovalDecision,
@@ -206,7 +206,7 @@ class Runtime:
 
     def connect_workers(
         self, *, api_key: str, base_url: str, environment: Mapping[str, str],
-        entrypoint: Sequence[str] = ("-m", "palbot.worker_main"),
+        entrypoint: Sequence[str] = ("-m", "palbot.tasks.worker_main"),
         import_path: str | None = None, protected_paths: tuple[Path, ...] = (),
         history_root: Path | None = None,
         log_level: str = "INFO",

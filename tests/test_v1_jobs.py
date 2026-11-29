@@ -6,10 +6,10 @@ import time
 from pathlib import Path
 
 from palbot import tools
-from palbot.jobs import JobUnavailable, SharedShellJobs
-from palbot.task_messages import AgentInbox
+from palbot.tasks.jobs import JobUnavailable, SharedShellJobs
+from palbot.tasks.task_messages import AgentInbox
+from palbot.tasks.worker_shell import group_alive
 from palbot.tool_context import JobOwner
-from palbot.worker_shell import group_alive
 from tests.test_v1_worker import delegate, run_status, runtime_for, wait_for
 
 
@@ -172,7 +172,7 @@ def test_foreground_result_and_immediate_background_event_are_exclusive(tmp_path
 
 
 def test_late_job_exit_can_settle_unconfirmed_run_without_reopening_inbox(tmp_path):
-    from palbot.task_store import V1TaskStore
+    from palbot.tasks.task_store import V1TaskStore
 
     folder = tmp_path.resolve()
     store = V1TaskStore(folder / "v1.sqlite", folder / "tasks")

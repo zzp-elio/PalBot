@@ -12,8 +12,8 @@ from palbot import agent, runtime
 from palbot.context.session import append_items, load_history
 from palbot.memory.client import MemorySearchResult
 from palbot.runtime import Runtime, TurnView
-from palbot.task_messages import AgentInbox, record_job_result
-from palbot.task_store import V1TaskStore
+from palbot.tasks.task_messages import AgentInbox, record_job_result
+from palbot.tasks.task_store import V1TaskStore
 from tests.test_agent import FakeClient, completed_event, item_done_event
 from tests.test_v1_inbox import message_state
 

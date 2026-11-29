@@ -13,7 +13,7 @@ from typing import Any
 
 from palbot.logs import redact_log_text
 from palbot.output import read_regular
-from palbot.task_store import TaskStoreError
+from palbot.tasks.task_store import TaskStoreError
 from palbot.tools import _redact_shell_values
 
 PREVIEW_BYTES = 4096

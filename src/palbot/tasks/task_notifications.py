@@ -7,14 +7,14 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from uuid import uuid4
 
-from palbot.jobs import SharedShellJobs
 from palbot.logs import event
-from palbot.subagents import Subagents
-from palbot.task_store import WORKER_LIMIT, StopTarget, TaskStoreError
-from palbot.tasks import V1TaskCoordinator
+from palbot.tasks.coordinator import V1TaskCoordinator
+from palbot.tasks.jobs import SharedShellJobs
+from palbot.tasks.subagents import Subagents
+from palbot.tasks.task_store import WORKER_LIMIT, StopTarget, TaskStoreError
+from palbot.tasks.worker_runtime import V1WorkerSupervisor, prune_worker_logs
 from palbot.tool_context import worker_environment
 from palbot.tools import WebFetch, WebSearch
-from palbot.worker_runtime import V1WorkerSupervisor, prune_worker_logs
 
 logger = logging.getLogger(__name__)
 QUEUE_REASONS = {
@@ -31,7 +31,7 @@ class V1TaskDispatch:
     def __init__(
         self, tasks: V1TaskCoordinator, jobs: SharedShellJobs, wake: Callable[[], None], *,
         model: str, api_key: str, base_url: str, environment: Mapping[str, str],
-        entrypoint: Sequence[str] = ("-m", "palbot.worker_main"),
+        entrypoint: Sequence[str] = ("-m", "palbot.tasks.worker_main"),
         import_path: str | None = None, protected_paths: tuple[Path, ...] = (),
         search: WebSearch | None = None, fetch: WebFetch | None = None,
         subagents: Subagents | None = None,

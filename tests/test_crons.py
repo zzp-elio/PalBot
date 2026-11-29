@@ -17,10 +17,10 @@ from palbot.agent import agent_loop, run_tool
 from palbot.crons import SHANGHAI, TICK_SECONDS, CronSchedule, CronScheduler
 from palbot.memory.memory_sync import MemorySync
 from palbot.runtime import Runtime, TurnView
-from palbot.task_messages import AgentInbox, record_cron_due, record_subagent_result
-from palbot.task_schema import V1_SCHEMA_V12
-from palbot.task_store import V1TaskStore
-from palbot.tasks import V1TaskCoordinator
+from palbot.tasks.coordinator import V1TaskCoordinator
+from palbot.tasks.task_messages import AgentInbox, record_cron_due, record_subagent_result
+from palbot.tasks.task_schema import V1_SCHEMA_V12
+from palbot.tasks.task_store import V1TaskStore
 from palbot.tool_context import ToolContext
 from palbot.tools import CRON_TOOL_NAMES, SUBAGENT_TOOL_NAMES, WORKER_TOOL_NAMES
 from tests.test_memory_sync import client_for

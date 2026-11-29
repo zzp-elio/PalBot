@@ -23,9 +23,9 @@ from palbot.agent import RequestHistory, StreamFailedError, agent_loop, run_tool
 from palbot.channels import cli, tui
 from palbot.config import load_config, load_environment
 from palbot.context.session import append_items
-from palbot.jobs import ShellJobs
 from palbot.logs import MAX_ARG_VALUE_CHARS, event, format_tool_args, setup_logging, worker_log_path
 from palbot.sandbox import is_seatbelt_available
+from palbot.tasks.jobs import ShellJobs
 from palbot.tavily_search import TavilyError
 from palbot.tools import ApprovalRequest, FileDeliveryError
 from palbot.turn_control import TurnControl, TurnInterrupted

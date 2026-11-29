@@ -52,8 +52,8 @@ from palbot.logs import actor_context, actor_value, current_turn, event, turn_co
 from palbot.media.store import create_multimodal_message
 from palbot.output import read_regular
 from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView
-from palbot.task_messages import user_payload
-from palbot.task_store import TaskStoreError
+from palbot.tasks.task_messages import user_payload
+from palbot.tasks.task_store import TaskStoreError
 from palbot.tools import (
     ApprovalDecision,
     ApprovalRequest,

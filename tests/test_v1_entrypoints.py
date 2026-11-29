@@ -21,14 +21,14 @@ from palbot.channels.telegram import TelegramConfig, TelegramEntrance
 from palbot.channels.telegram_inbox import TelegramInbox
 from palbot.channels.tui import PalBotApp, TurnUpdate
 from palbot.context.session import append_items, load_history
-from palbot.jobs import SharedShellJobs
 from palbot.media import store as media
 from palbot.runtime import Runtime, TurnView, open_runtime
-from palbot.task_messages import AgentInbox
-from palbot.task_schema import V1_SCHEMA_V11
-from palbot.task_store import TaskStoreError, V1TaskStore
-from palbot.tasks import V1TaskCoordinator
-from palbot.worker_shell import group_alive
+from palbot.tasks.coordinator import V1TaskCoordinator
+from palbot.tasks.jobs import SharedShellJobs
+from palbot.tasks.task_messages import AgentInbox
+from palbot.tasks.task_schema import V1_SCHEMA_V11
+from palbot.tasks.task_store import TaskStoreError, V1TaskStore
+from palbot.tasks.worker_shell import group_alive
 from tests.test_runtime import reply, turn, until
 from tests.test_telegram import _FAKE_TOKEN, _OWNER, attach_fake_bot, fake_environment
 from tests.test_telegram_durable_inbox import incoming

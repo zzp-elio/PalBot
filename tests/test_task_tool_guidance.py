@@ -14,8 +14,8 @@ from openai import BadRequestError
 
 from palbot.agent import agent_loop, run_tool
 from palbot.context.session import append_items, load_history
-from palbot.task_store import V1TaskStore
-from palbot.tasks import V1TaskCoordinator
+from palbot.tasks.coordinator import V1TaskCoordinator
+from palbot.tasks.task_store import V1TaskStore
 from palbot.tool_context import ToolContext
 from palbot.tools import TOOLS, V1_TASK_TOOL_NAMES, V1_WORKER_TOOLS
 from tests.test_agent import FakeClient

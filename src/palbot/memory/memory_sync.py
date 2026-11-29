@@ -23,10 +23,10 @@ from palbot.context.session import (
     session_extent,
     sync_directory,
 )
-from palbot.jobs import TaskNotification
 from palbot.logs import ToolResult, actor_context, current_call, current_turn, event
 from palbot.media.store import MediaStore
 from palbot.memory.client import MemoryClient, MemoryServiceError
+from palbot.tasks.jobs import TaskNotification
 from palbot.tools import REMEMBER, SEARCH_MEMORY
 
 logger = logging.getLogger(__name__)

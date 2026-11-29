@@ -26,7 +26,6 @@ from urllib.parse import urlparse
 
 from palbot.config import load_session_path
 from palbot.crons import CronScheduler
-from palbot.jobs import JobUnavailable, ShellJobs
 from palbot.logs import ToolResult, begin_tool_execution, event
 from palbot.media.store import DEFAULT_MEDIA_DIR
 from palbot.media.tts import TEXT_TO_SPEECH, text_to_speech
@@ -38,6 +37,7 @@ from palbot.security import (
     ToolPolicyEvaluator,
 )
 from palbot.skills import default_skills_dir
+from palbot.tasks.jobs import JobUnavailable, ShellJobs
 from palbot.tool_context import (
     WORKER_FILE_TOOLS,
     TaskFileScope,

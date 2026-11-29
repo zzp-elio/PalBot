@@ -4,10 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from palbot.jobs import ShellJobs
 from palbot.media import stt
-from palbot.task_messages import AgentInbox
-from palbot.task_store import V1TaskStore
+from palbot.tasks.jobs import ShellJobs
+from palbot.tasks.task_messages import AgentInbox
+from palbot.tasks.task_store import V1TaskStore
 
 
 @pytest.fixture(autouse=True)

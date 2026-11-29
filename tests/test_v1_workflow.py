@@ -16,7 +16,7 @@ from palbot import runtime as runtime_module
 from palbot.context.session import append_items, load_history
 from palbot.logs import setup_logging
 from palbot.runtime import TurnView, open_runtime
-from palbot.worker_shell import group_alive
+from palbot.tasks.worker_shell import group_alive
 from tests.test_logs import log_home as log_home
 from tests.test_runtime import reply, turn, until
 from tests.test_telegram import attach_fake_bot

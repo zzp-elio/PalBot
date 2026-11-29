@@ -17,13 +17,16 @@ from threading import Event, Lock, Thread
 from typing import Any
 
 from palbot.context.session import SessionWriteError
-from palbot.jobs import JobUnavailable, SharedShellJobs
 from palbot.logs import ToolResult, actor_context, event, turn_context, worker_log_path
 from palbot.output import deliver_tool_output, read_regular
-from palbot.subagents import Subagents
-from palbot.task_messages import AgentInbox
-from palbot.task_store import TaskStoreError, V1TaskStore, repository_key, resolve_workspace
-from palbot.tasks import V1TaskCoordinator
+from palbot.tasks.coordinator import V1TaskCoordinator
+from palbot.tasks.jobs import JobUnavailable, SharedShellJobs
+from palbot.tasks.subagents import Subagents
+from palbot.tasks.task_messages import AgentInbox
+from palbot.tasks.task_store import TaskStoreError, V1TaskStore, repository_key, resolve_workspace
+from palbot.tasks.worker_progress import WorkerProgress, clip_utf8, job_tail, preview
+from palbot.tasks.worker_protocol import VERSION, receive, send
+from palbot.tasks.worker_shell import group_alive
 from palbot.tool_context import (
     ToolContext,
     WorkerToolHooks,
@@ -40,9 +43,6 @@ from palbot.tools import (
     spawn_subagent,
 )
 from palbot.turn_control import TurnControl
-from palbot.worker_progress import WorkerProgress, clip_utf8, job_tail, preview
-from palbot.worker_protocol import VERSION, receive, send
-from palbot.worker_shell import group_alive
 
 logger = logging.getLogger(__name__)
 

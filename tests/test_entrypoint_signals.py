@@ -15,8 +15,8 @@ from telegram.error import BadRequest, InvalidToken, NetworkError
 
 from palbot import __main__, runtime
 from palbot.channels import telegram as telegram_module
-from palbot.task_messages import AgentInbox
-from palbot.task_store import V1TaskStore
+from palbot.tasks.task_messages import AgentInbox
+from palbot.tasks.task_store import V1TaskStore
 
 
 def _fake_entrypoint(patch, record, *, busy=False, real_channel=False):

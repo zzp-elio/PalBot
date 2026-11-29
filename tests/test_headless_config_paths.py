@@ -16,7 +16,7 @@ from palbot import __main__
 from palbot import runtime as runtime_module
 from palbot.channels import telegram, tui
 from palbot.runtime import TurnView
-from palbot.task_store import V1TaskStore
+from palbot.tasks.task_store import V1TaskStore
 from palbot.tools import get_workspace
 from tests.test_v1_worker import wait_for
 

@@ -26,8 +26,8 @@ from palbot.media.store import (
     create_multimodal_message,
 )
 from palbot.runtime import Runtime, TurnView
-from palbot.task_messages import AgentInbox
-from palbot.task_store import V1TaskStore
+from palbot.tasks.task_messages import AgentInbox
+from palbot.tasks.task_store import V1TaskStore
 from tests.test_agent import FakeClient
 from tests.test_v1_runtime import answer
 

@@ -22,12 +22,12 @@ from palbot.context.session import (
     read_worker_history,
 )
 from palbot.runtime import Runtime, TurnView
-from palbot.task_messages import AgentInbox
-from palbot.task_store import V1TaskStore
+from palbot.tasks.task_messages import AgentInbox
+from palbot.tasks.task_store import V1TaskStore
+from palbot.tasks.worker_main import Worker
+from palbot.tasks.worker_protocol import VERSION
 from palbot.tool_context import ToolContext
 from palbot.turn_control import TurnControl, TurnInterrupted
-from palbot.worker_main import Worker
-from palbot.worker_protocol import VERSION
 from tests.test_agent import FakeClient, completed_event, item_done_event
 
 
