@@ -1,7 +1,7 @@
 ---
 id: task-135
 title: 无凭据基础CI
-status: todo
+status: done
 depends_on: [task-134]
 created: 2026-11-29
 ---
@@ -28,8 +28,8 @@ Codex 保留独立反审、缩小范围和否决权；不合理或无法安全�
 
 ## 验收标准
 
-- [ ] 工作流 YAML 和实际本机等价命令验证；远端有运行则记录链接/真实结论，未启用或未完成则明确 pending/未验证。不能伪称 CI 通过。不接真凭据、无自动发布。
-- [ ] 按卡定向检查、Ruff（如涉及代码）、任务一致性与 diff；最终 137 统一隔离全量。
+- [x] 工作流 YAML 和实际本机等价命令验证；远端有运行则记录链接/真实结论，未启用或未完成则明确 pending/未验证。不能伪称 CI 通过。不接真凭据、无自动发布。
+- [x] 按卡定向检查、Ruff（如涉及代码）、任务一致性与 diff；最终 137 统一隔离全量。
 
 ## 不要做的事
 
@@ -38,3 +38,5 @@ Codex 保留独立反审、缩小范围和否决权；不合理或无法安全�
 ## 备注
 
 [决定052](../decisions/052-V1文档测试与发布准备.md)；[预审范围](../research/palbot-v1-release-preparation-scope.md)。
+
+单一 macos-15 ARM64 工作流，Python 3.11.16、uv 0.12.10，checkout 不保留认证、contents 只读。核对官方 runner 标签、两个 action tag 和提交，actionlint 通过。新环境用空缓存完成锁定安装、Ruff、任务检查、54 项隔离定向及离线构建。GitHub Actions 已启用，首次托管运行须等本批统一推送。参考本机 nanobot 955b1edd99 .github/workflows/ci.yml:82–104、Pi d57c2d2191 .github/workflows/ci.yml:18–34、Open Duet 601282f77d .github/workflows/ci.yml:94–102 的安装和验证边界。官方来源：[runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)、[checkout](https://github.com/actions/checkout/releases/tag/v7.0.1)、[setup-uv](https://github.com/astral-sh/setup-uv/releases/tag/v10.3.3)。

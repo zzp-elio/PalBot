@@ -234,7 +234,7 @@
 - [task-132](docs/tasks/task-132.md) | done | 目录迁移全量验收与现行导航
 - [task-133](docs/tasks/task-133.md) | done | 原工作区核查与安全同步准备
 - [task-134](docs/tasks/task-134.md) | done | 现行文档与测试治理
-- [task-135](docs/tasks/task-135.md) | todo | 无凭据基础CI
+- [task-135](docs/tasks/task-135.md) | done | 无凭据基础CI
 - [task-136](docs/tasks/task-136.md) | todo | README与项目展示准备
 - [task-137](docs/tasks/task-137.md) | todo | 发布安全与候选版本验收
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）

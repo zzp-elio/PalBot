@@ -13,6 +13,8 @@ sh scripts/test_background_workflow.sh tests
 
 `uv sync` 首次可联网安装锁定依赖。测试脚本使用仓库的 `.venv`，复制测试所需的源码、测试、脚本和配置模板到临时环境，另建 HOME、任务库和会话。假模型和假 Telegram 驱动真实 Runtime、Worker 与受管 Shell。Python 审计钩子拦截 IP 网络、DNS、原 checkout 与原 HOME 的 PalBot 私有目录访问；原生程序不受通用 OS 沙箱约束。夹具保留临时目录及子进程见证。成功判据以 pytest 输出为准。
 
+GitHub Actions 在一个 macOS ARM64 runner 上运行同样的锁定安装、检查、隔离测试及离线构建。工作流使用只读 checkout，不读取模型、Telegram 或 MIRIX 凭据。[工作流](../.github/workflows/ci.yml)
+
 ### 定向回归
 
 | 验收范围 | 推荐命令 |
