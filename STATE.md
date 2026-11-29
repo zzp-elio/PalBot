@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- 正式发布预检已完成 nanobot 第三方通知入包，准备树隔离全量 1110 项及独立 wheel 通过。[task-138](docs/tasks/task-138.md) 等待 PalBot 项目 MIT 授权与版权人确认；现有开发历史中两条非匿名身份也待明确披露范围。139～142 保持依赖顺序。仓库仍为私有，原工作区本地文档保留。
+- 用户已确认 PalBot 自有内容的 MIT 授权及版权主体，同意现有 Git 历史中的非匿名提交身份与普通开发路径随仓库公开。[task-138](docs/tasks/task-138.md) 已核验 PalBot 与 nanobot 两份许可进入构建产物。最终隐私复扫、验收与发布继续按 139～142 执行，原工作区本地文档保留。
 
 - 2026-11-29 ChatGPT 独立确认 133–137 候选验收及 GitHub CI 1110 项通过；用户确认直接开源现有仓库并由 ChatGPT 主导 README。新版 README 已提交，登记[决定053](docs/decisions/053-V1正式开源与发布.md)、[发布方案](docs/research/palbot-v1-public-release-plan.md)与 task-138～142。先核实许可与第三方通知、公开隐私范围、原工作区保护、最终 CI；真实阻断未解决不得公开。Codex 保留反审权，不重新设计 README、不改业务、不部署正式服务。
 
@@ -243,7 +243,7 @@
 - [task-135](docs/tasks/task-135.md) | done | 无凭据基础CI
 - [task-136](docs/tasks/task-136.md) | done | README与项目展示准备
 - [task-137](docs/tasks/task-137.md) | done | 发布安全与候选版本验收
-- [task-138](docs/tasks/task-138.md) | blocked | 项目许可与第三方版权通知
+- [task-138](docs/tasks/task-138.md) | done | 项目许可与第三方版权通知
 - [task-139](docs/tasks/task-139.md) | todo | 公开历史与隐私最终核查
 - [task-140](docs/tasks/task-140.md) | todo | 原工作区安全收口方案
 - [task-141](docs/tasks/task-141.md) | todo | 发布前展示与最终验收
