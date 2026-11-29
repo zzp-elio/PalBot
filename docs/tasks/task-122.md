@@ -1,7 +1,7 @@
 ---
 id: task-122
 title: 定时规则加载故障隔离
-status: todo
+status: done
 depends_on: [task-121]
 created: 2026-11-29
 ---
@@ -26,9 +26,9 @@ src/palbot/crons.py、runtime.py；必要时 agent.py/tools.py（定时工具可
 
 ## 验收标准
 
-- [ ] 截断 JSON、实际不匹配的结构/规则、读取失败等合成情况：主秘书可完成假模型回合，Worker/记忆正常启动或用既有接线夹具验证；有明确故障提示与日志。
-- [ ] create/list/cancel 不误报成功或空规则，原文件字节不变；未启动线程正常关闭。不存在文件/合法规则仍按原合同运行，恢复有效文件后重启可用。
-- [ ] 既有到期登记去重、一次性/周期/不补跑、权限与 Worker 工具回归通过。定向隔离验收。
+- [x] 截断 JSON、不匹配的结构与调度、错误触发时间、读取及启动写入失败均有日志和入口提示，秘书完成假模型回合，Worker 调度及记忆线程正常启动。
+- [x] create/list/cancel 明确不可用，失败文件字节不变。修回有效文件后重启可用，未启动线程可关闭。
+- [x] 已登记的到期输入仍消费，到期去重、一次性/周期/不补跑、权限与 Worker 工具隔离回归通过。
 
 每卡运行对应隔离定向回归、Ruff、任务一致性与 diff 检查；三卡全部完成后统一运行隔离全量（不要求每卡重复全量），记录实际失败与限制，禁止隐藏偶发失败：
 
@@ -46,3 +46,7 @@ git diff --check
 ## 备注
 
 依据[决定049](../decisions/049-V1工程收口首批故障隔离.md)。
+
+V1 工具表原先会在调度器缺失时仍提供管理工具。改为根据 Runtime 注入的同一个调度器组装工具与提示，保留对已入箱 `cron_due` 的说明。日志与用户提示仅含错误类型。
+
+隔离定向 `tests/test_crons.py tests/test_v1_runtime.py tests/test_v1_entrypoints.py tests/test_worker_tools.py tests/test_task_tool_guidance.py` 为 53 项通过，6 条既有 PTB 弃用提示。Ruff、任务一致性和 diff 检查通过。

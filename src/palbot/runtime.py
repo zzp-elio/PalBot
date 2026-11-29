@@ -251,7 +251,14 @@ class Runtime:
         self._latest_view = view
         self._channel_views.setdefault("local", view)
         if self.crons is not None:
-            self.crons.start()
+            try:
+                self.crons.start()
+            except (OSError, ValueError, OverflowError) as exc:
+                self.crons = None
+                error_type = type(exc).__name__
+                event(logger, "cron.startup_failed", level=logging.WARNING, error_type=error_type)
+                view.notice(f"定时任务不可用：加载 crons.json 失败（{error_type}）。"
+                            "请检查规则文件后重启 PalBot。")
         if self.v1_dispatch is not None:
             self.v1_dispatch.start()
         set_approval_handler(self._approve)

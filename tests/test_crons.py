@@ -6,6 +6,7 @@ import sqlite3
 import threading
 from contextlib import closing
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -14,6 +15,7 @@ from openai import OpenAI
 
 from palbot.agent import agent_loop, run_tool
 from palbot.crons import SHANGHAI, TICK_SECONDS, CronSchedule, CronScheduler
+from palbot.memory_sync import MemorySync
 from palbot.runtime import Runtime, TurnView
 from palbot.task_messages import AgentInbox, record_cron_due, record_subagent_result
 from palbot.task_schema import V1_SCHEMA_V12
@@ -21,6 +23,7 @@ from palbot.task_store import V1TaskStore
 from palbot.tasks import V1TaskCoordinator
 from palbot.tool_context import ToolContext
 from palbot.tools import CRON_TOOL_NAMES, SUBAGENT_TOOL_NAMES, WORKER_TOOL_NAMES
+from tests.test_memory_sync import client_for
 from tests.test_runtime import reply, turn
 from tests.test_v1_worker import call
 
@@ -74,6 +77,100 @@ def test_cron_rules_and_no_offline_catch_up(tmp_path):
         assert restarted.list()[1]["next_at"] == "2026-11-28T08:01:00+08:00"
     finally:
         restarted.close()
+
+
+@pytest.mark.parametrize("failure", ["json", "shape", "schedule", "next_at", "read", "replace"])
+def test_bad_cron_rules_do_not_stop_secretary_or_accept_rule_operations(
+    tmp_path, monkeypatch, caplog, failure,
+):
+    cron_path = tmp_path / "crons.json"
+    rule = {
+        "cron_id": "original", "instruction": "synthetic-cron-private-text", "at": None,
+        "cron": "* * * * *", "enabled": True, "next_at": START.isoformat(),
+    }
+    if failure == "schedule":
+        rule["cron"] = "bad schedule"
+    if failure == "next_at":
+        rule.update(cron=None, at="2099-01-01T10:00:00+08:00", next_at="invalid")
+    saved = {"json": b"[\"unfinished", "shape": b"{}"}.get(failure, json.dumps([rule]).encode())
+    cron_path.write_bytes(saved)
+
+    if failure == "read":
+        read_text = Path.read_text
+
+        def deny_read(path, *args, **kwargs):
+            if path == cron_path:
+                raise PermissionError("synthetic-cron-private-text")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", deny_read)
+    if failure == "replace":
+        from palbot import crons
+
+        replace = crons.os.replace
+
+        def deny_replace(source, target):
+            if target == cron_path:
+                raise PermissionError("synthetic-cron-private-text")
+            return replace(source, target)
+
+        monkeypatch.setattr(crons.os, "replace", deny_replace)
+
+    notices = []
+    replies = queue.Queue()
+    requests = []
+
+    def create(**request):
+        requests.append(request)
+        assert CRON_TOOL_NAMES.isdisjoint(tool["name"] for tool in request["tools"])
+        assert "当前定时规则管理不可用" in request["instructions"]
+        assert "用 create_cron" not in request["instructions"]
+        if len(requests) == 1:
+            return turn(
+                call("create_cron", instruction="new", cron="* * * * *"),
+                call("list_crons"), call("cancel_cron", cron_id="original"),
+            )
+        outputs = [
+            row["output"] for row in request["input"] if row.get("type") == "function_call_output"
+        ]
+        assert len(outputs) == 3 and all("当前入口无法管理定时规则" in out for out in outputs)
+        return turn(reply("秘书正常回复"))
+
+    path = tmp_path / "main.jsonl"
+    memory = client_for(pytest.fail)
+    sync = MemorySync(path, memory)
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    with closing(V1TaskStore(tmp_path / "tasks.sqlite", tmp_path / "tasks")) as store:
+        inbox = AgentInbox(store)
+        with closing(Runtime(client, "fake", path, [], agent_inbox=inbox,
+                             memory=memory, memory_sync=sync)) as runtime:
+            scheduler = runtime.crons
+            scheduler._clock = lambda: START
+            runtime.connect_workers(
+                api_key="fake", base_url="https://example.invalid", environment={},
+            )
+            view = TurnView(notice=notices.append, reply=replies.put)
+            runtime.start(view)
+            assert runtime.crons is None and scheduler._thread.ident is None
+            assert runtime.v1_dispatch._thread.is_alive() and sync._thread.is_alive()
+            runtime.submit("检查定时并回复", view)
+            assert replies.get(timeout=5) == "秘书正常回复", notices
+            if failure == "json":
+                with store._write() as db:
+                    record_cron_due(db, "previous", START.isoformat(), "已登记提醒")
+                runtime.wake_inbox()
+                assert replies.get(timeout=5) == "秘书正常回复", notices
+                assert "已登记提醒" in requests[-1]["input"][-1]["content"]
+        scheduler.close()
+
+    assert cron_path.read_bytes() == saved
+    assert "定时任务不可用" in notices[0] and "cron.startup_failed" in caplog.text
+    assert "synthetic-cron-private-text" not in caplog.text + " ".join(notices)
+    if failure == "json":
+        cron_path.write_text(json.dumps([rule]), encoding="utf-8")
+        with closing(CronScheduler(cron_path, pytest.fail, clock=lambda: START)) as restarted:
+            restarted.start()
+            assert [row["cron_id"] for row in restarted.list()] == ["original"]
 
 
 @pytest.mark.parametrize(("expression", "expected"), [

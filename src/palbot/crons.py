@@ -121,6 +121,31 @@ class CronRule:
     enabled: bool
     next_at: str | None
 
+    @classmethod
+    def from_saved(cls, row: object) -> CronRule:
+        if not isinstance(row, dict):
+            raise ValueError("定时规则须为对象")
+        try:
+            rule = cls(**row)
+        except TypeError:
+            raise ValueError("定时规则字段不匹配") from None
+        if (not isinstance(rule.cron_id, str) or not rule.cron_id.strip()
+                or not isinstance(rule.instruction, str) or not rule.instruction.strip()
+                or type(rule.enabled) is not bool):
+            raise ValueError("定时规则的标识、指令或启用状态无效")
+        if ((rule.at is None) == (rule.cron is None)
+                or not isinstance(rule.at if rule.at is not None else rule.cron, str)):
+            raise ValueError("定时规则须有且只有一种有效调度")
+        if rule.at is not None:
+            _once_at(rule.at)
+        if rule.enabled != (rule.next_at is not None):
+            raise ValueError("定时规则的启用和下次触发状态不一致")
+        if rule.next_at is not None:
+            if not isinstance(rule.next_at, str):
+                raise ValueError("定时规则的下次触发时间无效")
+            _once_at(rule.next_at)
+        return rule
+
     def receipt(self) -> dict:
         summary = " ".join(self.instruction.split())
         if len(summary) > 80:
@@ -169,8 +194,12 @@ class CronScheduler:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
             except FileNotFoundError:
                 data = []
+            if not isinstance(data, list):
+                raise ValueError("定时规则文件须为数组")
             now = self._clock()
-            saved = {rule.cron_id: rule for rule in (CronRule(**row) for row in data)}
+            saved = {rule.cron_id: rule for rule in map(CronRule.from_saved, data)}
+            if len(saved) != len(data):
+                raise ValueError("定时规则标识重复")
             rules = {key: rule.advance(now) if rule.enabled and (
                 rule.cron is not None or _once_at(rule.at) < now
             ) else rule for key, rule in saved.items()}

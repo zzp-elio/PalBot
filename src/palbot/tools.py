@@ -1652,7 +1652,7 @@ def execute_cron_tool(name: str, arguments: dict, scheduler: CronScheduler | Non
 V1_SECRETARY_TOOLS = [
     _read_file_tool(public_history=True) if tool["name"] == "read_file" else tool
     for tool in TOOLS
-] + list(V1_TASK_TOOLS) + [SUBAGENT_SPAWN_TOOL, *CRON_TOOLS]
+] + list(V1_TASK_TOOLS) + [SUBAGENT_SPAWN_TOOL]
 SUBAGENT_TOOL_NAMES = WORKER_FILE_TOOLS | frozenset(
     ("run_shell", *JOB_TOOLS, WEB_SEARCH, WEB_FETCH),
 )

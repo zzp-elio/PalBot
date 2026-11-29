@@ -202,7 +202,7 @@
 - [task-119](docs/tasks/task-119.md) | done | 被动记忆召回增加保守跳过决策
 - [task-120](docs/tasks/task-120.md) | done | V1 工程体检：全项目只读审查与收口方案
 - [task-121](docs/tasks/task-121.md) | done | Telegram独立入口失效退出
-- [task-122](docs/tasks/task-122.md) | todo | 定时规则加载故障隔离
+- [task-122](docs/tasks/task-122.md) | done | 定时规则加载故障隔离
 - [task-123](docs/tasks/task-123.md) | todo | 纯文字链路与媒体存储解耦
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 

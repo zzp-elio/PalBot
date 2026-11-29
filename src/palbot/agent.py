@@ -872,14 +872,16 @@ def agent_loop(
         )
     if spawn is not None and worker is None and tasks is None:
         available_tools = [*TOOLS, SUBAGENT_SPAWN_TOOL]
-    if crons is not None and worker is None and tasks is None:
+    if crons is not None and worker is None:
         available_tools = [*available_tools, *CRON_TOOLS]
-    if worker is None and (crons is not None or tasks is not None):
         instructions += (
             "\n用户要在某时提醒或定期检查，用 create_cron 将自然语言时间解释为"
             " Asia/Shanghai 的明确调度。用 list_crons 核对规则，用 cancel_cron 停用。"
-            "收到 cron_due 表示规则到期。按保存的提示办事，并在这一短回合回复用户。"
         )
+    if worker is None and (inbox_inputs or crons is not None):
+        instructions += "\n收到 cron_due 表示规则到期。按保存的提示办事，并在这一短回合回复用户。"
+        if crons is None:
+            instructions += "\n当前定时规则管理不可用，不能创建、查看或取消定时规则。"
     if inbox_inputs and worker is None:
         instructions += (
             "\n<task-notification> 内的 run_started 是开工通知，run_result 或 job_result 是结果。"
