@@ -1,7 +1,7 @@
 ---
 id: task-138
 title: 项目许可与第三方版权通知
-status: todo
+status: blocked
 depends_on: [task-137]
 created: 2026-11-29
 ---
@@ -39,3 +39,5 @@ LICENSE（权属与许可确认后）、第三方许可文件、sandbox.py 仅�
 
 [决定053](../decisions/053-V1正式开源与发布.md)；[发布方案](../research/palbot-v1-public-release-plan.md)。用户希望一次派发。若卡片有重大阻断，按 AGENTS 标 blocked，不绕过依赖；可先完成不依赖该阻断的只读准备并如实报告。
 
+
+已从 nanobot 955b1edd9938fea1480e331178bbdce7301b75e2 原样保留完整 MIT 通知，标明 Seatbelt 来源；源码包、wheel 逐字节核对，沙箱 AST 相同。43 项定向、1110 项本机隔离全量和独立 wheel 的三份提示词、内置技能、真实 Worker/Shell 工作流通过。项目自身 MIT 授权及版权主体仍待用户明确确认，保留 LICENSE 与徽章未落地。139～142 保持待开始，预先只读核查不视为认领。现有主线及两次 Actions 日志脱敏扫描无凭据告警，两条非匿名提交身份的公开授权待确认。

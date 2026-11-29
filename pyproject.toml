@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "本地单窗口 personal agent"
 readme = "README.md"
 requires-python = ">=3.11"
+license-files = ["LICENSES/nanobot-MIT.txt"]
 dependencies = [
     "av==18.1.0",
     "httpx>=0.28,<1",

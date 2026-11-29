@@ -10,6 +10,7 @@ from pathlib import Path
 
 from palbot.tooling.output import TMP_DIR
 
+# 以下系统只读路径清单沿用 nanobot 955b1edd99，许可见 LICENSES/nanobot-MIT.txt。
 _SYSTEM_READ_SUBPATHS = (
     "/usr",
     "/bin",
