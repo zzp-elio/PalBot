@@ -1,84 +1,86 @@
 # PalBot
 
-PalBot 是一个运行在本地的单窗口 personal agent，像一个常驻的技术秘书，负责跨任务、跨时间的派活、跟进与汇报。
+PalBot 是运行在 Mac 上的技术秘书。用同一个对话窗口交代任务、追问进度或补充要求，后台 Worker 独立执行，结束后由秘书汇报。
 
-## 常用命令
+例如，请秘书调研一个项目，同时继续聊另一件事。Worker 交回初稿并提出一个问题后，可以接着原来的会话回复，让原 Worker 续做。实际派工、对话、汇报和停写记录来自隔离合成测试。[合成演示](docs/guide/synthetic-background-demo.md)
 
-将 [`.env.example`](.env.example) 复制为项目目录下的 `.env`，填写 `PALBOT_API_KEY`。
-创建 `~/.palbot/` 目录并将 [`config.example.toml`](config.example.toml) 复制为 `~/.palbot/config.toml`，填写服务的 `model` 和 `base_url`。可选设置见模板。旧环境变量仍可为 TOML 中未填写的设置提供值。
+- **持续对话**。TUI 和已配置的 Telegram 私聊可以共用一个秘书与会话，支持插话、正文流式展示和媒体附件。
+- **后台执行**。长期 Worker 用独立班次处理任务、跨班续做。一次性子助手适合短活。受管 Shell 作业可跟踪和停止。
+- **跨时间跟进**。支持定时及周期任务、可复用 Skills、上下文压缩，以及通过独立 MIRIX 服务启用的长期记忆。
 
-```bash
-uv sync                              # 同步环境与依赖
-uv run pytest                        # 运行测试
-uv run ruff check .                  # 代码风格与规范检查
-uv run palbot                        # 启动 PalBot（默认 TUI；加 --cli 或 stdin 不是终端时使用 CLI）
-uv run python scripts/check_tasks.py # 检查任务卡与状态一致性
-```
+## 快速启动
 
-在终端运行 `uv run palbot --telegram` 可单独使用 Telegram 私聊。按 `Ctrl+C`，或向 PalBot 进程发 `SIGTERM`（例如 `kill -TERM <PalBot进程PID>`），都会触发已有的退出清理。PalBot 会请求取消当前回合、关闭 Telegram 并回收受管 Shell 作业。强制终止或断电可能跳过清理，SDK 请求卡住时也可能无法立即停止。
-
-## 查看运行日志
+当前验证平台为 macOS Apple silicon。需要 [uv](https://docs.astral.sh/uv/getting-started/installation/) 和支持 **OpenAI Responses API 流式输出**的模型服务。项目默认使用 Python 3.11。在仓库根目录执行：
 
 ```sh
-tail -F ~/.palbot/logs/palbot.log
-run_id='填入班次ID'
-rg -F "run_id=$run_id" ~/.palbot/logs/palbot.log
-tail -F "$HOME/.palbot/logs/workers/$run_id.log"
+uv sync --locked
+mkdir -p "$HOME/.palbot"
+cp -n config.example.toml "$HOME/.palbot/config.toml"
+cp -n .env.example .env
 ```
 
-用 `turn` 串起一轮 Inbox、模型请求、工具和回复，用 `run_id` 追踪长期 Worker，用 `message_id` 对照后台通知和入箱。主日志最多保留四份、每份约 5 MiB。Worker 每班最多三份、每份约 1 MiB，保留活跃和停写待核实班次，以及最近 30 个已确认结束的班次。
+在 `~/.palbot/config.toml` 中填写模型的 `model`、`base_url`。可将 `workspace` 指定为一个专用测试目录，默认使用启动时的工作目录。把 `PALBOT_API_KEY` 写入本地 `.env` 或进程环境。正常对话会向所选模型服务发送相关上下文。
 
-`~/.palbot/config.toml` 默认 `log_level = "INFO"`。排查召回时改为 `"DEBUG"` 并重启 PalBot，可查看主动、被动检索的脱敏限长 Query 和结果 ID。正式 MIRIX 的服务与图检索日志见[部署排障指南](docs/deployment/mirix-local.md#正式实例排障)。
+```sh
+uv run palbot
+```
+
+在终端中默认打开 TUI。兼容终端入口为 `uv run palbot --cli`。同一 HOME 的交互入口和独立 Telegram 后端共用实例锁。
+
+| 可选能力 | 配置入口 |
+| --- | --- |
+| Telegram 私聊 | 在环境中设置 `TELEGRAM_BOT_TOKEN` 和 `OWNER_ID`。可随 TUI 使用，也可运行 `uv run palbot --telegram`。[独立运行指南](docs/deployment/telegram-headless.md) |
+| 长期记忆 | 默认关闭。配置单独的 MIRIX API、身份和 Core 只读连接后启用。[MIRIX 配置与运维](docs/deployment/mirix-local.md) |
+| 本地语音转写 | 默认使用本地模型，首次启动可能下载约 838 MB。纯文字试用可先在 TOML 中设 `stt_provider = "none"`。[配置样例](config.example.toml) |
+| Skills | 从 `~/.palbot/skills/<name>/SKILL.md` 读取，每轮刷新清单。首次启动会安装随包的 `skill-creator`，已有副本保留。 |
+
+## 架构
+
+```mermaid
+flowchart LR
+    User["TUI / Telegram 私聊 / 兼容 CLI"] --> Runtime["秘书 Runtime"]
+    Runtime --> Core["共享 Agent 循环与工具"]
+    Runtime --> Ledger[("SQLite 任务账本和 Inbox")]
+    Runtime --> History[("JSONL 会话记录")]
+    Runtime -->|"派工与 RPC"| Worker["长期 Worker 独立进程"]
+    Worker -->|"结果入箱"| Ledger
+    Worker -->|"自身历史"| History
+    Runtime --> Child["一次性子助手 · 内存"]
+    Worker --> Child
+    Child -->|"最后结果回派出者"| Parent["秘书或 Worker"]
+    Runtime --> Shell["受管 Shell"]
+    Worker --> Shell
+    Child --> ChildShell["独立受管 Shell"]
+    Worker --> Core
+    Child --> Core
+    Core --> Model["Responses 模型服务"]
+    Runtime -.->|"可选 API 和 Core 只读连接"| MIRIX["独立 MIRIX 实例"]
+```
+
+SQLite 保存已受理输入、任务、班次和作业状态。重启会恢复已登记待办并核对未结算班次，已中断的模型请求和工具调用保留事实而不自动重放。最多五个长期班次并发，同一 Git 仓库的别名和 worktree 共享写入席位。独立 Telegram 模式仍依赖本机在线。[后台任务、停写与升级](docs/guide/06-background-workflow.md)
 
 ## 只读查看会话历史
-
-Telegram 后端运行时，可在另一个终端打开历史查看器。
 
 ```sh
 uv run palbot --history
 uv run palbot --history --history-file /absolute/path/to/session.jsonl
 ```
 
-省略文件路径时，查看器使用当前 HOME 的 `~/.palbot/config.toml` 中的 `session_path`，默认是 `~/.palbot/main.jsonl`。若后端通过环境变量设置了会话路径，或在不同目录中使用相对路径，请显式指定实际 JSONL 的绝对路径。
+默认读取配置中的会话路径。Telegram 后端运行期间可以另开历史窗口，按 Ctrl+R 刷新。会话包含持久回复，入口专用气泡可能只存在于 Telegram。上下文压缩为模型准备摘要，原始会话仍可查看。[压缩与 Dream](docs/decisions/044-上下文压缩与空闲Dream.md)
 
-按 Ctrl+R 或点「刷新」查看新记录。退出历史窗口只关闭查看器。需要发消息和处理审批时，使用 Telegram，或在可以独占 Runtime 时启动原交互 TUI。查看器能显示已写进共同历史的记录，Telegram 专有的帮助或审批气泡可能不在其中。
+## 查看运行日志
 
-## 长期记忆
+```sh
+tail -F "$HOME/.palbot/logs/palbot.log"
+tail -F "$HOME/.palbot/logs/workers/<run-id>.log"
+```
 
-启用 MIRIX 后，可以在对话中明确说「请记住……」。记忆工具受理后立即返回已安排，后台在当前写入结束后的批次边界优先提交。显式待办只在当前进程内保留，退出时尚未提交的内容仍有原始会话可供普通同步。主日志的 `memory.remember_queued` 和 `memory.remember_acknowledged` 分别表示本地受理与收到 MIRIX 回执。
+用 `turn` 串联回合、模型请求和工具，用 `run_id` 查 Worker，用 `message_id` 对照入箱。权限、日志脱敏和轮转见[权限与沙箱指南](docs/guide/05-security-and-permissions.md)。MIRIX 运维和 DEBUG 召回日志见[部署排障](docs/deployment/mirix-local.md#正式实例排障)。
 
-收到新信息后，秘书沿用一次被动召回规划。明确无需历史时直接跳过 MIRIX 检索，仍需等待这次规划。涉及偏好、旧任务或历史指代时可召回，也可由秘书主动检索。
+## 开发与项目状态
 
-## 上下文压缩
+```sh
+sh scripts/test_background_workflow.sh tests
+```
 
-秘书和长期 Worker 使用最近一次完整响应的实际输入与输出用量。按 1M 窗口设计，600K 起在普通请求前尝试压缩，900K 起遇失败会结束当前回合或班次并报错。秘书在达到 400K 且连续空闲 30 分钟后也可整理上下文。整理期间来信照常入箱，完成后按原路径处理。
-
-压缩将较早的对话总结为历史摘要，并保留约 20K 的完整近期响应组。原始 JSONL 仍可完整查看，包含摘要的维护记录会由历史查看器和 Worker 公开现场略过。长期 Worker 续班沿同一会话继续。
-
-阈值依据上一次响应的用量，下一次请求可能因来信和工具输出变长。压缩需要中转服务提供可核对的终止输出。写入结果不确定时，秘书聊天室会暂停追加，重启时用磁盘记录恢复。详细约定见[决定 044](docs/decisions/044-上下文压缩与空闲Dream.md)。
-
-## TUI 与 Telegram 后台任务
-
-交互 TUI 和同进程的 Telegram 私聊使用同一个秘书。可以请秘书把长任务交给后台 Worker，再继续聊天。最多五班同时执行，其余排队。同一 Git 仓库的路径别名和 worktree 共享写入席位，前一班和所属受管 Shell 确认停写后才会放行下一班。
-
-- 追加要求或回答 Worker 的问题时可用自然语言。Worker 结束后，秘书收到内部结果并继续处理。明确要求续做时，同一个 Worker 沿用原任务资料和历史开启后续班次。
-- 两个入口都支持 `/tasks`、`/task <任务ID>` 和 `/task_stop <任务ID> <班次ID>`。停止命令只作用于指定班次，返回停止请求或停写核对结果。
-- Telegram 保留文字、图片、音频和原生引用。媒体准备期间直接命令仍可使用。回复发出前会先写入会话历史，Telegram 采用当前进程内的有限重试。遇到送达未知时，可以用只读历史查看原回复。
-
-## 新任务库与重启
-
-任务库默认用 `~/.palbot/tasks-v1.sqlite`。V1 重启会继续已登记的待办和媒体准备，并核对未结算班次及其受管作业。中断中的模型和工具请求不会自动重放。选定库的结构错误时启动会报错并保留该文件。
-
-从旧部署切换前，请按[后台任务指南](docs/guide/06-background-workflow.md#从旧库切换)停服、核实停写并备份旧账本。原会话可继续查看。旧任务和待办留在原账本内。
-
-## Skills
-
-将技能放在 `~/.palbot/skills/<name>/SKILL.md`，在文件开头的 YAML frontmatter 写入 `name` 和 `description`。PalBot 每轮刷新清单，按需读取对应的技能文件。
-
-首次启动会安装 `skill-creator`，已有目录会保留。要停用自动安装，在 `~/.palbot/config.toml` 中设置 `builtin_skills = false`。已安装的副本可手动删除。
-
-## 语音转写
-
-附加音频或用 `read_file` 读取音频后，PalBot 会先在本机转写，再把文字发给对话模型。首次启动会下载约 838 MB 的 Qwen3-ASR 模型，可按 Ctrl+C 跳过本次下载。
-
-在 `~/.palbot/config.toml` 中设置 `stt_provider = "none"` 可停用新的转写和模型下载。已有转写仍可从缓存读取。用 `stt_hotwords` 可替换默认热词表。
+完整回归使用临时 HOME、合成数据及服务替身。构建、定向回归和联机诊断见[测试与验收](docs/testing.md)。源码导航见[使用与技术指南](docs/guide/README.md)，开发进度见 [STATE.md](STATE.md)。当前为 V1 候选阶段，发布计划和项目许可待确认。

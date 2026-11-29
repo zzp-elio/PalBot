@@ -1,7 +1,7 @@
 ---
 id: task-136
 title: README与项目展示准备
-status: todo
+status: done
 depends_on: [task-135]
 created: 2026-11-29
 ---
@@ -28,8 +28,8 @@ README.md、必要现行指南与 docs/assets 下已脱敏展示材料、调研�
 
 ## 验收标准
 
-- [ ] 从陌生读者角度核查 quickstart、架构事实、链接、展示材料来源/脱敏；命令与现有实际入口一致；清楚标注可选能力、真实平台及限制；截图如有须真实合成实测。
-- [ ] 按卡定向检查、Ruff（如涉及代码）、任务一致性与 diff；最终 137 统一隔离全量。
+- [x] 从陌生读者角度核查 quickstart、架构事实、链接、展示材料来源/脱敏；命令与现有实际入口一致；清楚标注可选能力、真实平台及限制；截图如有须真实合成实测。
+- [x] 按卡定向检查、Ruff（如涉及代码）、任务一致性与 diff；最终 137 统一隔离全量。
 
 ## 不要做的事
 
@@ -38,3 +38,5 @@ README.md、必要现行指南与 docs/assets 下已脱敏展示材料、调研�
 ## 备注
 
 [决定052](../decisions/052-V1文档测试与发布准备.md)；[预审范围](../research/palbot-v1-release-preparation-scope.md)。
+
+README 重组为定位、快速启动、架构、运行和开发入口。合成演示从 test_v1_workflow 的临时 JSONL、SQLite 和初稿文件选摘，定向复跑 1 项通过。临时 HOME 验证了样例配置来源和实际帮助入口，保留截图待实际界面验收。OSS 对照：Pi d57c2d2191 README:13–28,72–98；nanobot 955b1edd99 README:214,454；OpenCode 893e8dc4 README:46,100；Open Duet 601282f77d README:134,163,184；DSH 8c32a9d README:3–9。定位和验证分开展示。核对现行导航时去除上一卡重复补入的 046–052 条目，保留原带解释的索引。
