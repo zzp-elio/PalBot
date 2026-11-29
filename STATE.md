@@ -224,7 +224,7 @@
 - [task-130](docs/tasks/task-130.md) | done | 任务账本与Worker执行目录整理
 - [task-131](docs/tasks/task-131.md) | done | Agent核心与工具目录整理
 - [task-132](docs/tasks/task-132.md) | done | 目录迁移全量验收与现行导航
-- [task-133](docs/tasks/task-133.md) | todo | 原工作区核查与安全同步准备
+- [task-133](docs/tasks/task-133.md) | done | 原工作区核查与安全同步准备
 - [task-134](docs/tasks/task-134.md) | todo | 现行文档与测试治理
 - [task-135](docs/tasks/task-135.md) | todo | 无凭据基础CI
 - [task-136](docs/tasks/task-136.md) | todo | README与项目展示准备
