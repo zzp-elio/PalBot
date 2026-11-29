@@ -14,13 +14,13 @@ import pytest
 from openai import OpenAI
 from telegram.error import BadRequest
 
-from palbot import tools
-from palbot.agent import agent_loop, run_tool
 from palbot.config import load_config
+from palbot.core.agent import agent_loop, run_tool
+from palbot.core.turn_control import TurnControl
 from palbot.media import tts
 from palbot.runtime import Runtime, TurnView
-from palbot.tool_context import ToolContext
-from palbot.turn_control import TurnControl
+from palbot.tooling import tools
+from palbot.tooling.tool_context import ToolContext
 from tests.test_runtime import reply, turn
 from tests.test_telegram import attach_fake_bot
 from tests.test_v1_worker import call

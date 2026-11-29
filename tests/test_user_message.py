@@ -12,13 +12,13 @@ import pytest
 from openai.types.responses import ResponseFunctionToolCall
 from textual.widgets import Input
 
-from palbot import tools
-from palbot.agent import run_tool
 from palbot.channels import cli
 from palbot.channels.tui import AssistantMessageCard, PalBotApp, ToolCallCard
 from palbot.context.session import load_history
+from palbot.core.agent import run_tool
+from palbot.core.turn_control import TurnControl
 from palbot.runtime import Runtime, TurnView
-from palbot.turn_control import TurnControl
+from palbot.tooling import tools
 from tests.test_runtime import reply, turn, until
 from tests.test_telegram import attach_fake_bot, owner_update
 

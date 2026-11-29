@@ -12,11 +12,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from palbot import output, tools
 from palbot import runtime as runtime_module
-from palbot.agent import run_tool
 from palbot.channels import cli, tui
 from palbot.config import Config
+from palbot.core.agent import run_tool
+from palbot.tooling import output, tools
 
 
 def test_ensure_tmp_dir_creates_private_directory_and_preserves_ignore(tmp_path):

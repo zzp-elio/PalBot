@@ -17,17 +17,17 @@ from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessa
 from textual.widgets import Input
 
 from palbot import runtime as runtime_module
-from palbot import tools
-from palbot.agent import agent_loop, run_tool
 from palbot.channels import cli
 from palbot.channels.tui import AssistantMessageCard, PalBotApp, SystemNoticeCard, UserMessageCard
 from palbot.config import Config
 from palbot.context.session import load_history, read_history_readonly
-from palbot.sandbox import is_seatbelt_available
+from palbot.core.agent import agent_loop, run_tool
+from palbot.core.turn_control import TurnControl
 from palbot.tasks.jobs import ShellJobs, TaskNotification
 from palbot.tasks.task_messages import AgentInbox
 from palbot.tasks.task_store import V1TaskStore
-from palbot.turn_control import TurnControl
+from palbot.tooling import tools
+from palbot.tooling.sandbox import is_seatbelt_available
 
 
 @pytest.fixture

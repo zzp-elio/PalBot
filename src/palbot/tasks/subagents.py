@@ -9,14 +9,14 @@ from uuid import uuid4
 
 from openai import OpenAI
 
-from palbot.agent import agent_loop
+from palbot.core.agent import agent_loop
+from palbot.core.turn_control import TurnControl, TurnInterrupted
 from palbot.logs import actor_context, current_turn, event
 from palbot.tasks.jobs import SharedShellJobs, ShellJobs, TaskInbox
 from palbot.tasks.task_messages import record_subagent_result
 from palbot.tasks.task_store import V1TaskStore
-from palbot.tool_context import JobOwner, ToolContext
-from palbot.tools import WebFetch, WebSearch, redact_shell_output
-from palbot.turn_control import TurnControl, TurnInterrupted
+from palbot.tooling.tool_context import JobOwner, ToolContext
+from palbot.tooling.tools import WebFetch, WebSearch, redact_shell_output
 
 logger = logging.getLogger(__name__)
 SUBAGENT_LIMIT = 3

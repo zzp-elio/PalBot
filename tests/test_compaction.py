@@ -16,7 +16,7 @@ from palbot.context.session import (
     append_response_boundary,
     load_session,
 )
-from palbot.turn_control import TurnControl, TurnInterrupted
+from palbot.core.turn_control import TurnControl, TurnInterrupted
 
 
 def assistant(text):

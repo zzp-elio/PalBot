@@ -7,9 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from palbot import agent
 from palbot.context.compaction import projected_input
 from palbot.context.session import CompactionCheckpoint, SessionMetadata
+from palbot.core import agent
+from palbot.core.turn_control import TurnControl, TurnInterrupted
 from palbot.memory import client as memory
 from palbot.memory.client import (
     RECALL_PLAN_TOOL,
@@ -20,8 +21,7 @@ from palbot.memory.client import (
 from palbot.runtime import Runtime, TurnView
 from palbot.tasks.task_messages import AgentInbox, record_cron_due
 from palbot.tasks.task_store import V1TaskStore
-from palbot.tools import SEARCH_MEMORY_TOOL
-from palbot.turn_control import TurnControl, TurnInterrupted
+from palbot.tooling.tools import SEARCH_MEMORY_TOOL
 from tests.test_agent import FakeClient
 from tests.test_v1_runtime import answer, job_result, running, tool_round
 

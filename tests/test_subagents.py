@@ -9,11 +9,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from palbot import tools
 from palbot.runtime import Runtime
 from palbot.tasks.task_messages import AgentInbox, record_subagent_result
 from palbot.tasks.task_store import WORKER_LIMIT, V1TaskStore
-from palbot.tool_context import JobOwner
+from palbot.tooling import tools
+from palbot.tooling.tool_context import JobOwner
 from tests.test_runtime import reply, turn
 from tests.test_v1_worker import call, delegate, run_status, runtime_for, wait_for
 

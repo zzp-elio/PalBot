@@ -19,7 +19,7 @@ from palbot.tasks.task_messages import AgentInbox
 from palbot.tasks.task_store import V1TaskStore
 from palbot.tasks.worker_main import Worker
 from palbot.tasks.worker_protocol import VERSION
-from palbot.tool_context import ToolContext
+from palbot.tooling.tool_context import ToolContext
 from tests.test_agent import item_done_event
 from tests.test_compaction import terminal
 from tests.test_compaction_runtime import Client, seed

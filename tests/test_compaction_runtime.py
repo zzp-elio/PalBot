@@ -7,8 +7,6 @@ import httpx2
 import openai
 import pytest
 
-from palbot import agent
-from palbot.agent import StreamFailedError, agent_loop
 from palbot.context.compaction import CompactionError, Compactor
 from palbot.context.session import (
     SessionFormatError,
@@ -17,6 +15,8 @@ from palbot.context.session import (
     append_response_boundary,
     load_session,
 )
+from palbot.core import agent
+from palbot.core.agent import StreamFailedError, agent_loop
 from palbot.media.stt import Transcriber
 from palbot.memory.client import MemoryServiceError
 from palbot.runtime import Runtime, TurnView

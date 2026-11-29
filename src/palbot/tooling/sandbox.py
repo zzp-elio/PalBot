@@ -8,7 +8,7 @@ import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-from palbot.output import TMP_DIR
+from palbot.tooling.output import TMP_DIR
 
 _SYSTEM_READ_SUBPATHS = (
     "/usr",

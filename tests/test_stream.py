@@ -8,7 +8,7 @@ from openai.types.responses import (
     ResponseReasoningItem,
 )
 
-from palbot.stream import TurnAssembler
+from palbot.core.stream import TurnAssembler
 
 
 def delta_event(delta: str):

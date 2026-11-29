@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 from uuid import uuid4
 
-from palbot.sandbox import is_seatbelt_available
+from palbot.tooling.sandbox import is_seatbelt_available
 
 if TYPE_CHECKING:
     from palbot.config import Config
@@ -313,7 +313,7 @@ class ToolResult:
 
 
 def _secret_values(dotenv_data: Mapping[str, str | None]) -> dict[str, str]:
-    from palbot.tools import SENSITIVE_ENV_KEYS
+    from palbot.tooling.tools import SENSITIVE_ENV_KEYS
 
     values: dict[str, str] = {}
     for name, value in sorted(os.environ.items()):
@@ -568,7 +568,7 @@ def model_request(
     logger: logging.Logger, purpose: str, model: str, input_items: int, **fields: Any,
 ) -> Iterator[ModelRequestLog]:
     """围绕应用发起的一次 SDK 调用，保留其真实终态。"""
-    from palbot.turn_control import TurnInterrupted
+    from palbot.core.turn_control import TurnInterrupted
 
     request = ModelRequestLog(uuid4().hex[:12])
     common = dict(fields, request_id=request.request_id, purpose=purpose,

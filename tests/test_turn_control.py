@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from palbot.turn_control import TurnControl, TurnInterrupted
+from palbot.core.turn_control import TurnControl, TurnInterrupted
 
 
 def test_cancel_before_stream_is_bound_closes_it():

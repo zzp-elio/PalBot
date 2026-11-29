@@ -3,9 +3,9 @@ from types import SimpleNamespace
 
 from openai.types.responses import ResponseFunctionToolCall
 
-from palbot.agent import agent_loop, run_tool
-from palbot.tool_context import ToolContext
-from palbot.tools import TOOLS, V1_TASK_TOOL_NAMES
+from palbot.core.agent import agent_loop, run_tool
+from palbot.tooling.tool_context import ToolContext
+from palbot.tooling.tools import TOOLS, V1_TASK_TOOL_NAMES
 from tests.test_runtime import reply, turn
 
 
@@ -65,7 +65,7 @@ def test_worker_model_tools_and_execution_use_same_role_boundary(tmp_path, shell
 def test_web_tools_respect_worker_policy_without_using_secretary_approval(
     tmp_path, shell_jobs, monkeypatch,
 ):
-    from palbot import tools
+    from palbot.tooling import tools
 
     monkeypatch.setattr(tools, "_PERMISSION_MODE", "default")
     asked = []

@@ -15,13 +15,13 @@ from openai.types.responses import ResponseFunctionToolCall
 from PIL import Image
 from telegram import Update
 
-from palbot import tools
 from palbot.channels import telegram_media
 from palbot.channels.telegram import TelegramConfig, TelegramEntrance
 from palbot.channels.tui import PalBotApp, UserMessageCard
 from palbot.context.session import load_history
 from palbot.media import store as media
 from palbot.runtime import Runtime
+from palbot.tooling import tools
 from tests.test_runtime import reply, turn, until
 from tests.test_telegram import (
     _FAKE_TOKEN,

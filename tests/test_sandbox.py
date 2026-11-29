@@ -2,7 +2,12 @@ import shlex
 
 import pytest
 
-from palbot.sandbox import _normalize_paths, _sbpl_quote, generate_seatbelt_profile, wrap_seatbelt
+from palbot.tooling.sandbox import (
+    _normalize_paths,
+    _sbpl_quote,
+    generate_seatbelt_profile,
+    wrap_seatbelt,
+)
 
 
 def test_profile_orders_workspace_private_media_and_sensitive_rules(tmp_path):
@@ -81,7 +86,7 @@ def test_paths_with_quotes_and_backslashes_are_escaped(tmp_path):
 def test_outside_cwd_falls_back_to_workspace(tmp_path, monkeypatch):
     workspace = tmp_path / "work space"
     workspace.mkdir()
-    monkeypatch.setattr("palbot.sandbox.is_seatbelt_available", lambda: True)
+    monkeypatch.setattr("palbot.tooling.sandbox.is_seatbelt_available", lambda: True)
     args = wrap_seatbelt("echo ok", workspace, cwd=tmp_path / "outside")
     assert args[-1] == f"cd {shlex.quote(str(workspace.resolve()))} || exit\necho ok"
 

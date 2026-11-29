@@ -5,11 +5,11 @@ import shlex
 import time
 from pathlib import Path
 
-from palbot import tools
 from palbot.tasks.jobs import JobUnavailable, SharedShellJobs
 from palbot.tasks.task_messages import AgentInbox
 from palbot.tasks.worker_shell import group_alive
-from palbot.tool_context import JobOwner
+from palbot.tooling import tools
+from palbot.tooling.tool_context import JobOwner
 from tests.test_v1_worker import delegate, run_status, runtime_for, wait_for
 
 

@@ -14,7 +14,7 @@ from typing import BinaryIO
 from uuid import uuid4
 
 from palbot.logs import event, format_tool_args, redact_log_text
-from palbot.output import read_regular
+from palbot.tooling.output import read_regular
 
 logger = logging.getLogger(__name__)
 

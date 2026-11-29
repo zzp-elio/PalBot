@@ -35,9 +35,9 @@ from palbot.channels.tui import (
     UserMessageCard,
 )
 from palbot.context.session import load_history
+from palbot.core.turn_control import TurnControl
 from palbot.input import QueuedInput
-from palbot.tools import TOOL_HANDLERS
-from palbot.turn_control import TurnControl
+from palbot.tooling.tools import TOOL_HANDLERS
 
 
 @pytest.mark.parametrize("prefix", ["", "/image "])
@@ -74,7 +74,7 @@ def test_tui_header_renders_model_and_session_path_literally(tmp_path):
 
 
 def test_tui_renders_external_card_text_literally(tmp_path, monkeypatch):
-    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
+    monkeypatch.setattr("palbot.tooling.tools._SANDBOX_TERMINAL", False)
     payload = (
         "['https://example.invalid?query=MemoryQA&rows=10',"
         "'https://example.invalid?search=MemoryQA&per-page=10']"
@@ -124,7 +124,7 @@ def test_tui_shows_dotenv_names_but_not_values(tmp_path, monkeypatch):
 
 
 def test_tui_passes_sandbox_paths_and_session_to_real_shell(tmp_path, monkeypatch):
-    from palbot.sandbox import is_seatbelt_available
+    from palbot.tooling.sandbox import is_seatbelt_available
 
     if not is_seatbelt_available():
         pytest.skip("需要 macOS 的 sandbox-exec")
@@ -136,9 +136,9 @@ def test_tui_passes_sandbox_paths_and_session_to_real_shell(tmp_path, monkeypatc
     (readonly / "data.txt").write_text("FAKE_TOOL_DATA")
     session = workspace / "private-session" / "main.jsonl"
     session.parent.mkdir()
-    monkeypatch.setattr("palbot.tools._WORKSPACE", workspace)
-    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
-    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", True)
+    monkeypatch.setattr("palbot.tooling.tools._WORKSPACE", workspace)
+    monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "turbo")
+    monkeypatch.setattr("palbot.tooling.tools._SANDBOX_TERMINAL", True)
 
     command = f"cat {shlex.quote(str(readonly / 'data.txt'))}; cat {shlex.quote(str(session))}"
     call = ResponseFunctionToolCall(
@@ -756,7 +756,7 @@ def test_tui_restores_refusal_from_saved_session(tmp_path):
 
 
 def test_tui_displays_escaped_stream_failure_details(tmp_path, monkeypatch):
-    from palbot.agent import StreamFailedError
+    from palbot.core.agent import StreamFailedError
 
     def fail_turn(*args, **kwargs):
         raise StreamFailedError("failed", "rate_limit_exceeded", "[red]请求太频繁[/red]")
@@ -784,7 +784,7 @@ def test_tui_restores_interrupted_refusal_after_restart(tmp_path):
     from types import SimpleNamespace
 
     from palbot.context.session import append_items, load_history
-    from palbot.stream import TurnAssembler
+    from palbot.core.stream import TurnAssembler
 
     async def _run():
         assembler = TurnAssembler(on_delta=lambda delta: None, on_text=lambda text, phase: None)

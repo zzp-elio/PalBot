@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -16,6 +17,8 @@ import openai
 from palbot.config import available_dotenv_names
 from palbot.context.compaction import SUMMARY_INSTRUCTION, Compactor, projected_input
 from palbot.context.wire import build_input, make_stale_marker
+from palbot.core.stream import TurnAssembler
+from palbot.core.turn_control import TurnControl, TurnInterrupted
 from palbot.crons import CronScheduler
 from palbot.input import QueuedInput, merge_queued_inputs
 from palbot.logs import (
@@ -35,15 +38,14 @@ from palbot.media.store import MediaStore, create_multimodal_message
 from palbot.media.stt import Transcriber
 from palbot.media.tts import TEXT_TO_SPEECH, VoiceDelivery
 from palbot.memory.client import MemoryClient, MemoryServiceError, PassiveRecall
-from palbot.output import TMP_DIR, deliver_tool_output, result_retention_days
-from palbot.skills import default_skills_dir, format_skills_catalog, load_skills
-from palbot.stream import TurnAssembler
 from palbot.tasks.coordinator import V1TaskCoordinator
 from palbot.tasks.jobs import ShellJobs, TaskNotification
 from palbot.tasks.task_messages import merge_inbox_user_items
 from palbot.tasks.task_store import StopTarget
-from palbot.tool_context import WORKER_FILE_TOOLS, ToolContext, WorkerToolHooks
-from palbot.tools import (
+from palbot.tooling.output import TMP_DIR, deliver_tool_output, result_retention_days
+from palbot.tooling.skills import default_skills_dir, format_skills_catalog, load_skills
+from palbot.tooling.tool_context import WORKER_FILE_TOOLS, ToolContext, WorkerToolHooks
+from palbot.tooling.tools import (
     CRON_TOOL_NAMES,
     CRON_TOOLS,
     JOB_TOOLS,
@@ -77,7 +79,6 @@ from palbot.tools import (
     remember_memory,
     spawn_subagent,
 )
-from palbot.turn_control import TurnControl, TurnInterrupted
 
 logger = logging.getLogger(__name__)
 
@@ -895,8 +896,8 @@ def agent_loop(
         remember = None
     if memory is not None:
         available_tools = [*available_tools, SEARCH_MEMORY_TOOL]
-        instructions += "\n\n" + Path(__file__).with_name("prompts").joinpath(
-            "secretary_memory.md",
+        instructions += "\n\n" + files("palbot").joinpath(
+            "prompts", "secretary_memory.md",
         ).read_text(encoding="utf-8").strip()
         if remember is not None:
             available_tools = [*available_tools, REMEMBER_TOOL]

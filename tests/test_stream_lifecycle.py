@@ -22,10 +22,10 @@ from openai.types.responses import (
     ResponseReasoningItem,
 )
 
-import palbot.agent as agent_module
-from palbot.agent import StreamFailedError, StreamIncompleteError, agent_loop
+import palbot.core.agent as agent_module
 from palbot.context.wire import build_input, make_stale_marker
-from palbot.stream import TurnAssembler
+from palbot.core.agent import StreamFailedError, StreamIncompleteError, agent_loop
+from palbot.core.stream import TurnAssembler
 
 
 class FakeStreamClient:

@@ -218,7 +218,7 @@
 - [task-128](docs/tasks/task-128.md) | done | 目录边界复核与迁移清单
 - [task-129](docs/tasks/task-129.md) | done | 渠道与上下文记忆媒体目录整理
 - [task-130](docs/tasks/task-130.md) | done | 任务账本与Worker执行目录整理
-- [task-131](docs/tasks/task-131.md) | todo | Agent核心与工具目录整理
+- [task-131](docs/tasks/task-131.md) | done | Agent核心与工具目录整理
 - [task-132](docs/tasks/task-132.md) | todo | 目录迁移全量验收与现行导航
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 

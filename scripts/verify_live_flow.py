@@ -9,9 +9,9 @@ import sys
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from palbot.agent import agent_loop
 from palbot.config import load_config
 from palbot.context.wire import build_input
+from palbot.core.agent import agent_loop
 
 
 def main() -> None:

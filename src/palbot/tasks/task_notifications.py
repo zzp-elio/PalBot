@@ -13,8 +13,8 @@ from palbot.tasks.jobs import SharedShellJobs
 from palbot.tasks.subagents import Subagents
 from palbot.tasks.task_store import WORKER_LIMIT, StopTarget, TaskStoreError
 from palbot.tasks.worker_runtime import V1WorkerSupervisor, prune_worker_logs
-from palbot.tool_context import worker_environment
-from palbot.tools import WebFetch, WebSearch
+from palbot.tooling.tool_context import worker_environment
+from palbot.tooling.tools import WebFetch, WebSearch
 
 logger = logging.getLogger(__name__)
 QUEUE_REASONS = {

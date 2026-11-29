@@ -7,7 +7,7 @@ from PIL import Image
 from palbot.context.session import append_items, load_history
 from palbot.context.wire import to_wire
 from palbot.media.store import MediaStore
-from palbot.tools import (
+from palbot.tooling.tools import (
     ToolPermissionError,
     read_file,
     set_workspace,
@@ -36,9 +36,9 @@ def test_read_file_image_and_cas_blob_copy(tmp_path: Path):
     store = MediaStore(base_dir=media_dir)
 
     # 猴子补丁让 tools 内使用隔离的 store
-    import palbot.tools
+    import palbot.tooling.tools
 
-    orig_read_file = palbot.tools.read_file
+    orig_read_file = palbot.tooling.tools.read_file
 
     def wrapped_read(path: str):
         # 临时在 tools.py 内部注入该 media store
@@ -140,10 +140,10 @@ def test_read_file_audio_and_cas_blob_copy(tmp_path: Path):
 
     from unittest.mock import patch
 
-    import palbot.tools
+    import palbot.tooling.tools
 
     with patch("palbot.media.store.MediaStore", return_value=store):
-        res = palbot.tools.read_file("sound.wav")
+        res = palbot.tooling.tools.read_file("sound.wav")
 
     assert isinstance(res, list)
     assert len(res) == 2

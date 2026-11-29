@@ -10,10 +10,10 @@ import pytest
 from openai.types.responses import ResponseFunctionToolCall
 
 from palbot import runtime as runtime_module
-from palbot import tools
-from palbot.agent import SYSTEM_PROMPT, agent_loop, build_system_prompt
 from palbot.channels import cli, tui
-from palbot.skills import (
+from palbot.core.agent import SYSTEM_PROMPT, agent_loop, build_system_prompt
+from palbot.tooling import tools
+from palbot.tooling.skills import (
     MAX_CATALOG_CHARS,
     Skill,
     default_skills_dir,

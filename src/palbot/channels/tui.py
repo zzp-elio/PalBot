@@ -41,6 +41,8 @@ from textual.widgets import Button, Input, Label, Static
 
 from palbot.config import available_dotenv_names, load_history_path
 from palbot.context.session import read_history_readonly
+from palbot.core.stream import REFUSAL_PREFIX
+from palbot.core.turn_control import TurnControl
 from palbot.logs import event as log_event
 from palbot.logs import redact_log_text
 from palbot.media.store import (
@@ -49,9 +51,8 @@ from palbot.media.store import (
 )
 from palbot.media.stt import Transcriber
 from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView, open_runtime
-from palbot.stream import REFUSAL_PREFIX
 from palbot.tasks.jobs import TaskNotification
-from palbot.tools import (
+from palbot.tooling.tools import (
     MESSAGE_DELIVERED,
     SEND_USER_MESSAGE,
     ApprovalDecision,
@@ -62,7 +63,6 @@ from palbot.tools import (
     redact_shell_output,
     wait_for_message_delivery,
 )
-from palbot.turn_control import TurnControl
 
 logger = logging.getLogger(__name__)
 

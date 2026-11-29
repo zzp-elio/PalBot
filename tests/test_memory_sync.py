@@ -11,7 +11,6 @@ import pytest
 from openai.types.responses import ResponseFunctionToolCall
 from PIL import Image
 
-from palbot.agent import agent_loop, run_tool
 from palbot.context import compaction
 from palbot.context.session import (
     append_compaction,
@@ -19,6 +18,7 @@ from palbot.context.session import (
     append_response_boundary,
     load_session,
 )
+from palbot.core.agent import agent_loop, run_tool
 from palbot.media.store import MediaStore
 from palbot.media.stt import Transcriber
 from palbot.memory import memory_sync
@@ -27,8 +27,8 @@ from palbot.memory.memory_sync import MemorySync
 from palbot.runtime import Runtime, TurnView
 from palbot.tasks.task_messages import AgentInbox
 from palbot.tasks.task_store import V1TaskStore
-from palbot.tool_context import ToolContext
-from palbot.tools import REMEMBER
+from palbot.tooling.tool_context import ToolContext
+from palbot.tooling.tools import REMEMBER
 from tests.test_agent import FakeClient, completed_event, item_done_event
 from tests.test_compaction_runtime import seed
 from tests.test_v1_runtime import answer

@@ -2,9 +2,9 @@ from dataclasses import replace
 
 import pytest
 
-from palbot import tools
-from palbot.agent import run_tool
-from palbot.tool_context import worker_environment
+from palbot.core.agent import run_tool
+from palbot.tooling import tools
+from palbot.tooling.tool_context import worker_environment
 from tests.test_worker_tools import call, worker_for
 
 

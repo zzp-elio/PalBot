@@ -17,6 +17,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 
 from palbot.config import MemoryConfig
+from palbot.core.turn_control import TurnControl, TurnInterrupted
 from palbot.logs import (
     actor_context,
     current_turn,
@@ -25,7 +26,6 @@ from palbot.logs import (
     model_request,
     turn_context,
 )
-from palbot.turn_control import TurnControl, TurnInterrupted
 
 logger = logging.getLogger(__name__)
 

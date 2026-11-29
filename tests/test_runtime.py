@@ -11,15 +11,15 @@ from types import SimpleNamespace
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
 from textual.widgets import Input
 
-from palbot import tools
-from palbot.agent import SYSTEM_PROMPT
 from palbot.channels.tui import AssistantMessageCard, PalBotApp, UserMessageCard
 from palbot.context.session import load_history
 from palbot.context.wire import format_recorded_time
+from palbot.core.agent import SYSTEM_PROMPT
 from palbot.media.stt import Transcriber
 from palbot.runtime import Runtime, TurnView, instance_lock
-from palbot.security import SessionApprovals
 from palbot.tasks.jobs import TaskNotification
+from palbot.tooling import tools
+from palbot.tooling.security import SessionApprovals
 
 
 def reply(text, *, phase=None):

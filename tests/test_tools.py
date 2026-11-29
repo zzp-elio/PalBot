@@ -10,11 +10,12 @@ from pathlib import Path
 
 import pytest
 
-from palbot.agent import run_tool
-from palbot.skills import default_skills_dir
+from palbot.core.agent import run_tool
+from palbot.core.turn_control import TurnControl, TurnInterrupted
 from palbot.tasks.coordinator import V1TaskCoordinator
 from palbot.tasks.task_store import V1TaskStore
-from palbot.tools import (
+from palbot.tooling.skills import default_skills_dir
+from palbot.tooling.tools import (
     ApprovalRequest,
     ToolPermissionError,
     check_command_safety,
@@ -34,7 +35,6 @@ from palbot.tools import (
     truncate,
     write_file,
 )
-from palbot.turn_control import TurnControl, TurnInterrupted
 from tests.test_worker_tools import call
 
 
@@ -52,25 +52,27 @@ def test_skills_are_readonly_in_sandbox_and_keep_manual_approval(tmp_path, monke
     reference.write_text("参考资料")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    monkeypatch.setattr("palbot.tools._WORKSPACE", workspace)
-    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", True)
-    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "default")
-    monkeypatch.setattr("palbot.tools._APPROVAL_HANDLER", lambda _: "once")
+    monkeypatch.setattr("palbot.tooling.tools._WORKSPACE", workspace)
+    monkeypatch.setattr("palbot.tooling.tools._SANDBOX_TERMINAL", True)
+    monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "default")
+    monkeypatch.setattr("palbot.tooling.tools._APPROVAL_HANDLER", lambda _: "once")
     assert read_file(str(skill)) == "技能正文"
     assert read_file(str(reference)) == "参考资料"
     for path in (workspace, Path.home()):
-        monkeypatch.setattr("palbot.tools._WORKSPACE", path)
+        monkeypatch.setattr("palbot.tooling.tools._WORKSPACE", path)
         with pytest.raises(ToolPermissionError, match="技能目录只读"):
             write_file(str(skill), "改写")
         with pytest.raises(ToolPermissionError, match="技能目录只读"):
             edit_file(str(skill), "技能", "改写")
-    monkeypatch.setattr("palbot.tools._WORKSPACE", workspace)
+    monkeypatch.setattr("palbot.tooling.tools._WORKSPACE", workspace)
     with pytest.raises(ToolPermissionError, match="工作区外部"):
         read_file(str(default_skills_dir().parent / "main.jsonl"))
 
-    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "manual")
+    monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "manual")
     seen = []
-    monkeypatch.setattr("palbot.tools._APPROVAL_HANDLER", lambda req: seen.append(req) or "once")
+    monkeypatch.setattr(
+        "palbot.tooling.tools._APPROVAL_HANDLER", lambda req: seen.append(req) or "once",
+    )
     assert read_file(str(skill)) == "技能正文"
     assert len(seen) == 1 and seen[0].resource == str(skill.resolve())
 
@@ -309,7 +311,7 @@ def test_shell_dangerous_commands_intercepted(tmp_path, shell_jobs):
 
 def test_shell_keeps_environment_but_hides_known_credentials(tmp_path, monkeypatch, shell_jobs):
     set_workspace(tmp_path)
-    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
+    monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "turbo")
     monkeypatch.setenv("PALBOT_API_KEY", "super_secret_palbot_key")
     monkeypatch.setenv("OPENAI_API_KEY", "super_secret_openai_key")
     monkeypatch.setenv("CUSTOM_API_KEY", "super_secret_custom_key")
@@ -334,7 +336,7 @@ def test_shell_keeps_environment_but_hides_known_credentials(tmp_path, monkeypat
 
 def test_shell_redacts_dotenv_values_in_stdout_and_stderr(tmp_path, monkeypatch, shell_jobs):
     set_workspace(tmp_path)
-    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
+    monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "turbo")
     monkeypatch.setenv("PALBOT_DEMO", "outer-secret-123")
     monkeypatch.setenv("PALBOT_TINY", "1")
     monkeypatch.setenv("PALBOT_EMPTY", "")
@@ -358,7 +360,7 @@ def test_shell_redacts_dotenv_values_in_stdout_and_stderr(tmp_path, monkeypatch,
 
 def test_shell_redacts_overlapping_values_longest_first(tmp_path, monkeypatch, shell_jobs):
     set_workspace(tmp_path)
-    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
+    monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "turbo")
     monkeypatch.setenv("DEMO_SHORT", "prefix-secret")
     monkeypatch.setenv("DEMO_LONG", "prefix-secret-remaining")
     output = run_shell(
@@ -373,7 +375,7 @@ def test_shell_redacts_overlapping_values_longest_first(tmp_path, monkeypatch, s
 
 def test_shell_redaction_does_not_change_external_terminal(tmp_path, monkeypatch, shell_jobs):
     set_workspace(tmp_path)
-    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
+    monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "turbo")
     monkeypatch.setenv("PALBOT_DEMO", "fake-token-123456")
     output = run_shell(
         'echo "$PALBOT_DEMO"', dotenv_data={"PALBOT_DEMO": "fake-token-123456"}, jobs=shell_jobs,
@@ -617,9 +619,9 @@ def test_secretary_task_material_scope_preserves_approval_and_private_boundaries
 ):
     work = tmp_path / "secretary"
     work.mkdir()
-    monkeypatch.setattr("palbot.tools._WORKSPACE", work)
-    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
-    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "default")
+    monkeypatch.setattr("palbot.tooling.tools._WORKSPACE", work)
+    monkeypatch.setattr("palbot.tooling.tools._SANDBOX_TERMINAL", False)
+    monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "default")
     private = Path.home() / ".palbot"
     history = tmp_path / "private-state" / "custom-history.jsonl"
     history.parent.mkdir()
@@ -630,7 +632,7 @@ def test_secretary_task_material_scope_preserves_approval_and_private_boundaries
         requests.append(request)
         return "reject"
 
-    monkeypatch.setattr("palbot.tools._APPROVAL_HANDLER", reject)
+    monkeypatch.setattr("palbot.tooling.tools._APPROVAL_HANDLER", reject)
     store = V1TaskStore(tmp_path / "custom.sqlite", private / "tasks")
     try:
         tasks = V1TaskCoordinator(store, protected_paths=(history,))
@@ -688,17 +690,17 @@ def test_secretary_task_material_scope_preserves_approval_and_private_boundaries
         )
         assert len(requests) == 3 and history.read_text() == "独立会话"
 
-        monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "manual")
+        monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "manual")
         assert "用户拒绝" in invoke("edit_file", path=str(note), old_text="新", new_text="绕过")
         assert "用户拒绝" in invoke("run_shell", command=f"cat {shlex.quote(str(note))}")
         assert len(requests) == 5
 
-        monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "default")
-        monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", True)
+        monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "default")
+        monkeypatch.setattr("palbot.tooling.tools._SANDBOX_TERMINAL", True)
         assert "沙箱拦截" in invoke("read_file", path=str(note))
         assert "沙箱拦截" in invoke("write_file", path=str(note), content="绕过")
         assert "新材料" not in invoke("run_shell", command=f"cat {shlex.quote(str(note))}")
-        monkeypatch.setattr("palbot.tools.is_seatbelt_available", lambda: False)
+        monkeypatch.setattr("palbot.tooling.tools.is_seatbelt_available", lambda: False)
         assert "Seatbelt 不可用" in invoke("run_shell", command="pwd")
         assert note.read_text() == "新材料"
     finally:
@@ -711,10 +713,10 @@ def test_secretary_worker_history_path_grants_only_the_public_read_view(
     history_root = tmp_path / "sessions"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    monkeypatch.setattr("palbot.tools._WORKSPACE", workspace)
-    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "default")
-    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
-    monkeypatch.setattr("palbot.tools._APPROVAL_HANDLER", lambda _: "reject")
+    monkeypatch.setattr("palbot.tooling.tools._WORKSPACE", workspace)
+    monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "default")
+    monkeypatch.setattr("palbot.tooling.tools._SANDBOX_TERMINAL", False)
+    monkeypatch.setattr("palbot.tooling.tools._APPROVAL_HANDLER", lambda _: "reject")
     store = V1TaskStore(tmp_path / "v1.sqlite", tmp_path / "task-files")
     try:
         tasks = V1TaskCoordinator(store, history_root=history_root)
@@ -763,12 +765,12 @@ def test_secretary_worker_history_path_grants_only_the_public_read_view(
         assert "权限拒绝" in invoke("send_user_file", path=str(path))
         assert not deliveries and path.read_bytes() == body
 
-        monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "manual")
+        monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "manual")
         assert "用户拒绝" in invoke("read_file", path=str(path))
-        monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "default")
-        monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", True)
+        monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "default")
+        monkeypatch.setattr("palbot.tooling.tools._SANDBOX_TERMINAL", True)
         assert "沙箱拦截" in invoke("read_file", path=str(path))
-        monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
+        monkeypatch.setattr("palbot.tooling.tools._SANDBOX_TERMINAL", False)
 
         path.unlink()
         path.symlink_to(other)

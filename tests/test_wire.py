@@ -6,10 +6,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from palbot.agent import build_system_prompt
 from palbot.context import session
 from palbot.context.compaction import projected_input
 from palbot.context.wire import build_input, format_recorded_time, make_stale_marker, to_wire
+from palbot.core.agent import build_system_prompt
 from palbot.media import store as media
 
 RECORDED_AT = "2026-11-15T10:31:59.123456+08:00"

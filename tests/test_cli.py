@@ -8,7 +8,7 @@ from palbot.channels import cli
 from palbot.channels.cli import cli_approval_handler, flush_pending_tty_input, suppress_echo
 from palbot.config import Config
 from palbot.input import drain_queue_steer, drain_queued_inputs
-from palbot.tools import ApprovalRequest
+from palbot.tooling.tools import ApprovalRequest
 
 
 def test_drain_queue_steer_filters_empty_and_stops_at_exit():

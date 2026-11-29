@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from palbot.security import ToolPolicyEvaluator, is_sensitive_path
+from palbot.tooling.security import ToolPolicyEvaluator, is_sensitive_path
 
 WORKER_FILE_TOOLS = frozenset(("read_file", "write_file", "edit_file"))
 _SYSTEM_ENV = frozenset((

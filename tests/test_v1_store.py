@@ -7,13 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from palbot.agent import run_tool
+from palbot.core.agent import run_tool
 from palbot.tasks import task_store
 from palbot.tasks.coordinator import V1TaskCoordinator
 from palbot.tasks.task_messages import AgentInbox, record_cron_due, record_subagent_result
 from palbot.tasks.task_schema import V1_SCHEMA, V1_SCHEMA_V10, V1_SCHEMA_V11, V1_SCHEMA_V12
 from palbot.tasks.task_store import TaskStoreError, V1TaskStore
-from palbot.tool_context import JobOwner
+from palbot.tooling.tool_context import JobOwner
 from tests.test_task_scheduler import git
 
 
@@ -520,7 +520,7 @@ def test_existing_directory_preserves_files_without_initializing(
         path = external / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(body)
-    monkeypatch.setattr("palbot.tools._WORKSPACE", tmp_path)
+    monkeypatch.setattr("palbot.tooling.tools._WORKSPACE", tmp_path)
     tasks = V1TaskCoordinator(store)
     arguments = dict(title="检查", description="工作范围", message="开工要求", repo_path="existing")
     record = json.loads(invoke(tasks, "delegate_task", **arguments))

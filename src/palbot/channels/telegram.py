@@ -48,13 +48,14 @@ from palbot.channels.telegram_media import (
     download_attachments,
     media_descriptor,
 )
+from palbot.core.turn_control import TurnControl, TurnInterrupted
 from palbot.logs import actor_context, actor_value, current_turn, event, turn_context
 from palbot.media.store import create_multimodal_message
-from palbot.output import read_regular
 from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView
 from palbot.tasks.task_messages import user_payload
 from palbot.tasks.task_store import TaskStoreError
-from palbot.tools import (
+from palbot.tooling.output import read_regular
+from palbot.tooling.tools import (
     ApprovalDecision,
     ApprovalRequest,
     FileDeliveryError,
@@ -63,7 +64,6 @@ from palbot.tools import (
     redact_shell_output,
     wait_for_message_delivery,
 )
-from palbot.turn_control import TurnControl, TurnInterrupted
 
 logger = logging.getLogger(__name__)
 

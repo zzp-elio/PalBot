@@ -8,8 +8,9 @@ import pytest
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
 from PIL import Image
 
-from palbot import agent, runtime
+from palbot import runtime
 from palbot.context.session import append_items, load_history
+from palbot.core import agent
 from palbot.memory.client import MemorySearchResult
 from palbot.runtime import Runtime, TurnView
 from palbot.tasks.task_messages import AgentInbox, record_job_result

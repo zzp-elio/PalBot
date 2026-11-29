@@ -14,8 +14,8 @@ import subprocess
 
 import pytest
 
-from palbot.sandbox import generate_seatbelt_profile, is_seatbelt_available, wrap_seatbelt
-from palbot.security import (
+from palbot.tooling.sandbox import generate_seatbelt_profile, is_seatbelt_available, wrap_seatbelt
+from palbot.tooling.security import (
     PermissionEffect,
     SessionApprovals,
     ToolPolicyEvaluator,
@@ -23,7 +23,7 @@ from palbot.security import (
     pattern_to_regex,
     split_shell_segments,
 )
-from palbot.tools import (
+from palbot.tooling.tools import (
     ToolPermissionError,
     read_file,
     run_shell,
@@ -303,20 +303,20 @@ def test_static_rules_are_not_recompiled_per_evaluation(monkeypatch):
     def unexpected_compile(*args, **kwargs):
         raise AssertionError("静态规则不应重复编译")
 
-    monkeypatch.setattr("palbot.security.pattern_to_regex", unexpected_compile)
+    monkeypatch.setattr("palbot.tooling.security.pattern_to_regex", unexpected_compile)
     evaluator = ToolPolicyEvaluator(mode="default")
     for _ in range(100):
         assert evaluator.evaluate("run_shell", "git status && git diff") == PermissionEffect.ALLOW
 
 
 def test_run_shell_checks_compound_commands_before_execution(tmp_path, monkeypatch, shell_jobs):
-    monkeypatch.setattr("palbot.tools._WORKSPACE", tmp_path)
-    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "default")
-    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
-    monkeypatch.setattr("palbot.tools._APPROVAL_MEMORY", SessionApprovals())
+    monkeypatch.setattr("palbot.tooling.tools._WORKSPACE", tmp_path)
+    monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "default")
+    monkeypatch.setattr("palbot.tooling.tools._SANDBOX_TERMINAL", False)
+    monkeypatch.setattr("palbot.tooling.tools._APPROVAL_MEMORY", SessionApprovals())
     prompted = []
     monkeypatch.setattr(
-        "palbot.tools._APPROVAL_HANDLER", lambda request: prompted.append(request.display),
+        "palbot.tooling.tools._APPROVAL_HANDLER", lambda request: prompted.append(request.display),
     )
 
     safe = run_shell("echo one && echo two", jobs=shell_jobs)
@@ -517,9 +517,9 @@ def test_session_approval_cannot_override_safety_floor(mode):
 
 @pytest.mark.parametrize("mode", ["default", "turbo"])
 def test_file_tools_deny_sensitive_paths_regardless_of_case(tmp_path, monkeypatch, mode):
-    monkeypatch.setattr("palbot.tools._WORKSPACE", tmp_path)
-    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", mode)
-    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
+    monkeypatch.setattr("palbot.tooling.tools._WORKSPACE", tmp_path)
+    monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", mode)
+    monkeypatch.setattr("palbot.tooling.tools._SANDBOX_TERMINAL", False)
     for name in (".ENV", ".Env", "ID_RSA", "k.PEM", ".SsH/notes"):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)

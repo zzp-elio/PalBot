@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from palbot import tools
-from palbot.output import ensure_tmp_dir
-from palbot.sandbox import is_seatbelt_available, wrap_seatbelt
+from palbot.tooling import tools
+from palbot.tooling.output import ensure_tmp_dir
+from palbot.tooling.sandbox import is_seatbelt_available, wrap_seatbelt
 
 pytestmark = pytest.mark.skipif(
     not is_seatbelt_available(), reason="需要 macOS 的 sandbox-exec"

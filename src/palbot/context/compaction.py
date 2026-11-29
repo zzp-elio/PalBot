@@ -14,9 +14,9 @@ import openai
 
 from palbot.context.session import SessionMetadata
 from palbot.context.wire import build_input
+from palbot.core.turn_control import TurnControl, TurnInterrupted
 from palbot.logs import actor_context, event, model_request, redact_log_text
 from palbot.tasks.task_messages import merge_inbox_user_items
-from palbot.turn_control import TurnControl, TurnInterrupted
 
 KEEP_TOKENS = 20_000
 DREAM_TOKENS = 400_000

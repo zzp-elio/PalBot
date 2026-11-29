@@ -12,7 +12,7 @@ from palbot.context.session import append_durable_item
 from palbot.input import merge_queued_inputs
 from palbot.tasks.jobs import TaskNotification
 from palbot.tasks.task_store import TaskStoreError, V1TaskStore, _insert_agent_message
-from palbot.tool_context import JobOwner
+from palbot.tooling.tool_context import JobOwner
 
 
 @dataclass(frozen=True)

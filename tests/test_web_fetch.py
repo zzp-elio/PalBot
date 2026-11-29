@@ -15,16 +15,17 @@ from tavily.errors import (
 )
 from tavily.errors import TimeoutError as TavilyTimeoutError
 
-from palbot.agent import run_tool
+from palbot.core.agent import run_tool
+from palbot.core.turn_control import TurnControl, TurnInterrupted
 from palbot.runtime import Runtime, TurnView
-from palbot.security import PermissionEffect, SessionApprovals, ToolPolicyEvaluator
-from palbot.tavily_search import (
+from palbot.tooling.security import PermissionEffect, SessionApprovals, ToolPolicyEvaluator
+from palbot.tooling.tavily_search import (
     EXTRACT_TIMEOUT_SECONDS,
     TavilyError,
     TavilySearch,
     make_tavily_search,
 )
-from palbot.tools import (
+from palbot.tooling.tools import (
     FETCH_UNCONFIGURED,
     MAX_FETCH_URL_CHARS,
     TOOLS,
@@ -37,7 +38,6 @@ from palbot.tools import (
     set_workspace,
     web_fetch,
 )
-from palbot.turn_control import TurnControl, TurnInterrupted
 
 
 class FakeClient:
@@ -195,7 +195,7 @@ def test_missing_key_does_not_build_keyless_client(monkeypatch):
             created.append((args, kwargs))
             raise AssertionError("should not construct client")
 
-    monkeypatch.setattr("palbot.tavily_search.TavilyClient", Boom)
+    monkeypatch.setattr("palbot.tooling.tavily_search.TavilyClient", Boom)
     assert make_tavily_search() is None
     assert created == []
     assert web_fetch("https://example.com/a") == FETCH_UNCONFIGURED
@@ -332,7 +332,7 @@ def test_run_tool_uses_injected_fetch(tmp_path):
 
 
 def test_oversized_fetch_output_reuses_deliver_tool_output(tmp_path, monkeypatch):
-    from palbot import output as output_module
+    from palbot.tooling import output as output_module
 
     set_workspace(tmp_path)
     monkeypatch.setattr(output_module, "MAX_OUTPUT_CHARS", 80)

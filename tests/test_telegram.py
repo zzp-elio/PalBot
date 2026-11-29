@@ -19,7 +19,6 @@ from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, Ti
 from telegram.request import HTTPXRequest
 
 from palbot import runtime as runtime_module
-from palbot import tools
 from palbot.__main__ import main
 from palbot.channels import telegram as telegram_module
 from palbot.channels.telegram import TelegramConfig, TelegramEntrance, load_telegram_config
@@ -28,7 +27,8 @@ from palbot.config import Config
 from palbot.context.session import load_history
 from palbot.logs import setup_logging
 from palbot.runtime import Runtime, TurnView
-from palbot.security import SessionApprovals
+from palbot.tooling import tools
+from palbot.tooling.security import SessionApprovals
 from tests.test_runtime import reply, turn, until
 
 _FAKE_TOKEN = "99999:fake-PalBot-test-token"

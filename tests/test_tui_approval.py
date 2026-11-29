@@ -15,8 +15,9 @@ from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessa
 from textual.widgets import Button, Input, Static
 
 from palbot.channels.tui import ApprovalModal, PalBotApp
-from palbot.security import SessionApprovals
-from palbot.tools import (
+from palbot.core.turn_control import TurnControl
+from palbot.tooling.security import SessionApprovals
+from palbot.tooling.tools import (
     ApprovalRequest,
     get_approval_memory,
     get_permission_mode,
@@ -26,7 +27,6 @@ from palbot.tools import (
     set_sandbox_terminal,
     set_workspace,
 )
-from palbot.turn_control import TurnControl
 
 
 class _ShellClient:
@@ -159,10 +159,10 @@ def test_quoted_dangerous_command_prompts_in_tui_and_can_be_denied(tmp_path):
 
 
 def test_tui_remembers_only_exact_command_in_current_session(tmp_path, monkeypatch):
-    monkeypatch.setattr("palbot.tools._WORKSPACE", tmp_path)
-    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "manual")
-    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
-    monkeypatch.setattr("palbot.tools._APPROVAL_MEMORY", SessionApprovals())
+    monkeypatch.setattr("palbot.tooling.tools._WORKSPACE", tmp_path)
+    monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "manual")
+    monkeypatch.setattr("palbot.tooling.tools._SANDBOX_TERMINAL", False)
+    monkeypatch.setattr("palbot.tooling.tools._APPROVAL_MEMORY", SessionApprovals())
 
     async def _run():
         payload = "['a=1&b=2']"

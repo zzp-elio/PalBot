@@ -7,8 +7,6 @@ from contextlib import closing
 import pytest
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
 
-from palbot import agent
-from palbot.agent import StreamIncompleteError, agent_loop
 from palbot.context import session
 from palbot.context.session import (
     SessionFormatError,
@@ -21,13 +19,15 @@ from palbot.context.session import (
     read_history_readonly,
     read_worker_history,
 )
+from palbot.core import agent
+from palbot.core.agent import StreamIncompleteError, agent_loop
+from palbot.core.turn_control import TurnControl, TurnInterrupted
 from palbot.runtime import Runtime, TurnView
 from palbot.tasks.task_messages import AgentInbox
 from palbot.tasks.task_store import V1TaskStore
 from palbot.tasks.worker_main import Worker
 from palbot.tasks.worker_protocol import VERSION
-from palbot.tool_context import ToolContext
-from palbot.turn_control import TurnControl, TurnInterrupted
+from palbot.tooling.tool_context import ToolContext
 from tests.test_agent import FakeClient, completed_event, item_done_event
 
 

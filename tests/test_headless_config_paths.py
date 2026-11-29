@@ -17,7 +17,7 @@ from palbot import runtime as runtime_module
 from palbot.channels import telegram, tui
 from palbot.runtime import TurnView
 from palbot.tasks.task_store import V1TaskStore
-from palbot.tools import get_workspace
+from palbot.tooling.tools import get_workspace
 from tests.test_v1_worker import wait_for
 
 ROOT = Path(__file__).resolve().parents[1]

@@ -8,8 +8,8 @@ import psycopg
 import pytest
 
 import palbot.memory.client as memory_module
-from palbot.agent import run_tool
 from palbot.config import MemoryConfig
+from palbot.core.agent import run_tool
 from palbot.logs import turn_context
 from palbot.memory.client import MemoryClient, MemorySearchResult, MemoryServiceError, PassiveRecall
 

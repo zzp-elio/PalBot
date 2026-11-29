@@ -16,13 +16,13 @@ from openai.types.responses import (
     ResponseReasoningItem,
 )
 
-import palbot.agent
-from palbot.agent import StreamIncompleteError, agent_loop, build_input, run_tool
+import palbot.core.agent
+from palbot.core.agent import StreamIncompleteError, agent_loop, build_input, run_tool
+from palbot.core.turn_control import TurnControl, TurnInterrupted
 from palbot.media import stt
 from palbot.media.store import MediaStore
 from palbot.memory.client import MemorySearchResult, MemoryServiceError
-from palbot.sandbox import is_seatbelt_available
-from palbot.turn_control import TurnControl, TurnInterrupted
+from palbot.tooling.sandbox import is_seatbelt_available
 
 
 class FakeClient:
@@ -129,24 +129,24 @@ def test_agent_sends_cached_transcript_on_both_requests(tmp_path, monkeypatch, s
 
 
 def test_system_prompt_gives_a_stable_workspace_tmp_path(tmp_path, monkeypatch):
-    monkeypatch.setattr("palbot.tools._WORKSPACE", tmp_path)
-    prompt = palbot.agent.build_system_prompt({})
-    assert prompt.startswith(palbot.agent.SYSTEM_PROMPT)
+    monkeypatch.setattr("palbot.tooling.tools._WORKSPACE", tmp_path)
+    prompt = palbot.core.agent.build_system_prompt({})
+    assert prompt.startswith(palbot.core.agent.SYSTEM_PROMPT)
     assert f"`{tmp_path.resolve() / '.palbot/tmp'}/`" in prompt
     assert "不要放 `/tmp`" in prompt
-    assert prompt == palbot.agent.build_system_prompt({})
+    assert prompt == palbot.core.agent.build_system_prompt({})
     skill = Path.home() / ".palbot" / "skills" / "demo" / "SKILL.md"
     skill.parent.mkdir(parents=True)
     skill.write_text("---\nname: demo\ndescription: 示例\n---\n")
-    assert palbot.agent.build_system_prompt({}).startswith(prompt + "\n\n")
-    assert palbot.agent.build_system_prompt({}).endswith("</available_skills>")
+    assert palbot.core.agent.build_system_prompt({}).startswith(prompt + "\n\n")
+    assert palbot.core.agent.build_system_prompt({}).endswith("</available_skills>")
 
 
 def test_shell_secret_is_hidden_before_history_and_next_request(tmp_path, monkeypatch, shell_jobs):
     monkeypatch.setenv("PALBOT_DEMO_VALUE", "fake-token-123456")
-    monkeypatch.setattr("palbot.tools._WORKSPACE", tmp_path)
-    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
-    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", False)
+    monkeypatch.setattr("palbot.tooling.tools._WORKSPACE", tmp_path)
+    monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "turbo")
+    monkeypatch.setattr("palbot.tooling.tools._SANDBOX_TERMINAL", False)
     call = ResponseFunctionToolCall(
         type="function_call", call_id="call_secret", name="run_shell",
         arguments=json.dumps({"command": 'printf "%s" "$PALBOT_DEMO_VALUE"'}),
@@ -182,9 +182,9 @@ def test_shell_exception_text_is_redacted(monkeypatch, shell_jobs):
     def fail(*args, **kwargs):
         raise OSError("failure with fake-token-123456")
 
-    monkeypatch.setattr("palbot.tools.subprocess.Popen", fail)
+    monkeypatch.setattr("palbot.tooling.tools.subprocess.Popen", fail)
     call = SimpleNamespace(name="run_shell", arguments='{"command":"echo hi"}')
-    result = palbot.agent.run_tool(
+    result = palbot.core.agent.run_tool(
         call, dotenv_data={"PALBOT_DEMO_VALUE": "fake-token-123456"}, jobs=shell_jobs,
     )
     assert "[已隐藏:PALBOT_DEMO_VALUE]" in result
@@ -202,9 +202,9 @@ def test_agent_passes_sandbox_paths_and_actual_session_to_shell(tmp_path, monkey
     session_dir.mkdir()
     session = session_dir / "main.jsonl"
     session.write_text("FAKE_SESSION_CONTENT")
-    monkeypatch.setattr("palbot.tools._WORKSPACE", workspace)
-    monkeypatch.setattr("palbot.tools._PERMISSION_MODE", "turbo")
-    monkeypatch.setattr("palbot.tools._SANDBOX_TERMINAL", True)
+    monkeypatch.setattr("palbot.tooling.tools._WORKSPACE", workspace)
+    monkeypatch.setattr("palbot.tooling.tools._PERMISSION_MODE", "turbo")
+    monkeypatch.setattr("palbot.tooling.tools._SANDBOX_TERMINAL", True)
     command = f"cat {shlex.quote(str(readonly / 'data.txt'))}; cat {shlex.quote(str(session))}"
     call = ResponseFunctionToolCall(
         type="function_call", call_id="sandbox-call", name="run_shell",
@@ -385,7 +385,7 @@ def test_agent_completes_after_56_tool_rounds(tmp_path, shell_jobs, caplog):
     ])
     saved = []
     shown = []
-    caplog.set_level("INFO", logger="palbot.agent")
+    caplog.set_level("INFO", logger="palbot.core.agent")
     reply = agent_loop(
         client,
         "fake-model",
@@ -424,7 +424,7 @@ def test_agent_cancels_after_51_tool_rounds(tmp_path, shell_jobs, caplog):
     history = [user_item]
     saved = []
     started = []
-    caplog.set_level("INFO", logger="palbot.agent")
+    caplog.set_level("INFO", logger="palbot.core.agent")
 
     def save_and_cancel(item):
         saved.append(item)
@@ -941,7 +941,7 @@ def test_tool_execution_ctrl_c_interrupts_running_and_pending_calls(monkeypatch,
             raise KeyboardInterrupt()
         return "ok"
 
-    monkeypatch.setattr(palbot.agent, "run_tool", fake_run_tool)
+    monkeypatch.setattr(palbot.core.agent, "run_tool", fake_run_tool)
 
     saved = []
     shown = []
@@ -1569,7 +1569,7 @@ def test_cancel_after_completed_tool_keeps_result_and_skips_next_request(monkeyp
         turn_control.cancel()
         return "已完成"
 
-    monkeypatch.setattr(palbot.agent, "run_tool", finish_then_cancel)
+    monkeypatch.setattr(palbot.core.agent, "run_tool", finish_then_cancel)
     with pytest.raises(TurnInterrupted):
         agent_loop(
             client, "fake", [], saved.append, lambda *_: None, lambda *_: None,
@@ -1582,7 +1582,7 @@ def test_cancel_after_completed_tool_keeps_result_and_skips_next_request(monkeyp
 
 
 def test_cancel_running_shell_and_pair_all_tool_results(tmp_path, shell_jobs):
-    from palbot.tools import (
+    from palbot.tooling.tools import (
         get_permission_mode,
         get_workspace,
         is_sandbox_terminal_enabled,

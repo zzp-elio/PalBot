@@ -21,7 +21,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 from palbot.config import load_config
-from palbot.tools import TOOLS
+from palbot.tooling.tools import TOOLS
 
 
 def main():

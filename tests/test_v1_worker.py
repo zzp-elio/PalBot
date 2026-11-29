@@ -16,15 +16,15 @@ from uuid import uuid4
 import pytest
 from openai.types.responses import ResponseFunctionToolCall, ResponseReasoningItem
 
-from palbot import tools
-from palbot.agent import run_tool
 from palbot.context.session import load_history
+from palbot.core.agent import run_tool
 from palbot.logs import worker_log_path
 from palbot.runtime import Runtime, TurnView
 from palbot.tasks.task_messages import AgentInbox
 from palbot.tasks.task_store import V1TaskStore
 from palbot.tasks.worker_main import main
 from palbot.tasks.worker_runtime import V1WorkerSupervisor, prune_worker_logs
+from palbot.tooling import tools
 from tests.test_runtime import reply, turn
 
 _INITIAL_DOCS = {
