@@ -1,7 +1,7 @@
 ---
 id: task-139
 title: 公开历史与隐私最终核查
-status: todo
+status: done
 depends_on: [task-138]
 created: 2026-11-29
 ---
@@ -28,8 +28,8 @@ created: 2026-11-29
 
 ## 验收标准
 
-- [ ] 复扫收据、公开 refs 范围、用户确认项和阻断清单齐全；不能以无人关注为由跳过真实敏感信息检查。
-- [ ] 运行相关定向检查及任务一致性、diff 检查；141 统一运行全量隔离、Ruff、构建与 CI 核对。
+- [x] 复扫收据、公开 refs 范围、用户确认项和阻断清单齐全；不能以无人关注为由跳过真实敏感信息检查。
+- [x] 运行相关定向检查及任务一致性、diff 检查；141 统一运行全量隔离、Ruff、构建与 CI 核对。
 
 ## 不要做的事
 
@@ -39,3 +39,5 @@ created: 2026-11-29
 
 [决定053](../decisions/053-V1正式开源与发布.md)；[发布方案](../research/palbot-v1-public-release-plan.md)。用户希望一次派发。若卡片有重大阻断，按 AGENTS 标 blocked，不绕过依赖；可先完成不依赖该阻断的只读准备并如实报告。
 
+
+用户明确同意两条非匿名身份、Git 显示名和普通本机路径随完整开发历史公开。预检未发现真实凭据或会话资料；主线历史、跟踪树与已完成 Actions 日志的脱敏复扫、公开 refs 和 dotenv 忽略核查见[发布核验](../research/palbot-v1-public-release-verification.md)。最终候选再扫发布差异和 CI 日志。

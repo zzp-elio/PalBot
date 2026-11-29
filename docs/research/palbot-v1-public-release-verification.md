@@ -1,0 +1,10 @@
+# PalBot v0.1.0 发布核验
+
+依据[决定 053](../decisions/053-V1正式开源与发布.md)。现有 GitHub 仓库保留完整开发历史。用户明确确认 PalBot 自有内容以 MIT 授权，版权行为 `Copyright (c) 2026 zzp-elio`，并确认历史中两条非匿名提交身份及普通开发路径可以公开。nanobot 固定上游的 MIT 许可和版权通知原样保留。
+
+## 隐私及第三方核查
+
+- 复扫时远端可见引用仅有 `main` 及指向它的 `HEAD`。仓库无 Fork、PR、议题、Tag、Release 或 Actions 制品，未见独立 Wiki 或 Pages 内容。之前发现的图片仅在本地工具检查点引用中，不在拟公开主线的可达对象内。只推送指定主线与发布 Tag。
+- 以已加入 PalBot MIT 的 `87bbbcd` 为预检点，Git 可达 121 个提交、1,588 个具名 blob。Gitleaks 8.30.1 对历史补丁、跟踪树快照和已有三次 Actions 日志全脱敏扫描，零告警。自定义规则匹配的 token 和 DSN 来自合成测试，环境模板和文档的密钥赋值均为占位内容。未识别出真实凭据或真实会话、库、运行日志、图片及模型权重。后续发布差异和最终候选 CI 日志仍须复扫。公开后 Actions 日志也对外可见。[GitHub 可见性说明](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/setting-repository-visibility)
+- 纳入构建的是 PalBot 源码、提示词、内置技能及两份许可。依赖包、模型权重、MIRIX 和其他服务保持单独交付。原有第三方证据见[候选验收](palbot-v1-release-readiness.md)。已确认的 nanobot 重合通过完整上游许可和来源注明处理，本次复查未发现新增权属问题。
+- `.gitignore` 验证了 `.env`、`.env.local`、`.env.production.local` 和部署 `*.env` 的忽略规则，同时保留根目录和子目录下的 `.env.example` 及配置样例。

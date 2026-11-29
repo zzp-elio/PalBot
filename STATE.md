@@ -244,7 +244,7 @@
 - [task-136](docs/tasks/task-136.md) | done | README与项目展示准备
 - [task-137](docs/tasks/task-137.md) | done | 发布安全与候选版本验收
 - [task-138](docs/tasks/task-138.md) | done | 项目许可与第三方版权通知
-- [task-139](docs/tasks/task-139.md) | todo | 公开历史与隐私最终核查
+- [task-139](docs/tasks/task-139.md) | done | 公开历史与隐私最终核查
 - [task-140](docs/tasks/task-140.md) | todo | 原工作区安全收口方案
 - [task-141](docs/tasks/task-141.md) | todo | 发布前展示与最终验收
 - [task-142](docs/tasks/task-142.md) | todo | V1正式公开与Release
