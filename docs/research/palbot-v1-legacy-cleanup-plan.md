@@ -59,3 +59,12 @@
 
 - task-125 提交仅包含测试和记录。定向复跑 210 项通过后才开始删除生产代码。
 - task-126 实施 W1。移除 `_Incoming`、`_incoming`、`_receive_local`、`_queue_incoming`、`_receive_media`、接收与取消中的内存分支和重复账本检查。缺少 AgentInbox 的诊断从首次轮询前移到构造。生产 `open_telegram` 的装配与持久流程保持同一行为。该卡未修改测试，隔离定向 284 项通过。
+- task-127 实施 W2–W4。删除 `agent.step`、`telegram_media.receive_attachments`，以及 `cli` 对 `drain_queue_steer`、`drain_queued_inputs` 的转发导入。实际输入 helper、媒体下载和共享 loop 保留。只移除 `test_shell_jobs_are_required` 的 `step` 参数实例，因其仅断言已退役包装器的签名；`tools.run_shell`、`run_tool`、`agent_loop` 的等价签名断言继续执行。定向 89 项通过。
+- K1–K4 全部保留。实际删除仅涉及 `agent.py`、`cli.py`、`telegram.py`、`telegram_media.py`。持久 schema、JSONL 格式、模型请求协议和公开命令保持原状。仓外对未公开 Python 符号的直接调用不在验证范围。
+
+### 统一验收
+
+- 基线 `652814a` 的项目记录为 1111 项。本批 `sh scripts/test_background_workflow.sh tests` 首跑 1110 项通过，用时 142.35 秒，6 条既有 python-telegram-bot 弃用提示。减少的唯一用例是退役包装器的签名参数实例。夹具登记 570 个 PID 和 198 个独立进程组，套件结束后均无命中残留。
+- Ruff、126 张任务卡一致性与基线 diff 检查通过。`uv build --offline --no-sources` 构建 sdist/wheel 成功，在临时 HOME 从解包的 wheel 运行 `python -m palbot --help` 成功。
+- 保护矩阵使用隔离 SQLite/JSONL、合成会话、假网络，以及夹具启动的真实 Shell 和 Worker 子进程。Telegram 真网轮询、模型中转、正式 MIRIX 服务和真实记忆数据均在本次验证范围之外。
+- 提交顺序为调用审查 `cb5d7d9`、仅迁移测试 `cbc22f8`、退役 Telegram 分支 `8730cda`，以及含本记录的 task-127 收口提交。

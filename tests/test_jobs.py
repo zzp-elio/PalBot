@@ -18,7 +18,7 @@ from textual.widgets import Input
 
 from palbot import cli, tools
 from palbot import runtime as runtime_module
-from palbot.agent import agent_loop, run_tool, step
+from palbot.agent import agent_loop, run_tool
 from palbot.config import Config
 from palbot.jobs import ShellJobs, TaskNotification
 from palbot.sandbox import is_seatbelt_available
@@ -42,7 +42,7 @@ def call(name, **args):
     return SimpleNamespace(name=name, arguments=json.dumps(args))
 
 
-@pytest.mark.parametrize("entry", [tools.run_shell, run_tool, agent_loop, step])
+@pytest.mark.parametrize("entry", [tools.run_shell, run_tool, agent_loop])
 def test_shell_jobs_are_required(entry):
     jobs = signature(entry).parameters["jobs"]
     assert jobs.kind == Parameter.KEYWORD_ONLY and jobs.default is Parameter.empty

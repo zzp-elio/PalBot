@@ -7,8 +7,6 @@ import threading
 import time
 from contextlib import nullcontext
 
-from palbot.input import drain_queue_steer as drain_queue_steer
-from palbot.input import drain_queued_inputs as drain_queued_inputs
 from palbot.input import flush_pending_tty_input, input_reader, suppress_echo
 from palbot.jobs import TaskNotification
 from palbot.runtime import APPROVAL_TIMEOUT, TurnView, open_runtime

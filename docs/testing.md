@@ -84,6 +84,8 @@ sh scripts/test_background_workflow.sh
 sh scripts/test_background_workflow.sh tests
 ```
 
+Telegram 入口夹具使用实际 SQLite 收件账本和假的 Telegram 应用。真实 Shell 的 TUI 通知验收分别核对会话 JSONL、界面卡片和 SQLite 待处理状态。达到连续自主唤醒限制后，第六条通知留在账本，用户发来新消息后才进入模型上下文和界面。
+
 ### 上下文压缩
 
 离线用临时 JSONL、任务库和假模型。验证响应组闭合、写入故障、原文投影、正常触发、紧急重试、Dream 期间输入入箱和 Worker 跨班。可在隔离夹具中运行专项或全量。
