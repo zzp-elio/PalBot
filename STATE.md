@@ -208,7 +208,7 @@
 - [task-121](docs/tasks/task-121.md) | done | Telegram独立入口失效退出
 - [task-122](docs/tasks/task-122.md) | done | 定时规则加载故障隔离
 - [task-123](docs/tasks/task-123.md) | done | 纯文字链路与媒体存储解耦
-- [task-124](docs/tasks/task-124.md) | todo | 旧秘书退役调用审查与保护清单
+- [task-124](docs/tasks/task-124.md) | done | 旧秘书退役调用审查与保护清单
 - [task-125](docs/tasks/task-125.md) | todo | 旧秘书测试迁移至持久Runtime
 - [task-126](docs/tasks/task-126.md) | todo | 按白名单退役旧秘书执行分支
 - [task-127](docs/tasks/task-127.md) | todo | 确认无用的辅助接口与测试文档收口
