@@ -8,6 +8,7 @@
   <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white">
   <img alt="macOS Apple silicon" src="https://img.shields.io/badge/macOS-Apple%20silicon-555555?logo=apple&logoColor=white">
   <img alt="Responses API" src="https://img.shields.io/badge/API-Responses-555555">
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-green.svg"></a>
 </p>
 
 <p align="center">
@@ -216,7 +217,7 @@ sh scripts/test_background_workflow.sh tests
 
 ## 项目状态
 
-PalBot 目前处于 V1 候选阶段。macOS Apple silicon 已完成隔离回归与独立安装包验证；Linux、Windows 和 Intel Mac 尚未作为本次候选验收平台。真实模型服务、Telegram 和 MIRIX 的表现取决于各自的配置及运行环境。
+PalBot v0.1.0 以 macOS Apple silicon 为验收平台，已完成隔离回归与独立安装包验证；Linux、Windows 和 Intel Mac 尚未作为本次候选验收平台。真实模型服务、Telegram 和 MIRIX 的表现取决于各自的配置及运行环境。
 
-项目许可与正式发布以仓库最终发布记录为准。
+项目采用 [MIT License](LICENSE)，并保留 [nanobot 第三方许可](LICENSES/nanobot-MIT.txt)。版本记录见 [GitHub Releases](https://github.com/zzp-elio/PalBot/releases)。
 

@@ -1,7 +1,7 @@
 ---
 id: task-141
 title: 发布前展示与最终验收
-status: todo
+status: doing
 depends_on: [task-140]
 created: 2026-11-29
 ---
