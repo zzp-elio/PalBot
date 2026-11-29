@@ -219,5 +219,5 @@ sh scripts/test_background_workflow.sh tests
 
 PalBot v0.1.0 以 macOS Apple silicon 为验收平台，已完成隔离回归与独立安装包验证；Linux、Windows 和 Intel Mac 尚未作为本次候选验收平台。真实模型服务、Telegram 和 MIRIX 的表现取决于各自的配置及运行环境。
 
-项目采用 [MIT License](LICENSE)，并保留 [nanobot 第三方许可](LICENSES/nanobot-MIT.txt)。版本记录见 [GitHub Releases](https://github.com/zzp-elio/PalBot/releases)。
+项目采用 [MIT License](LICENSE)，并保留 [nanobot 第三方许可](LICENSES/nanobot-MIT.txt)。版本说明见 [v0.1.0 Release](https://github.com/zzp-elio/PalBot/releases/tag/v0.1.0)。
 

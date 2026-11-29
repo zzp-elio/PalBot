@@ -1,7 +1,7 @@
 ---
 id: task-142
 title: V1正式公开与Release
-status: todo
+status: doing
 depends_on: [task-141]
 created: 2026-11-29
 ---
