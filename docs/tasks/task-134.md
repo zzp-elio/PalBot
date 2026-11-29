@@ -1,7 +1,7 @@
 ---
 id: task-134
 title: 现行文档与测试治理
-status: todo
+status: done
 depends_on: [task-133]
 created: 2026-11-29
 ---
@@ -28,8 +28,8 @@ docs/guide/、docs/testing.md、docs/deployment/、现行索引、AGENTS/STATE�
 
 ## 验收标准
 
-- [ ] 现行命令、链接、配置和主要合同可核对；明确隔离全量与联机诊断区别、旧数据与重启边界；有效历史和待办保留。测试改动如有需定向通过并记录，不以覆盖率或数量为目标。
-- [ ] 按卡定向检查、Ruff（如涉及代码）、任务一致性与 diff；最终 137 统一隔离全量。
+- [x] 现行命令、链接、配置和主要合同可核对；明确隔离全量与联机诊断区别、旧数据与重启边界；有效历史和待办保留。测试改动如有需定向通过并记录，不以覆盖率或数量为目标。
+- [x] 按卡定向检查、Ruff（如涉及代码）、任务一致性与 diff；最终 137 统一隔离全量。
 
 ## 不要做的事
 
@@ -38,3 +38,5 @@ docs/guide/、docs/testing.md、docs/deployment/、现行索引、AGENTS/STATE�
 ## 备注
 
 [决定052](../decisions/052-V1文档测试与发布准备.md)；[预审范围](../research/palbot-v1-release-preparation-scope.md)。
+
+测试文档以隔离脚本为主，区分正式持久 Runtime、组件便利构造与联机诊断；更新部署、指南和索引，并把旧验收折叠保留。487 个现行仓库内链接、plist、Ruff、任务一致性与 diff 检查通过，定向 66 项通过。复查 F5 已使用持久通知验收，保留现有测试与产品代码。

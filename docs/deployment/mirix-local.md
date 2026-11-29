@@ -39,13 +39,13 @@ uv run --no-sync uvicorn mirix.server.rest_api:app --host 127.0.0.1 --port 8531 
 
 `GET /health` 只说明 API 启动。检查 MIRIX 启动日志中 Neo4j 初始化和 Redis 索引，然后通过薄适配层做一次合成试验。add 刻意省略批次级 `occurred_at`。为同一虚构项目提交不同日期、一个独有标签和一条长期偏好。验证 `processed` 后确实在普通检索或 graph_fact 找到独有标签，检查图数据库出现实际记录和读取日志，确认指定范围的只读连接能看见 Core，且用户没有产生 Procedural 条目。再用同一 Query 切换 BM25，保留各条路返回的类型、时间和来源。
 
-单元测试使用假传输和数据库连接，运行 `uv run pytest tests/test_memory.py tests/test_config.py`。真实配置和结果按 [task-106](../tasks/task-106.md) 记录。检索和 Core 读取属于派生资料，实际记忆可见性可能晚于对话或压缩进度。
+离线回归使用假传输和数据库连接，运行 `sh scripts/test_background_workflow.sh tests/test_memory.py tests/test_config.py`。真实配置和结果按 [task-106](../tasks/task-106.md) 记录。检索和 Core 读取属于派生资料，实际记忆可见性可能晚于对话或压缩进度。
 
 后台 add 读超时为 300 秒。若失去回执，PalBot 保留原 Cursor 并有界退避。前台自动准备默认总等待 30 秒，可用 `memory_passive_enabled = false` 仅保留 Core 与主动查找。BM25 是独立增强开关。先用 [V1 实测](../research/palbot-mirix-memory-v1-validation.md) 的等待、召回和引用指标对照，再调用户配置。
 
 ## 正式实例排障
 
-在本机部署目录查看 Docker 健康状态和有界日志。
+在当前实例的 Compose 部署目录查看健康状态和有界日志。以下示例沿用本地部署约定，其中 `mirixctl` 是该实例的运维脚本。
 
 ```sh
 cd ~/.palbot/mirix

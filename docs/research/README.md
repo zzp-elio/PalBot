@@ -4,6 +4,16 @@
 
 笔记只是参考资料：规则以 `AGENTS.md` 为准，状态以 `STATE.md` 为准，技术决定以 `docs/decisions/` 为准。
 
+## 当前证据入口
+
+- [工程体检](palbot-v1-engineering-audit.md)和[逐文件审查矩阵](palbot-v1-engineering-audit-coverage.md)记录源码证据和基线。
+- [核心合同保护矩阵](palbot-v1-legacy-cleanup-plan.md#必须保护的功能矩阵)用于判断测试的实际价值。
+- [源码目录迁移验收](palbot-v1-package-layout-plan.md)记录安装包资源和 Worker/Shell 隔离验证。
+- [日志 V2 独立审查](palbot-observability-v2-independent-review.md)涵盖实际日志链路和排障。
+- [V1 发布准备范围](palbot-v1-release-preparation-scope.md)记录本批边界。
+
+## 专题记录
+
 - [Responses 流终止、拒答与中断：参考实现及证据](responses-stream-termination.md)
 - [task-032：中断边界与本机 SDK 验证](task-032-interruptibility.md)
 - [开源项目如何停止当前工作和后台任务](oss-stop-and-background-work.md)

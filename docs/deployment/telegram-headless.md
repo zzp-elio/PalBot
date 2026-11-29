@@ -38,4 +38,4 @@ uv run palbot --telegram --env-file /absolute/path/to/private/palbot.env
 
 同一个 V1 账本重启时会继续已登记的待办并核对未结算班次。Telegram 发送尝试只存在于当前进程，原回复可在共同历史中查阅。从旧部署升级前请按[后台任务指南](../guide/06-background-workflow.md#从旧库切换)核实停写和备份。
 
-模板可用 `plutil -lint docs/deployment/org.palbot.telegram.plist.example` 做静态解析。**模板与假组件通过，真实安装和长期在线未验收。** 本轮没有安装或启用服务。
+模板可用 `plutil -lint docs/deployment/org.palbot.telegram.plist.example` 做静态解析。模板已有静态检查和假组件验收，实际服务安装和长期在线效果须在所选 Mac 上另验。

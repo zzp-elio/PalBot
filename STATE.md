@@ -8,6 +8,12 @@
 
 - 2026-11-29 ChatGPT 独立复审 128–132 认可收口（1110 项及 wheel 本机验收未独立复跑）。用户确认进入文档测试与发布准备，[决定052](docs/decisions/052-V1文档测试与发布准备.md)、[预审范围](docs/research/palbot-v1-release-preparation-scope.md)，task-133～137 一次派发、逐卡提交、最终统一验收。原 checkout 落后且有未提交修改，先只读核查并保护，未经确认不覆盖；独立 worktree 可继续。许可证/公开/Release/生产升级另行决定。
 
+- [任务索引](#任务索引)记录执行状态。[使用指南](docs/guide/README.md)、[测试](docs/testing.md)、[技术决定](docs/decisions/README.md)和[调研证据](docs/research/README.md)分开查阅。
+- [task-042](docs/tasks/task-042.md) 保留待讨论。用户数据、部署升级和发布事项按相关任务/决定单独确认。
+
+<details>
+<summary>历史验收与审查记录</summary>
+
 - 2026-11-29 task-128～132 源码目录整理完成，待 ChatGPT 独立复审。[路径映射、目录树与验收结果](docs/research/palbot-v1-package-layout-plan.md)。37 个模块迁入七个子包，根入口、Runtime 装配、用户数据路径和包内资源原位。隔离全量 1110 项通过，6 条既有 PTB 弃用提示，测试进程见证无残留；独立 wheel 的资源、真实 Worker/Shell 和秘书收件工作流通过。
 
 - 2026-11-29 ChatGPT 独立复审 task-124～127，认可保守清理结果（本机 1110 项未独立复跑）；不再强制退役旧 Runtime。用户认可适度目录整理，登记[目录预审](docs/research/palbot-v1-package-layout-review.md)、[决定051](docs/decisions/051-V1源码目录按职责整理.md)及 task-128～132。先复查全部路径与 OSS 证据，按职责分组、动态入口与资源同步，保留所有业务合同；Codex 可否决不安全迁移。一次派发、逐卡提交、最终隔离全量与独立 wheel 验收，暂不拆大文件/调整架构或发布。
@@ -98,6 +104,8 @@
 - [task-068](docs/tasks/task-068.md) 已完成默认取消模型循环固定 50 轮上限，依据 [决定 028](docs/decisions/028-默认不限制模型工具循环轮数.md)。Mika 独立隔离回归 95 项通过；Codex 记录全量 722 项通过（未独立重跑全量）。用户 t1081 授权本地提交，不推送；后台架构未在本卡实施。
 
 - task-001 ~ task-041、task-043 ~ task-056 已完成并提交（HEAD `0a53147`）。[task-057](docs/tasks/task-057.md) 至 [task-063](docs/tasks/task-063.md) 已审查通过，纳入本次提交：共享 Runtime 与 Telegram owner 私聊（文本、图片、语音），入口展示改善，通用中途正文与文件投递，短回复排版，以及用户消息记录时间前缀。决定见 [024](docs/decisions/024-单后端多入口与Telegram私聊.md)、[025](docs/decisions/025-回合中途正文工具不复制历史消息.md)、[026](docs/decisions/026-用户消息记录时间前缀.md)。061 真机文件发送尚未收到确认，不以真机已验收计。[task-042](docs/tasks/task-042.md) 仍为待讨论备忘。权限、沙箱和运行日志见 [权限与沙箱指南](docs/guide/05-security-and-permissions.md)，配置入口见 [README](README.md)。 [task-064](docs/tasks/task-064.md) 已实现基础 `web_search`，用户已确认真机搜索成功（异常路径与 Telegram 入口未全部实测）。[task-065](docs/tasks/task-065.md) 已实现 `web_fetch(url)`，用户于 2026-11-16 16:56（北京时间）确认真机网页读取成功（异常路径、Telegram 入口与搜索后读取的组合流程未全部实测）。[task-066](docs/tasks/task-066.md) 已增强工具调用日志：记录脱敏后的实际参数，并如实记录成败；待独立只读审查。[task-067](docs/tasks/task-067.md) 已完成「前台秘书可交互、后台任务与子 Agent」调研，见 [调研报告](docs/research/task-067-foreground-secretary-and-workers.md)；仅调研，不表示实施获批。 2026-11-17 傍晚（北京时间）已在同一报告中补充 OSS 全名单对照与 OpenAI/Anthropic/Google 一手文章；仍不表示实施获批。 同日稍后补查 LangChain 官方 Deep Agents 文章与文档，写入报告第 21–23 节及来源短 ID；仍仅为调研。 随后用同一来源 LC-03 与现行决定、代码做逐项对照，写入第 24 节；仍不表示实施获批。 同日晚间补记任务查询建议，并调研共享工作区、DAG 是否必要与长任务文档续接，写入第 25 节；仍仅为调研。同日稍后补写第 26 节完整控制流程，并另写未批准的设计草案 [docs/research/palbot-secretary-and-workers-design.md](docs/research/palbot-secretary-and-workers-design.md)；仍仅为调研与方案，不表示实施获批。 同日 22:05 后对照 Codex 只读笔记 [docs/research/task-067-oss-control-flows.md](docs/research/task-067-oss-control-flows.md)，已将若干控制点收紧写入设计草案与报告第 27 节；仍仅为调研与方案，不表示实施获批。 同日 t1041 已拍板设计草案第 10 节三项（任务目录、Turbo 继承、仓外项目仅在改该仓库时绑定）；方案整体仍待批准实施。
+
+</details>
 
 ## 任务索引
 
@@ -225,7 +233,7 @@
 - [task-131](docs/tasks/task-131.md) | done | Agent核心与工具目录整理
 - [task-132](docs/tasks/task-132.md) | done | 目录迁移全量验收与现行导航
 - [task-133](docs/tasks/task-133.md) | done | 原工作区核查与安全同步准备
-- [task-134](docs/tasks/task-134.md) | todo | 现行文档与测试治理
+- [task-134](docs/tasks/task-134.md) | done | 现行文档与测试治理
 - [task-135](docs/tasks/task-135.md) | todo | 无凭据基础CI
 - [task-136](docs/tasks/task-136.md) | todo | README与项目展示准备
 - [task-137](docs/tasks/task-137.md) | todo | 发布安全与候选版本验收

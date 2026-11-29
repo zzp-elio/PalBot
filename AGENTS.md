@@ -87,7 +87,7 @@ src/palbot/  tests/       # 源码 / 测试
 - **讨论与审核前置**：先出卡片并结合开源实现（`/Users/zzp/zzp/oss-ref/`）与用户讨论技术方案，经用户审核批准后方可开工，绝不抢跑执行。
 - 只改卡片列出的文件；要改别的文件，先在卡片"备注"里写理由。
 - 卡片没写清楚就停下来问，不要自己发明接口或架构。
-- 常用命令：`uv sync`、`uv run pytest`、`uv run ruff check .`、`uv run python scripts/check_tasks.py`。
+- 使用 `uv sync --locked` 安装依赖。完整回归运行 `sh scripts/test_background_workflow.sh tests`，定向测试及联机诊断见 [docs/testing.md](docs/testing.md)。
 
 ## 8. 参考实现（只读，设计前先查，严禁闭门造车）
 
