@@ -32,6 +32,8 @@ uv run palbot --telegram --env-file /absolute/path/to/private/palbot.env
 
 `RunAtLoad` 表示将来经用户启用并加载模板时启动一次。模板没有 `KeepAlive` 或 watchdog。手动入口和同 HOME 的用户服务实例不能同时运行，按原单实例锁拒绝第二次启动。机器睡眠、关机或断网时无法保证在线。
 
+独立入口遇到无法继续的 Telegram 渠道错误时会记录原因、清理运行时并以非零状态退出。可恢复的网络错误仍会重试。TUI 同时使用 Telegram 时，渠道失败只报告错误，本地对话仍可继续。
+
 手动运行时用 Ctrl+C 或向该 PalBot 进程发送 SIGTERM 走正常退出。进程先停止派工并向 Worker 发出停止请求，再关闭 Telegram，受管作业清理完成后才关闭账本。只有受管作业在回收和停写核对范围内。Worker 默认 Turbo，Shell 默认无额外 OS 沙箱。
 
 同一个 V1 账本重启时会继续已登记的待办并核对未结算班次。Telegram 发送尝试只存在于当前进程，原回复可在共同历史中查阅。从旧部署升级前请按[后台任务指南](../guide/06-background-workflow.md#从旧库切换)核实停写和备份。

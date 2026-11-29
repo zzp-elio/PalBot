@@ -391,7 +391,7 @@ def test_headless_stop_reaps_worker_and_shell_before_blocked_channel_close(tmp_p
 
     @contextmanager
     def channel(runtime):
-        def start():
+        def start(**_kwargs):
             holder["task"] = delegate(runtime.v1_tasks, tmp_path)
             opened.set()
 

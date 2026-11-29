@@ -536,7 +536,7 @@ def test_headless_switch_and_help(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(PalBotApp, "run", lambda _self: pytest.fail("headless started Textual"))
     monkeypatch.setattr(sys, "argv", ["palbot", "--telegram"])
     main()
-    assert "PalBot Telegram 已启动" in capsys.readouterr().out
+    assert "PalBot Telegram 启动中" in capsys.readouterr().out
     assert "poll" in fake.events and fake.events[-1] == "shutdown"
     monkeypatch.setattr(sys, "argv", ["palbot", "--help"])
     with pytest.raises(SystemExit) as exc:
@@ -564,8 +564,34 @@ def test_startup_failure_keeps_token_out_of_diagnostics(monkeypatch, tmp_path, c
     adapter.start()
     adapter._thread.join(timeout=3)
     adapter.close()
-    assert notices == ["Telegram 启动失败（机器人凭证无效）。"]
+    assert notices == ["Telegram 服务异常退出（机器人凭证无效）。"]
     assert _FAKE_TOKEN not in caplog.text + " ".join(notices)
+
+
+def test_tui_keeps_local_turn_after_telegram_exit(monkeypatch, tmp_path):
+    from palbot.tui import main as tui_main
+
+    fake_environment(monkeypatch, tmp_path)
+    model = SimpleNamespace(responses=SimpleNamespace(create=lambda **_: turn(reply("本地回复"))))
+    monkeypatch.setattr(runtime_module, "OpenAI", lambda **_: model)
+
+    async def fail(_channel):
+        raise InvalidToken(_FAKE_TOKEN)
+
+    def run(app):
+        async def drive():
+            async with app.run_test() as pilot:
+                await until(lambda: any("服务异常退出" in str(card.render())
+                                        for card in app.query(SystemNoticeCard)))
+                app.runtime.submit("本地测试", app.turn_view)
+                await until(lambda: "本地回复" in str(app.runtime.snapshot()))
+                await pilot.press("ctrl+q")
+
+        asyncio.run(drive())
+
+    monkeypatch.setattr(TelegramEntrance, "_poll", fail)
+    monkeypatch.setattr(PalBotApp, "run", run)
+    tui_main()
 
 
 @pytest.fixture

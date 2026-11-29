@@ -1,7 +1,7 @@
 ---
 id: task-121
 title: Telegram独立入口失效退出
-status: todo
+status: done
 depends_on: [task-120]
 created: 2026-11-29
 ---
@@ -26,9 +26,9 @@ src/palbot/__main__.py、telegram.py；如接线确需小改 tui.py；tests/test
 
 ## 验收标准
 
-- [ ] 独立模式用真实 TelegramEntrance 配合假网络/Runtime 复现不可恢复失败，主进程非零退出且走原清理、实例锁释放，不再假活；覆盖启动时和运行中失效。
-- [ ] 正常 SIGINT/SIGTERM（含启动过程中、忙碌）回归通过；暂时网络失败后重试不退出；TUI+Telegram 失效后本地可用；不泄露 token。
-- [ ] 无额外监督进程、无额外重启或改正式 LaunchAgent。运行定向隔离回归并记录实际结果。
+- [x] 真实 TelegramEntrance 配合假网络/Runtime，启动失败、运行失败和意外返回均唤醒独立入口，非零退出、按原顺序清理并释放实例锁。
+- [x] SIGINT/SIGTERM、启动期间停止、网络重试后继续运行、TUI 渠道失效后本地假模型回合及 token 安全诊断通过。
+- [x] 复用既有信号管道和清理路径，隔离定向 84 项通过。
 
 每卡运行对应隔离定向回归、Ruff、任务一致性与 diff 检查；三卡全部完成后统一运行隔离全量（不要求每卡重复全量），记录实际失败与限制，禁止隐藏偶发失败：
 
@@ -46,3 +46,7 @@ git diff --check
 ## 备注
 
 依据[决定049](../decisions/049-V1工程收口首批故障隔离.md)；用户批准一次派发 121–123，逐卡实施，最终全量一次。
+
+实施时 `start` 增加可选退出回调，独立入口以原管道区分渠道故障与用户信号。另更新 `tests/test_headless_config_paths.py` 的既有启动替身和 stdout 断言以适配新入口文案。
+
+隔离定向 `tests/test_entrypoint_signals.py tests/test_telegram.py tests/test_v1_entrypoints.py tests/test_headless_config_paths.py` 为 84 通过，6 条既有 PTB 限流类型弃用警告。Ruff、任务一致性和 diff 检查通过。正式 Telegram 服务未参与验收。

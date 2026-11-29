@@ -188,6 +188,7 @@ class TelegramEntrance:
         self.runtime = runtime
         self._report = report
         self._thread = threading.Thread(target=self._thread_main, name="palbot-telegram")
+        self._on_unexpected_exit: Callable[[], None] | None = None
         self._closing = threading.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._shutdown: asyncio.Event | None = None
@@ -219,8 +220,9 @@ class TelegramEntrance:
         )
         self.runtime.register_view("telegram", self.view)
 
-    def start(self) -> None:
+    def start(self, *, on_unexpected_exit: Callable[[], None] | None = None) -> None:
         """启动独立线程和事件循环。"""
+        self._on_unexpected_exit = on_unexpected_exit
         self._thread.start()
 
     def close(self) -> None:
@@ -238,9 +240,16 @@ class TelegramEntrance:
         try:
             asyncio.run(self._run())
         except Exception as exc:
-            self._error("启动失败", exc)
+            self._error("服务异常退出", exc)
+        else:
+            if not self._closing.is_set():
+                message = "Telegram 服务意外结束。"
+                logger.warning("%s", message)
+                self._report(message)
         finally:
             self._loop = None
+            if not self._closing.is_set() and self._on_unexpected_exit is not None:
+                self._on_unexpected_exit()
 
     def _error(self, action: str, exc: BaseException) -> None:
         message = f"Telegram {action}（{_failure_reason(exc)}）。"

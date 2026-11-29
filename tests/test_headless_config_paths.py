@@ -52,7 +52,7 @@ def fake_entrypoint(events: Path) -> None:
             "key_names": sorted(runtime.dotenv_data),
         }
 
-        def start():
+        def start(**_kwargs):
             pending = events.with_suffix(".tmp")
             pending.write_text(json.dumps(data))
             pending.replace(events)
@@ -110,7 +110,7 @@ def run_fake(cwd: Path, home: Path, witness: Path, *args: str, overrides=None):
         child.send_signal(signal.SIGTERM)
         stdout, stderr = child.communicate(timeout=6)
         assert child.returncode == 0, (stdout, stderr)
-        assert "PalBot Telegram 已启动" in stdout
+        assert "PalBot Telegram 启动中" in stdout
         assert witness.with_suffix(".store-closed").exists()
         return result
 

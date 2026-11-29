@@ -20,6 +20,11 @@ def _run_telegram(dotenv_path: Path | None = None) -> None:
                 # 管道记住提前到达的信号，也能唤醒正在等待的主线程。
                 write(write_fd, b"\0")
 
+        def channel_stopped() -> None:
+            # 渠道线程只报告一次退出，ExitStack 会先回收线程再关闭管道。
+            if not stopping:
+                write(write_fd, b"\1")
+
         for signum in (signal.SIGTERM, signal.SIGINT):
             previous = signal.signal(signum, request_stop)
             resources.callback(signal.signal, signum, previous)
@@ -47,9 +52,10 @@ def _run_telegram(dotenv_path: Path | None = None) -> None:
             runtime.start(telegram.view)
             if stopping:
                 return
-            telegram.start()
-            print("PalBot Telegram 已启动。按 Ctrl+C 退出。")
-            read(read_fd, 1)
+            print("PalBot Telegram 启动中。按 Ctrl+C 退出。")
+            telegram.start(on_unexpected_exit=channel_stopped)
+            if read(read_fd, 1) == b"\1" and not stopping:
+                raise SystemExit(1)
         finally:
             runtime.stop()
 
