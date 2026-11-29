@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- 2026-11-29 用户确认开始 V1 工程体检。[task-120](docs/tasks/task-120.md) 已建卡，先只读全项目扫描及独立审查；[初始证据与范围](docs/research/palbot-v1-engineering-audit-scope.md)。暂不重构或增加功能，后续清理、模块化、文档/测试、开源发布待体检报告讨论。
+- 2026-11-29 [task-120](docs/tasks/task-120.md) 全项目工程体检已完成。[审查报告](docs/research/palbot-v1-engineering-audit.md) 与[逐文件覆盖矩阵](docs/research/palbot-v1-engineering-audit-coverage.md) 以 `58b32f6` 为基线。首轮隔离全量 1090 通过、1 项旧 TUI 测试偶发失败，复跑 1091 通过。三个故障路径已用合成数据复现，等待用户和 ChatGPT 审查，再决定是否建后续修复或整理任务。
 
 - 2026-11-29 真实使用反馈：用户确认新增显式异步记忆、按需被动检索及 Telegram 原生 commentary。见[本轮调研](docs/research/palbot-interaction-followup-2026-11-29.md)、[决定047](docs/decisions/047-显式记忆与按需被动召回.md)、[决定048](docs/decisions/048-Telegram原生Commentary展示.md)。task-117 至 task-119 均已验收，隔离全量 1091 项通过；不扩大到工程收口。MIRIX 内部记忆查看直接使用既有 /memory/components 与只读数据库，不另建功能卡。
 
@@ -198,7 +198,7 @@
 - [task-117](docs/tasks/task-117.md) | done | Telegram 原生 Commentary 正文展示
 - [task-118](docs/tasks/task-118.md) | done | 秘书异步 remember 显式记忆
 - [task-119](docs/tasks/task-119.md) | done | 被动记忆召回增加保守跳过决策
-- [task-120](docs/tasks/task-120.md) | todo | V1 工程体检：全项目只读审查与收口方案
+- [task-120](docs/tasks/task-120.md) | done | V1 工程体检：全项目只读审查与收口方案
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
@@ -242,7 +242,7 @@
 - 对话只在内存，不落盘；结果只取最后一句回复或失败原因，经 Inbox 送回派出它的父级。PalBot 退出即结束，不做恢复。
 - 工具与当前 Worker 相同（文件、Shell、网页），另加的派助手工具不在子助手白名单内。权限默认 turbo，不开 Seatbelt（决定 038）。并发默认 3，独立于五班座位。
 
-### V1 工程收口与质量治理（体检已建卡，后续尚未建卡）
+### V1 工程收口与质量治理（体检完成，后续待讨论）
 
 2026-11-28：用户确认将全项目工程体检与 GitHub 开源呈现列入后续计划。目标不是增加功能，而是让 PalBot 在保持现有行为和稳定性的前提下，源码清晰、易于维护、易于理解和部署，可作为高质量个人开源项目展示。可将 v0.1.0 作为候选发布里程碑（版本号及发布时间待定）。
 
@@ -255,5 +255,5 @@
 5. **文档与测试收口**：核对 README、AGENTS、STATE、guide、deployment、testing、历史任务与技术决定，整理过期路线图，保留已完成卡片及决定的原文。确认实际启动、配置、日志、MIRIX 运维和主要功能说明准确；检查测试重复、脆弱实现细节断言及关键流程覆盖，不以测试数量为唯一指标。
 6. **GitHub 开源发布准备**：清晰的产品定位、快速启动、真实 TUI/Telegram 截图或演示、准确的架构图、功能说明、依赖与平台限制、LICENSE/贡献说明/CI/版本发布（先核实已有内容）。参考 Pi、nanobot、OpenCode 等成熟项目的组织与展示方式，但保留 PalBot 本地个人秘书的定位和简洁性。演示资料只使用合成数据并移除凭据、私人会话与本地身份信息。
 
-执行边界：第一阶段只读体检已建 [task-120](docs/tasks/task-120.md)，后续仍为路线图，不代表具体重构方案获批；体检后按 AGENTS.md 进行 OSS 对照、独立审查、用户讨论、正式决定和分阶段任务卡。禁止借“全面优化”一次性重写系统，禁止为目录美观或企业级规范牺牲可维护性；保留现有业务合同、会话/任务/记忆持久数据和已确认的设计取舍。每阶段运行对应回归及项目隔离全量测试、ruff、check_tasks、diff check，必要时进行本机合成验收。发布版本须待实际稳定性、文档及开源授权核实后另行决定。
+执行边界：[task-120](docs/tasks/task-120.md) 已完成只读体检。后续仍为路线图，按 AGENTS.md 经独立审查和用户讨论后，再登记正式决定及分阶段任务卡。保留现有业务合同、会话/任务/记忆持久数据和已确认的设计取舍。每阶段运行对应回归及项目隔离全量测试、Ruff、任务一致性和 diff 检查，必要时进行本机合成验收。发布版本须待实际稳定性、文档及开源授权核实后另行决定。
 
