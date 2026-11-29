@@ -6,12 +6,34 @@ from unittest.mock import Mock
 
 import pytest
 
-from palbot import session
+from palbot import media, session
 from palbot.agent import build_system_prompt
+from palbot.compaction import projected_input
 from palbot.wire import build_input, format_recorded_time, make_stale_marker, to_wire
 
 RECORDED_AT = "2026-11-15T10:31:59.123456+08:00"
 PREFIX = "[2026-11-15 10:31 UTC+08:00]"
+
+
+def test_text_history_tool_result_and_compaction_ignore_unavailable_media(tmp_path, monkeypatch):
+    occupied = tmp_path / "occupied"
+    occupied.write_bytes(b"untouched")
+    monkeypatch.setattr(media, "DEFAULT_MEDIA_DIR", occupied)
+    previous = {"role": "assistant", "content": "已压缩的旧历史"}
+    user = {"role": "user", "content": "保留的文字"}
+    tool = {"type": "function_call_output", "call_id": "call_1",
+            "output": [{"type": "text", "text": "工具文字"}]}
+    expected_tool = {**tool, "output": [{"type": "input_text", "text": "工具文字"}]}
+    assert to_wire(user) == user
+    assert to_wire(tool) == expected_tool
+    assert build_input([previous, user, tool]) == [previous, user, expected_tool]
+    metadata = session.SessionMetadata(
+        boundaries={"closed": 1}, checkpoint=session.CompactionCheckpoint("closed", "概要"),
+    )
+    assert projected_input([previous, user, tool], metadata) == [
+        {"role": "user", "content": "[历史摘要，仅供回顾]\n概要"}, user, expected_tool,
+    ]
+    assert occupied.read_bytes() == b"untouched"
 
 
 @pytest.mark.parametrize(

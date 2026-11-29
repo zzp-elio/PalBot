@@ -1,8 +1,10 @@
 import io
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
+from palbot import media
 from palbot.media import MediaStore, detect_mime_type
 
 
@@ -25,7 +27,9 @@ def test_detect_mime_type():
 
 
 def test_media_store_save_image_and_deduplication(tmp_path: Path):
-    store = MediaStore(base_dir=tmp_path)
+    base = tmp_path / "store"
+    store = MediaStore(base_dir=base)
+    assert store.read_bytes("sha256:absent") is None and not base.exists()
 
     # 1. 创建一张测试 PNG
     img = Image.new("RGB", (100, 200), color=(10, 20, 30))
@@ -53,7 +57,43 @@ def test_media_store_save_image_and_deduplication(tmp_path: Path):
     # 3. 通过 get_file 读取
     found_file = store.get_file(ref1["media_id"])
     assert found_file == blob_path
-    assert store.read_bytes(ref1["media_id"]) == png_data
+    assert MediaStore(base).read_bytes(ref1["media_id"]) == png_data
+
+
+@pytest.mark.parametrize("redirected", ["base", "blobs", "meta"])
+def test_durable_media_refuses_directory_symlinks(tmp_path, redirected):
+    base = tmp_path / "store"
+    other = tmp_path / "other"
+    other.mkdir()
+    link = base
+    if redirected != "base":
+        base.mkdir()
+        link = base / redirected
+    link.symlink_to(other, target_is_directory=True)
+
+    with pytest.raises(OSError, match="重定向"):
+        MediaStore(base, durable=True)
+    with pytest.raises(OSError, match="重定向"):
+        MediaStore(base).save_file(b"synthetic payload", filename="payload.png", durable=True)
+    assert list(other.iterdir()) == []
+
+
+def test_durable_media_save_publishes_and_syncs_both_assets(tmp_path, monkeypatch):
+    synced = []
+    sync = media.sync_directory
+
+    def record(path):
+        sync(path)
+        synced.append(path)
+
+    monkeypatch.setattr(media, "sync_directory", record)
+    base = tmp_path / "store"
+    store = MediaStore(base, durable=True)
+    ref = store.save_file(b"synthetic payload", filename="payload.bin", durable=True)
+    assert store.read_bytes(ref["media_id"]) == b"synthetic payload"
+    assert [path.suffix for path in store.blobs_dir.iterdir()] == [".bin"]
+    assert [path.suffix for path in store.meta_dir.iterdir()] == [".json"]
+    assert synced == [store.blobs_dir, store.meta_dir, base, tmp_path]
 
 
 def test_media_store_save_audio(tmp_path: Path):

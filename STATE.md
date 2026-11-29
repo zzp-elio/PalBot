@@ -6,6 +6,8 @@
 
 ## 当前焦点
 
+- 2026-11-29 决定049首批故障隔离已完成。[task-121](docs/tasks/task-121.md) Telegram 独立入口失效退出、[task-122](docs/tasks/task-122.md) 损坏定时规则隔离、[task-123](docs/tasks/task-123.md) 纯文字链路隔离分别通过定向 84、53、184 项。统一隔离全量 1111 项通过，6 条既有 PTB 弃用提示，Ruff、任务一致性与差异检查通过。等待 ChatGPT 批量复审。
+
 - 2026-11-29 用户认可[体检独立复审](docs/research/palbot-v1-engineering-audit-review.md)及[决定049](docs/decisions/049-V1工程收口首批故障隔离.md)，批准 task-121～123 首批小修复，一次派发，逐卡认领、定向验收和独立提交，最后统一隔离全量。F4 观察、F5 待旧架构/测试治理，R1/R2 暂不做；后续模块化、文档和发布另批讨论。
 
 - 2026-11-29 [task-120](docs/tasks/task-120.md) 全项目工程体检已完成。[审查报告](docs/research/palbot-v1-engineering-audit.md) 与[逐文件覆盖矩阵](docs/research/palbot-v1-engineering-audit-coverage.md) 以 `58b32f6` 为基线。首轮隔离全量 1090 通过、1 项旧 TUI 测试偶发失败，复跑 1091 通过。三个故障路径已用合成数据复现，等待用户和 ChatGPT 审查，再决定是否建后续修复或整理任务。
@@ -203,7 +205,7 @@
 - [task-120](docs/tasks/task-120.md) | done | V1 工程体检：全项目只读审查与收口方案
 - [task-121](docs/tasks/task-121.md) | done | Telegram独立入口失效退出
 - [task-122](docs/tasks/task-122.md) | done | 定时规则加载故障隔离
-- [task-123](docs/tasks/task-123.md) | todo | 纯文字链路与媒体存储解耦
+- [task-123](docs/tasks/task-123.md) | done | 纯文字链路与媒体存储解耦
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）

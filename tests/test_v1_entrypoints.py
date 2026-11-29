@@ -14,12 +14,12 @@ import pytest
 from telegram import Update
 from telegram.error import BadRequest, RetryAfter, TimedOut
 
-from palbot import __main__
+from palbot import __main__, media
 from palbot import runtime as runtime_module
 from palbot import telegram as telegram_module
 from palbot.jobs import SharedShellJobs
 from palbot.runtime import Runtime, TurnView, open_runtime
-from palbot.session import append_items
+from palbot.session import append_items, load_history
 from palbot.task_messages import AgentInbox
 from palbot.task_schema import V1_SCHEMA_V11
 from palbot.task_store import TaskStoreError, V1TaskStore
@@ -31,7 +31,7 @@ from palbot.worker_shell import group_alive
 from tests.test_runtime import reply, turn, until
 from tests.test_telegram import _FAKE_TOKEN, _OWNER, attach_fake_bot, fake_environment
 from tests.test_telegram_durable_inbox import incoming
-from tests.test_telegram_media import media_update, photo
+from tests.test_telegram_media import media_update, photo, png
 from tests.test_v1_worker import delegate, wait_for
 
 
@@ -78,6 +78,71 @@ def test_production_entry_uses_one_v1_backend_and_preserves_old_files(monkeypatc
     with open_runtime(mode) as reopened:
         assert len(reopened.history) == 1
         assert not reopened.agent_inbox.pending()
+
+
+@pytest.mark.parametrize("channel", ["tui", "telegram"])
+@pytest.mark.parametrize("blocked", ["file", "mkdir"])
+def test_text_turn_replies_with_unavailable_media(monkeypatch, tmp_path, channel, blocked):
+    fake_environment(monkeypatch, tmp_path, telegram=False)
+    media_dir = tmp_path / "media-unavailable"
+    monkeypatch.setattr(media, "DEFAULT_MEDIA_DIR", media_dir)
+    if blocked == "file":
+        media_dir.write_bytes(b"keep this fixture")
+    else:
+        mkdir = Path.mkdir
+
+        def deny_media_mkdir(path, *args, **kwargs):
+            if path.is_relative_to(media_dir):
+                raise PermissionError("fixture media directory cannot be created")
+            return mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", deny_media_mkdir)
+
+    path = tmp_path / "main.jsonl"
+    append_items(path, [{"role": "assistant", "content": "已有文字历史"}], durable=True)
+    requests = []
+
+    def create(**kwargs):
+        requests.append(kwargs["input"])
+        return turn(reply("纯文字最终答复"))
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    monkeypatch.setattr(runtime_module, "OpenAI", lambda **_: client)
+
+    async def drive():
+        with open_runtime(channel) as runtime:
+            store = runtime.agent_inbox.store
+            if channel == "telegram":
+                bot, adapter = attach_fake_bot(runtime)
+                runtime.start(adapter.view)
+                await adapter.on_message(incoming(1, "故障下的纯文字"), None)
+                await until(lambda: "纯文字最终答复" in bot.texts)
+                assert adapter._inbox.offset(adapter._scope) == 2
+            else:
+                replies, notices = [], []
+                view = TurnView(reply=replies.append, notice=notices.append)
+                runtime.start(view)
+                picture = tmp_path / "picture.png"
+                picture.write_bytes(png("red"))
+                assert not runtime.submit("附件保存应失败", view, [picture])
+                assert notices and not messages(store) and not requests
+                runtime.submit("故障下的纯文字", view)
+                await until(lambda: replies == ["纯文字最终答复"])
+                assert len(notices) == 1
+            [incoming_row] = messages(store)
+            assert incoming_row["state"] == "handled"
+
+    asyncio.run(drive())
+    [request] = requests
+    assert request[0]["content"] == "已有文字历史"
+    assert request[-1]["content"].endswith("故障下的纯文字")
+    _, user, answer = load_history(path, durable=True)
+    assert user["content"] == "故障下的纯文字"
+    assert answer["content"][0]["text"] == "纯文字最终答复"
+    if blocked == "file":
+        assert media_dir.read_bytes() == b"keep this fixture"
+    else:
+        assert not media_dir.exists()
 
 
 def test_telegram_runtime_opens_existing_v11_ledger(monkeypatch, tmp_path):
@@ -203,7 +268,6 @@ def test_restart_prepares_media_before_text_and_preserves_native_quote(
     tmp_path, monkeypatch, preparation, caplog,
 ):
     caplog.set_level(logging.INFO)
-    from tests.test_telegram_media import png
 
     avatar = tmp_path / "image.png"
     avatar.write_bytes(png("red"))

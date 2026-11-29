@@ -147,6 +147,11 @@ class MediaStore:
         self.base_dir = Path(base_dir) if base_dir else DEFAULT_MEDIA_DIR
         self.blobs_dir = self.base_dir / "blobs"
         self.meta_dir = self.base_dir / "meta"
+        # 普通入箱和请求投影都可持有存储对象，媒体写入前无需创建目录。
+        if durable:
+            self._prepare_directories(durable=True)
+
+    def _prepare_directories(self, *, durable: bool) -> None:
         if durable and any(path.is_symlink() for path in (
             self.base_dir, self.blobs_dir, self.meta_dir,
         )):
@@ -203,6 +208,7 @@ class MediaStore:
             elif ext == ".mp3":
                 detected_mime = "audio/mpeg"
 
+        self._prepare_directories(durable=durable)
         blob_path = self.blobs_dir / f"{digest}{ext}"
         if durable:
             self._publish(blob_path, data)

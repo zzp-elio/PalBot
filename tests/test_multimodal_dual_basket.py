@@ -512,6 +512,6 @@ def test_tui_attachment_click_updates_status_and_excludes_removed_media(
             prefix = format_recorded_time(item["recorded_at"])
             assert prefix and item["role"] == "user" and item["content"] == "只发文字"
             assert calls == [[{"role": "user", "content": f"{prefix} 只发文字"}]]
-            assert not list(store.blobs_dir.iterdir())
+            assert not media_dir.exists()
 
     asyncio.run(run())

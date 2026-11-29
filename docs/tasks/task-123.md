@@ -1,7 +1,7 @@
 ---
 id: task-123
 title: 纯文字链路与媒体存储解耦
-status: todo
+status: done
 depends_on: [task-122]
 created: 2026-11-29
 ---
@@ -26,9 +26,9 @@ src/palbot/media.py、wire.py；必要的直接相关调用方 runtime.py/agent.
 
 ## 验收标准
 
-- [ ] 合成媒体目录被普通文件占用或创建失败时，纯文本从真实持久 Inbox/JSONL 到 fake Responses API 完整回合并收到回复；不能只测 create_multimodal_message。至少覆盖本地和 Telegram 纯文本共享投影，既有文字历史及压缩投影不因无关媒体 I/O 失败。
-- [ ] 合法附件实际保存时创建目录，已有资产引用仍可读；实际附件保存失败明确报告、无伪成功；durable 保存、符号链接拒绝、fsync、Telegram 媒体恢复、STT 和多模态格式回归通过。
-- [ ] 121–123 累计隔离全量、Ruff、任务一致性、diff 检查通过或诚实记录失败及重跑。各卡独立提交，最后报告 3 个 SHA、全量结果及是否存在实际回归。不触碰正式服务。
+- [x] 媒体目录被普通文件占用或禁止创建时，本地和 Telegram 纯文本分别经过持久 Inbox、JSONL、假 Responses 和最终回复。文字历史、工具文字和压缩摘要投影通过。
+- [x] 合法附件才按需建目录，已有引用可读。真实附件写入失败会报错、拒绝入箱。durable 保存、符号链接拒绝、fsync、Telegram 媒体恢复、STT 和多模态格式回归通过。
+- [x] 121–123 各卡独立提交。累计隔离全量 1111 项通过，Ruff、任务一致性和 diff 检查通过。正式服务未参与验收。
 
 每卡运行对应隔离定向回归、Ruff、任务一致性与 diff 检查；三卡全部完成后统一运行隔离全量（不要求每卡重复全量），记录实际失败与限制，禁止隐藏偶发失败：
 
@@ -46,3 +46,9 @@ git diff --check
 ## 备注
 
 依据[决定049](../decisions/049-V1工程收口首批故障隔离.md)。本批完成后由 ChatGPT 复审，再确定历史遗留清理卡。
+
+在媒体 I/O 边界去除普通构造的建目录副作用。已核对 `wire.to_wire/build_input`、压缩投影和 `MemorySync` 构造使用同一无 I/O 的普通 MediaStore。Telegram 保留 durable 构造及保存前的重定向检查，原子发布与目录同步沿用原路径。
+
+首轮隔离定向 181 通过、1 失败。`tests/test_multimodal_dual_basket.py` 原先枚举空媒体目录，依赖构造副作用，已改为断言纯文字不创建目录。含已有 durable 磁盘错误和重定向测试的定向复跑 184 项通过，6 条既有 PTB 弃用提示。
+
+批次以 `8b6084a` 为起点。三卡完成后共跑一次 `sh scripts/test_background_workflow.sh tests`，1111 项通过、0 失败、0 跳过，133.75 秒，6 条既有 PTB 弃用提示。见证的 556 个测试 PID 及 191 个进程组均无残留。Ruff、122 张任务卡一致性和批次 diff 检查通过。测试使用隔离环境、假 Responses 和假 Telegram，未访问正式服务或数据。
