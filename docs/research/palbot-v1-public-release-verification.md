@@ -16,3 +16,10 @@
 日常浏览和开发可在 VS Code 打开发行 worktree。原目录所有本地文档保留。若另行决定整合原文档，先在私有目录分别备份跟踪补丁和未跟踪文件，校验备份，再在独立 worktree 逐项合并三处相交文档。原目录在无写入进程、工作树干净并核对备份后才能快进。
 
 正式升级时从新干净目录检出已验证的发布 Tag，先 `uv sync --locked` 验证依赖与帮助入口。由用户安排停写、SQLite 一致备份以及会话 JSONL 和配置备份，再切换正式启动入口。完整步骤见[后台任务与恢复指南](../guide/06-background-workflow.md)。
+
+## 候选验收
+
+- 本机候选 `649cfef` 隔离全量 1110 项通过，耗时 129.67 秒，6 条既有 PTB 弃用提示。570 个测试进程、198 个进程组均无残留。Ruff、141 张任务卡一致性及 diff 检查通过。
+- 离线构建 sdist/wheel，实查 SPDX MIT、PalBot 根 LICENSE、nanobot 完整许可及四份包内资源。在无源码路径的临时环境验证两种帮助入口、资源和技能安装、旧 JSONL 只读、默认 Worker 与 Shell 子进程、SQLite/JSONL 结算及秘书回报。51 个模块各有唯一安装来源。
+- README 只更新 MIT 徽章和项目状态段，架构图、快速启动及其余内容与 ChatGPT 版一致。GitHub 当时已识别 MIT，仓库简介和七个 Topics 已核对。
+- `649cfef` 的 GitHub Actions 实际通过，1110 项、6 条既有提示，离线构建通过，日志脱敏复扫零告警。[预检 CI](https://github.com/zzp-elio/PalBot/actions/runs/46258765974)

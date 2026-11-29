@@ -246,7 +246,7 @@
 - [task-138](docs/tasks/task-138.md) | done | 项目许可与第三方版权通知
 - [task-139](docs/tasks/task-139.md) | done | 公开历史与隐私最终核查
 - [task-140](docs/tasks/task-140.md) | done | 原工作区安全收口方案
-- [task-141](docs/tasks/task-141.md) | doing | 发布前展示与最终验收
+- [task-141](docs/tasks/task-141.md) | done | 发布前展示与最终验收
 - [task-142](docs/tasks/task-142.md) | todo | V1正式公开与Release
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 

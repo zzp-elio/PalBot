@@ -1,7 +1,7 @@
 ---
 id: task-141
 title: 发布前展示与最终验收
-status: doing
+status: done
 depends_on: [task-140]
 created: 2026-11-29
 ---
@@ -28,8 +28,8 @@ README.md 最小更新、可选脱敏 docs/assets、发布报告、必要管理�
 
 ## 验收标准
 
-- [ ] 测试、构建、CI、展示与许可实际核实；列发布候选 SHA、已知限制、未确认项目，未通过时不发布。
-- [ ] 运行相关定向检查及任务一致性、diff 检查；141 统一运行全量隔离、Ruff、构建与 CI 核对。
+- [x] 测试、构建、CI、展示与许可实际核实；列发布候选 SHA、已知限制、未确认项目，未通过时不发布。
+- [x] 运行相关定向检查及任务一致性、diff 检查；141 统一运行全量隔离、Ruff、构建与 CI 核对。
 
 ## 不要做的事
 
@@ -39,3 +39,5 @@ README.md 最小更新、可选脱敏 docs/assets、发布报告、必要管理�
 
 [决定053](../decisions/053-V1正式开源与发布.md)；[发布方案](../research/palbot-v1-public-release-plan.md)。用户希望一次派发。若卡片有重大阻断，按 AGENTS 标 blocked，不绕过依赖；可先完成不依赖该阻断的只读准备并如实报告。
 
+
+README 最小调整仅涉及 MIT 徽章与项目状态；仓库简介、七个 Topics 和 GitHub MIT 识别已核对。649cfef 本机及 GitHub CI 均 1110 项通过，Ruff、任务检查、离线构建通过。独立 wheel 验证两份许可、资源和真实 Worker/Shell 合成链路。正式打 Tag 前另核对将发布提交自身的 CI。[预检 CI](https://github.com/zzp-elio/PalBot/actions/runs/46258765974)。
