@@ -1,7 +1,7 @@
 ---
 id: task-142
 title: V1正式公开与Release
-status: doing
+status: done
 depends_on: [task-141]
 created: 2026-11-29
 ---
@@ -28,8 +28,8 @@ created: 2026-11-29
 
 ## 验收标准
 
-- [ ] 发布操作前所有门槛有明确证据；公开后提供真实仓库和 Release 地址及 CI、tag SHA；未公开则如实报告原因，不虚报。
-- [ ] 运行相关定向检查及任务一致性、diff 检查；141 统一运行全量隔离、Ruff、构建与 CI 核对。
+- [x] 发布操作前所有门槛有明确证据；公开后提供真实仓库和 Release 地址及 CI、tag SHA；未公开则如实报告原因，不虚报。
+- [x] 运行相关定向检查及任务一致性、diff 检查；141 统一运行全量隔离、Ruff、构建与 CI 核对。
 
 ## 不要做的事
 
@@ -39,3 +39,5 @@ created: 2026-11-29
 
 [决定053](../decisions/053-V1正式开源与发布.md)；[发布方案](../research/palbot-v1-public-release-plan.md)。用户希望一次派发。若卡片有重大阻断，按 AGENTS 标 blocked，不绕过依赖；可先完成不依赖该阻断的只读准备并如实报告。
 
+
+原仓库已公开，保留完整历史。附注 Tag v0.1.0 解引用为 19d195bdae010fb3eee09563d983b59799827fad，[精确提交 CI](https://github.com/zzp-elio/PalBot/actions/runs/46259102207) 与匿名访问均验证成功。[正式 Release](https://github.com/zzp-elio/PalBot/releases/tag/v0.1.0) 已发布，GitHub 源码包携带两份原样许可。原工作区 20 项修改仍与实施前指纹一致，未启动或重启服务。

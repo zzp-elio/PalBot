@@ -23,3 +23,9 @@
 - 离线构建 sdist/wheel，实查 SPDX MIT、PalBot 根 LICENSE、nanobot 完整许可及四份包内资源。在无源码路径的临时环境验证两种帮助入口、资源和技能安装、旧 JSONL 只读、默认 Worker 与 Shell 子进程、SQLite/JSONL 结算及秘书回报。51 个模块各有唯一安装来源。
 - README 只更新 MIT 徽章和项目状态段，架构图、快速启动及其余内容与 ChatGPT 版一致。GitHub 当时已识别 MIT，仓库简介和七个 Topics 已核对。
 - `649cfef` 的 GitHub Actions 实际通过，1110 项、6 条既有提示，离线构建通过，日志脱敏复扫零告警。[预检 CI](https://github.com/zzp-elio/PalBot/actions/runs/46258765974)
+
+## 正式发布
+
+现有 [PalBot 仓库](https://github.com/zzp-elio/PalBot) 已于 2026-11-29 公开，开发历史保留。`v0.1.0` 是附注 Tag，解引用指向 `19d195bdae010fb3eee09563d983b59799827fad`。该精确提交的 [GitHub Actions](https://github.com/zzp-elio/PalBot/actions/runs/46259102207) 通过 Ruff、141 张任务卡一致性、1110 项隔离全量及离线构建，6 条既有 PTB 弃用提示。该次 CI 日志和发布差异复扫零告警。
+
+[正式 Release](https://github.com/zzp-elio/PalBot/releases/tag/v0.1.0) 不是草稿或预发行。匿名 Git 查询、Release 页面和源码下载均通过，GitHub 源码归档中两份许可与仓库内容逐字节一致。Release 使用 GitHub 提供的源码归档。安装和生产切换按上方升级步骤由用户另行安排。

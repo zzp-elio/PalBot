@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- v0.1.0 的本机隔离验收与预检 CI 已通过。当前核验将打 Tag 的提交自身的 CI，随后按 [task-142](docs/tasks/task-142.md) 公开现有仓库并建立 Release。
+- 2026-11-29 原 [PalBot 仓库](https://github.com/zzp-elio/PalBot) 已正式公开，[v0.1.0](https://github.com/zzp-elio/PalBot/releases/tag/v0.1.0) Tag 指向 `19d195b`，发布提交 CI 1110 项通过。task-138～142 均完成，许可、隐私及工作区保护详见[发布核验](docs/research/palbot-v1-public-release-verification.md)。正式服务升级另行安排。
 
 - 用户已确认 PalBot 自有内容的 MIT 授权及版权主体，同意现有 Git 历史中的非匿名提交身份与普通开发路径随仓库公开。[task-138](docs/tasks/task-138.md) 已核验 PalBot 与 nanobot 两份许可进入构建产物。最终隐私复扫、验收与发布继续按 139～142 执行，原工作区本地文档保留。
 
@@ -249,7 +249,7 @@
 - [task-139](docs/tasks/task-139.md) | done | 公开历史与隐私最终核查
 - [task-140](docs/tasks/task-140.md) | done | 原工作区安全收口方案
 - [task-141](docs/tasks/task-141.md) | done | 发布前展示与最终验收
-- [task-142](docs/tasks/task-142.md) | doing | V1正式公开与Release
+- [task-142](docs/tasks/task-142.md) | done | V1正式公开与Release
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
