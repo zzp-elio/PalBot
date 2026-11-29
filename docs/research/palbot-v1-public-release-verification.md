@@ -8,3 +8,11 @@
 - 以已加入 PalBot MIT 的 `87bbbcd` 为预检点，Git 可达 121 个提交、1,588 个具名 blob。Gitleaks 8.30.1 对历史补丁、跟踪树快照和已有三次 Actions 日志全脱敏扫描，零告警。自定义规则匹配的 token 和 DSN 来自合成测试，环境模板和文档的密钥赋值均为占位内容。未识别出真实凭据或真实会话、库、运行日志、图片及模型权重。后续发布差异和最终候选 CI 日志仍须复扫。公开后 Actions 日志也对外可见。[GitHub 可见性说明](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/setting-repository-visibility)
 - 纳入构建的是 PalBot 源码、提示词、内置技能及两份许可。依赖包、模型权重、MIRIX 和其他服务保持单独交付。原有第三方证据见[候选验收](palbot-v1-release-readiness.md)。已确认的 nanobot 重合通过完整上游许可和来源注明处理，本次复查未发现新增权属问题。
 - `.gitignore` 验证了 `.env`、`.env.local`、`.env.production.local` 和部署 `*.env` 的忽略规则，同时保留根目录和子目录下的 `.env.example` 及配置样例。
+
+## 原工作区保护与升级
+
+原工作区共有 10 项跟踪文件变化（含两个删除）及 10 项未跟踪文档，暂存区为空。所有内容的本机指纹与上批一致。与候选差异相交的文件是 `STATE.md`、`docs/decisions/README.md`、`docs/research/README.md`，无未跟踪路径冲突。只读试算确认直接套用补丁会在 `STATE.md` 失败。进程和默认 Telegram LaunchAgent 只做了只读查询。
+
+日常浏览和开发可在 VS Code 打开发行 worktree。原目录所有本地文档保留。若另行决定整合原文档，先在私有目录分别备份跟踪补丁和未跟踪文件，校验备份，再在独立 worktree 逐项合并三处相交文档。原目录在无写入进程、工作树干净并核对备份后才能快进。
+
+正式升级时从新干净目录检出已验证的发布 Tag，先 `uv sync --locked` 验证依赖与帮助入口。由用户安排停写、SQLite 一致备份以及会话 JSONL 和配置备份，再切换正式启动入口。完整步骤见[后台任务与恢复指南](../guide/06-background-workflow.md)。
