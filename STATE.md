@@ -6,6 +6,8 @@
 
 ## 当前焦点
 
+- 2026-11-29 ChatGPT 独立确认 133–137 候选验收及 GitHub CI 1110 项通过；用户确认直接开源现有仓库并由 ChatGPT 主导 README。新版 README 已提交，登记[决定053](docs/decisions/053-V1正式开源与发布.md)、[发布方案](docs/research/palbot-v1-public-release-plan.md)与 task-138～142。先核实许可与第三方通知、公开隐私范围、原工作区保护、最终 CI；真实阻断未解决不得公开。Codex 保留反审权，不重新设计 README、不改业务、不部署正式服务。
+
 - task-133～137 候选验收已完成。隔离全量 1110 项通过，独立 wheel 的资源及 Worker/Shell 回报链通过。[发布验收](docs/research/palbot-v1-release-readiness.md)记录公开前的隐私、第三方通知和许可待决事项。
 
 - 2026-11-29 ChatGPT 独立复审 128–132 认可收口（1110 项及 wheel 本机验收未独立复跑）。用户确认进入文档测试与发布准备，[决定052](docs/decisions/052-V1文档测试与发布准备.md)、[预审范围](docs/research/palbot-v1-release-preparation-scope.md)，task-133～137 一次派发、逐卡提交、最终统一验收。原 checkout 落后且有未提交修改，先只读核查并保护，未经确认不覆盖；独立 worktree 可继续。许可证/公开/Release/生产升级另行决定。
@@ -239,6 +241,11 @@
 - [task-135](docs/tasks/task-135.md) | done | 无凭据基础CI
 - [task-136](docs/tasks/task-136.md) | done | README与项目展示准备
 - [task-137](docs/tasks/task-137.md) | done | 发布安全与候选版本验收
+- [task-138](docs/tasks/task-138.md) | todo | 项目许可与第三方版权通知
+- [task-139](docs/tasks/task-139.md) | todo | 公开历史与隐私最终核查
+- [task-140](docs/tasks/task-140.md) | todo | 原工作区安全收口方案
+- [task-141](docs/tasks/task-141.md) | todo | 发布前展示与最终验收
+- [task-142](docs/tasks/task-142.md) | todo | V1正式公开与Release
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
@@ -296,6 +303,7 @@
 6. **GitHub 开源发布准备**：清晰的产品定位、快速启动、真实 TUI/Telegram 截图或演示、准确的架构图、功能说明、依赖与平台限制、LICENSE/贡献说明/CI/版本发布（先核实已有内容）。参考 Pi、nanobot、OpenCode 等成熟项目的组织与展示方式，但保留 PalBot 本地个人秘书的定位和简洁性。演示资料只使用合成数据并移除凭据、私人会话与本地身份信息。
 
 执行边界：[task-120](docs/tasks/task-120.md) 已完成只读体检；task-121～123 已完成；124～127 已完成，经调用审查退役证实无用的 Telegram 接线和辅助包装，保留有独立合同的旧 Runtime/TUI 构造。128～132 已完成源码目录整理和安装包验证；133～137 已完成文档、CI、合成展示和候选验收，正式许可、公开范围及发布仍待用户确认。保留现有业务合同、会话/任务/记忆持久数据和已确认的设计取舍。每阶段运行对应回归及项目隔离全量测试、Ruff、任务一致性和 diff 检查，必要时进行本机合成验收。发布版本须待实际稳定性、文档及开源授权核实后另行决定。
+
 
 
 
