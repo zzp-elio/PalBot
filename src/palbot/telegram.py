@@ -10,7 +10,6 @@ import queue
 import sqlite3
 import threading
 import time
-from collections import deque
 from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import CancelledError, TimeoutError
 from contextlib import contextmanager, nullcontext, suppress
@@ -49,12 +48,11 @@ from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView
 from palbot.task_messages import user_payload
 from palbot.task_store import TaskStoreError
 from palbot.telegram_format import MESSAGE_LIMIT, format_short_message
-from palbot.telegram_inbox import Receipt, TelegramInbox
+from palbot.telegram_inbox import TelegramInbox
 from palbot.telegram_media import (
     MediaRejected,
     download_attachments,
     media_descriptor,
-    receive_attachments,
 )
 from palbot.tools import (
     ApprovalDecision,
@@ -165,12 +163,6 @@ class _PendingApproval:
     message_id: int | None = None
 
 
-@dataclass
-class _Incoming:
-    messages: list[Message]
-    ready_at: float
-
-
 @dataclass(frozen=True)
 class _Outgoing:
     delivery_id: str
@@ -184,6 +176,8 @@ class TelegramEntrance:
     def __init__(
         self, config: TelegramConfig, runtime: Runtime, report: Callable[[str], None],
     ) -> None:
+        if runtime.agent_inbox is None:
+            raise TaskStoreError("Telegram 拉取需要任务账本")
         self.config = config
         self.runtime = runtime
         self._report = report
@@ -193,14 +187,12 @@ class TelegramEntrance:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._shutdown: asyncio.Event | None = None
         self._app: Application | None = None
-        self._inbox = (TelegramInbox(runtime.agent_inbox.store, runtime.v1_tasks)
-                       if runtime.agent_inbox is not None else None)
+        self._inbox = TelegramInbox(runtime.agent_inbox.store, runtime.v1_tasks)
         self._scope = f"{config.token.partition(':')[0]}:{config.owner_id}"
         self._sending = asyncio.Lock()
         self._outbound: set[asyncio.Task] = set()
         self._outgoing: queue.Queue[_Outgoing] = queue.Queue(maxsize=_MAX_QUEUED_REPLIES)
         self._sender: asyncio.Task[None] | None = None
-        self._incoming: deque[_Incoming] = deque()
         self._receiver: asyncio.Task[None] | None = None
         self._pending: _PendingApproval | None = None
         self._turn_active = False
@@ -300,8 +292,6 @@ class TelegramEntrance:
             await app.bot.shutdown()
 
     async def _poll_updates(self, app: Application) -> None:
-        if self._inbox is None:
-            raise TaskStoreError("Telegram 拉取需要任务账本")
         await app.start()
         self._app = app
         self._flush_outgoing()
@@ -324,7 +314,6 @@ class TelegramEntrance:
 
     async def _poll_durable(self, app: Application) -> None:
         """远端确认只依据已提交的游标，不经过 PTB 内存确认层。"""
-        assert self._inbox is not None
         self._scope = f"{app.bot.id}:{self.config.owner_id}"
         await app.bot.delete_webhook(drop_pending_updates=False)
         self._queue_preparing()
@@ -353,7 +342,6 @@ class TelegramEntrance:
                     last_error = None
 
     async def _poll_once(self, app: Application) -> None:
-        assert self._inbox is not None
         updates = await app.bot.get_updates(
             offset=self._inbox.offset(self._scope), timeout=15,
             allowed_updates=["message", "callback_query"],
@@ -404,21 +392,18 @@ class TelegramEntrance:
         return {"kind": "input", "source_id": source, "text": text, "meta": meta, "media": media}
 
     async def _receive_update(self, update: Update) -> None:
-        authorized = self._authorized(update)
-        envelope = self._envelope(update) if authorized and self._inbox is not None else None
-        receipt = Receipt(accepted=authorized)
-        if self._inbox is not None:
-            dispatch = self.runtime.v1_dispatch
-            lock = (dispatch.jobs.permit_lock
-                    if dispatch and envelope and envelope.get("stop") else nullcontext())
-            with lock:
-                receipt = self._inbox.receive(self._scope, update.update_id, envelope)
-            event(logger, "telegram.receipt",
-                  level=logging.INFO if receipt.accepted else logging.DEBUG,
-                  outcome=receipt.outcome, message_id=receipt.message_id, state=receipt.state,
-                  kind=envelope["kind"] if envelope else None)
-            if dispatch is not None and receipt.stop and (target := receipt.stop.get("target")):
-                dispatch.notify_stop(target.task_id, receipt.stop)
+        envelope = self._envelope(update) if self._authorized(update) else None
+        dispatch = self.runtime.v1_dispatch
+        lock = (dispatch.jobs.permit_lock
+                if dispatch and envelope and envelope.get("stop") else nullcontext())
+        with lock:
+            receipt = self._inbox.receive(self._scope, update.update_id, envelope)
+        event(logger, "telegram.receipt",
+              level=logging.INFO if receipt.accepted else logging.DEBUG,
+              outcome=receipt.outcome, message_id=receipt.message_id, state=receipt.state,
+              kind=envelope["kind"] if envelope else None)
+        if dispatch is not None and receipt.stop and (target := receipt.stop.get("target")):
+            dispatch.notify_stop(target.task_id, receipt.stop)
         if not receipt.accepted:
             return
         if update.callback_query is not None:
@@ -426,7 +411,7 @@ class TelegramEntrance:
                 await update.callback_query.answer(self.runtime.stop_notice(receipt.stop["status"]))
             else:
                 await self._apply_callback(update)
-        elif self._inbox is not None and envelope is not None:
+        elif envelope is not None:
             self.runtime.mark_spoke(self.view, channel="telegram")
             if receipt.stop is not None:
                 self.post(self.runtime.stop_notice(receipt.stop["status"]))
@@ -436,8 +421,6 @@ class TelegramEntrance:
                 self._queue_preparing()
             else:
                 self.runtime.wake_inbox()
-        elif update.message is not None:
-            self._receive_local(update.message)
 
     async def _register_commands(self, app: Application) -> None:
         try:
@@ -462,24 +445,12 @@ class TelegramEntrance:
         """先确认 owner 身份，再处理命令或按顺序接收输入。"""
         await self._receive_update(update)
 
-    def _receive_local(self, message: Message) -> None:
-        text = (message.text or "").strip()
-        if text and self._handle_command(text):
-            return
-        if text and self._receiver is None:
-            self.runtime.submit(text, self.view)
-        elif text or message.media_group_id or any((
-            message.photo, message.voice, message.audio, message.document,
-            message.video, message.video_note, message.animation,
-        )):
-            self._queue_incoming(message)
-
-    def _handle_command(self, text: str) -> bool:
+    def _handle_command(self, text: str) -> None:
         command, *arguments = text.split()
         command = command.partition("@")[0]
         if command in _RETIRED_COMMANDS:
             self.post("该旧命令已退役。请用 /tasks、/task 或直接告诉秘书需要什么。")
-            return True
+            return
         if command in ("/start", "/help"):
             self.runtime.mark_spoke(self.view, channel="telegram")
             commands = _TASK_COMMANDS if self.runtime.v1_tasks else ()
@@ -493,24 +464,16 @@ class TelegramEntrance:
         )) is not None:
             if command == "/cancel":
                 self._end_turn()
-                deferred = [batch.messages[0].text for batch in self._incoming
-                            if batch.messages[0].text]
-                if self._inbox is not None:
-                    ids = [item["id"] for item in self._inbox.preparing(self._scope)]
-                    self._inbox.fail(ids, "用户取消附件")
-                    self.runtime.wake_inbox()
+                ids = [item["id"] for item in self._inbox.preparing(self._scope)]
+                self._inbox.fail(ids, "用户取消附件")
+                self.runtime.wake_inbox()
                 receiver = self._cancel_incoming()
-                for pending_text in deferred:
-                    self.runtime.submit(pending_text.strip(), self.view)
                 if receiver is not None and notice == "当前没有进行中的回合。":
                     notice = "已取消待接收的附件。"
             self.post(notice)
-        else:
-            return False
-        return True
 
     def _queue_preparing(self) -> None:
-        if self._receiver is None and self._app is not None and self._inbox:
+        if self._receiver is None and self._app is not None:
             self._receiver = self._track(self._receive_in_order())
 
     async def _prepare_saved(self) -> None:
@@ -570,20 +533,7 @@ class TelegramEntrance:
                 await asyncio.sleep(0.25)
         raise RuntimeError("附件下载尝试次数配置无效")
 
-    def _queue_incoming(self, message: Message) -> None:
-        now = asyncio.get_running_loop().time()
-        group = message.media_group_id
-        if group:
-            for batch in reversed(self._incoming):
-                if batch.messages[0].media_group_id == group and now < batch.ready_at:
-                    batch.messages.append(message)
-                    return
-        self._incoming.append(_Incoming([message], now + _ALBUM_WINDOW if group else now))
-        if self._receiver is None:
-            self._receiver = self._track(self._receive_in_order())
-
     def _cancel_incoming(self) -> asyncio.Task[None] | None:
-        self._incoming.clear()
         receiver, self._receiver = self._receiver, None
         if receiver is not None:
             receiver.cancel()
@@ -591,44 +541,12 @@ class TelegramEntrance:
 
     async def _receive_in_order(self) -> None:
         try:
-            if self._inbox is not None:
-                await self._prepare_saved()
-                return
-            while self._incoming:
-                batch = self._incoming[0]
-                delay = batch.ready_at - asyncio.get_running_loop().time()
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                self._incoming.popleft()
-                messages = sorted(batch.messages, key=lambda message: message.message_id)
-                try:
-                    if messages[0].text:
-                        self.runtime.submit(messages[0].text.strip(), self.view)
-                    else:
-                        await self._receive_media(messages)
-                except (OSError, sqlite3.Error, TaskStoreError) as exc:
-                    self._error("收件交接暂缓", exc)
+            await self._prepare_saved()
         except sqlite3.Error as exc:
             self._error("收件交接暂缓", exc)
         finally:
             if self._receiver is asyncio.current_task():
                 self._receiver = None
-
-    async def _receive_media(self, messages: list[Message]) -> None:
-        if self._app is None:
-            return
-        try:
-            attachments = await receive_attachments(self._app.bot, messages)
-        except MediaRejected as exc:
-            self.post(str(exc))
-        except Exception as exc:
-            event(logger, "telegram.attachment_failed", level=logging.WARNING,
-                  error_type=type(exc).__name__)
-            self.post("附件接收失败，请重新发送。")
-        else:
-            caption = "\n".join(message.caption.strip() for message in messages
-                                if message.caption and message.caption.strip())
-            self.runtime.submit(caption, self.view, attachments)
 
     async def _transcribe_attachments(self, descriptors: list[dict], paths: list[Path]) -> None:
         """在媒体队列填充既有转写缓存，避免让秘书回合等待下载或识别。"""
