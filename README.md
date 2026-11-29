@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="docs/assets/hero.svg" alt="PalBot — Work in motion." width="100%">
+  <img src="docs/assets/hero.svg" alt="PalBot — Built for long-term collaboration" width="100%">
 </p>
 
-<h1 align="center">工作向前。对话如常。</h1>
-<p align="center"><strong>为长期协作而生的个人 Agent。</strong></p>
-<p align="center">一个持续在线的技术秘书，协调后台任务、记住你的工作，并主动带回结果。</p>
+<h1 align="center">为长期协作而生的个人 Agent。</h1>
+<p align="center"><strong>Persistent Memory · Background Tasks</strong></p>
+<p align="center">基于 MIRIX 的长期记忆与独立后台任务系统，构建持续协作的个人 Agent。</p>
 
 <p align="center">
   <a href="https://github.com/zzp-elio/PalBot/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/zzp-elio/PalBot?style=flat-square&color=6355b5"></a>
@@ -26,35 +26,33 @@
 
 ## 核心体验
 
-### 一个窗口，多项工作。
+### 01 · 后台任务系统
 
 <p align="center"><img src="docs/assets/collaboration.svg" alt="示意：秘书协调并行 Worker 和子助手，后台结果回到同一个对话窗口" width="100%"></p>
 
-把耗时任务交给后台 Worker，继续与你的秘书交流。随时补充要求、追问进度或停止任务；任务完成后，秘书主动汇报。需要续做时，原 Worker 带着自己的任务资料和会话继续工作。
+在一个持续的对话中调度多个独立 Worker，无需等待长任务结束。支持并行执行、随时追加要求、任务进度查询、跨班续做与主动汇报。SQLite 任务账本持久化任务及执行状态，同一 Git 仓库的写入任务按席位协调。
 
 [实际合成演示与复现 →](docs/guide/synthetic-background-demo.md)
 
-### 记住过去，继续现在。
+### 02 · MIRIX 长期记忆
 
 <p align="center"><img src="docs/assets/memory.svg" alt="示意：保留原始会话，通过上下文压缩管理模型输入，并可接入 MIRIX 长期记忆" width="100%"></p>
 
-原始会话持久保存，上下文随实际模型用量自动压缩，保留近期完整响应组。可接入 MIRIX，将跨会话的记忆同步、主动检索和按需召回融入对话；空闲时，Dream 可整理较早的上下文。
+集成 [MIRIX](https://github.com/Mirix-AI/MIRIX) 记忆系统，支持长期记忆构建、后台同步、按需召回、主动检索与显式记忆。原始会话独立保留，上下文压缩与空闲 Dream 负责管理模型上下文。记忆服务独立部署，配置完成后可在 TUI 或 Telegram 中使用。
 
-### 你的 Agent，你的工作方式。
+[启用 MIRIX 长期记忆 →](docs/deployment/mirix-setup.md)
 
-| **持续对话** | **自主协作** |
-| :--- | :--- |
-| TUI 与 Telegram 共用一个秘书；支持流式输出、插话、中断和历史查看。 | 独立 Worker、一次性子助手和后台 Shell，支持并行执行、续做与结果汇报。 |
-| **跨时间记忆** | **多模态交互** |
-| 可选 MIRIX 记忆服务、上下文压缩、空闲 Dream 与显式记忆。 | 图片、音频、本地语音转写、语音回复与 Telegram 文件交付。 |
-| **定时任务与 Skills** | **执行控制** |
-| 一次性与周期任务、可复用 Markdown Skills，支持按需加载。 | 工具审批、敏感路径规则、可选 macOS Seatbelt 沙箱与关联日志。 |
+### 更多能力
 
-上图均为产品与技术示意，并非实际界面截图。
+终端 TUI 与 Telegram 双入口 · 多模态输入 · 本地语音转写 · 定时任务 · Skills · 工具审批与可选沙箱
+
+<sub>图为产品与架构示意。</sub>
 
 ## 快速启动
 
 **macOS Apple silicon** · [uv](https://docs.astral.sh/uv/getting-started/installation/) · 支持 OpenAI Responses API 流式输出的模型服务
+
+**交给 AI 安装：** [AI 安装指南](docs/deployment/ai-setup.md)（基础运行、Telegram 与 MIRIX）。
 
 **01 — 安装**
 
@@ -88,15 +86,20 @@ stt_provider = "none"  # 纯文字试用；避免首次下载语音模型
 uv run palbot
 ```
 
-默认打开 TUI。建议首次试用时在配置中指定一个已经创建的专用工作区。
+默认打开 TUI，后台任务、定时任务和上下文压缩无需 Telegram 即可使用。首次试用建议指定专用工作区。
+
+### 启用完整体验
+
+| 扩展 | 安装指南 |
+| --- | --- |
+| **MIRIX 长期记忆** | [部署与接入](docs/deployment/mirix-setup.md) · 独立记忆服务，clone PalBot 不会自动安装。 |
+| **Telegram** | [Bot 创建与接入](docs/deployment/telegram-setup.md) · 配置后可在 TUI 启动时同时使用，也可单独启动。 |
 
 <details>
 <summary><strong>可选能力与配置</strong></summary>
 
 | 能力 | 配置 |
 | --- | --- |
-| Telegram | 设置 `TELEGRAM_BOT_TOKEN` 与 `OWNER_ID`，随 TUI 使用或运行 `uv run palbot --telegram`。[部署指南](docs/deployment/telegram-headless.md) |
-| MIRIX | 默认关闭；配置独立服务、身份及 Core 只读连接。[部署指南](docs/deployment/mirix-local.md) |
 | 本地语音 | `stt_provider = "local"`，首次启动可能下载约 838 MB 模型。 |
 | 联网搜索 | 设置 `TAVILY_API_KEY`。 |
 | Skills | 在 `~/.palbot/skills/<name>/SKILL.md` 中定义技能。 |
@@ -132,7 +135,7 @@ uv run palbot
 | 任务查询与停止 | `/tasks` · `/task <任务ID>` · `/task_stop <任务ID> <班次ID>` |
 | 运行日志 | `~/.palbot/logs/` |
 
-独立 Telegram 模式依赖 Mac 在线；同一 HOME 的交互入口和独立后端共用实例锁。支持兼容 CLI（`--cli`）及指定历史文件（`--history-file`）。完整用法、退出与升级操作见 [使用与技术指南](docs/guide/README.md)。
+TUI 与 Telegram 使用统一 Agent 后端。TUI 启动时可同时启用 Telegram；独立 Telegram 模式无需打开 TUI，但 Mac 和后端需保持在线。不要同时启动两个后端。支持兼容 CLI（`--cli`）及指定历史文件（`--history-file`）。完整用法、退出与升级操作见 [使用与技术指南](docs/guide/README.md)。
 
 ## 开发与测试
 
@@ -174,4 +177,4 @@ src/palbot/
 <p align="center">
   <img src="docs/assets/logo.svg" alt="PalBot" width="64">
 </p>
-<p align="center"><sub>PalBot · Work in motion.</sub></p>
+

@@ -1,5 +1,7 @@
 # PalBot 使用与技术指南
 
+首次安装：[AI 安装指南](../deployment/ai-setup.md) · [Telegram 接入](../deployment/telegram-setup.md) · [MIRIX 安装与接入](../deployment/mirix-setup.md)。
+
 - [后台任务与入口](06-background-workflow.md)覆盖派工、续做、停写和从旧任务库切换。
 - [权限与沙箱](05-security-and-permissions.md)、[Telegram 独立运行](../deployment/telegram-headless.md)和 [MIRIX 部署](../deployment/mirix-local.md)供配置和排障。
 - [测试与验收](../testing.md)给出完整隔离回归和联机诊断入口。

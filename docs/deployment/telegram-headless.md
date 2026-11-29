@@ -1,5 +1,7 @@
 # Telegram 无界面运行与可选 LaunchAgent
 
+尚未创建 Bot 或配置身份？先看 [Telegram 接入指南](telegram-setup.md)。
+
 PalBot 可以直接在终端运行 `--telegram`。用户级 LaunchAgent 是可选的登录会话部署方式，使用同一个后端入口。本文交付的是 [plist 占位模板](org.palbot.telegram.plist.example) 和验证说明。真实路径、安装和启用需另行选择。
 
 ## 手动运行与配置

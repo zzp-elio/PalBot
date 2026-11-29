@@ -1,5 +1,7 @@
 # MIRIX 本机部署与 PalBot 接入
 
+首次部署请先读 [MIRIX 安装与接入](mirix-setup.md)，本文为固定版本部署技术与运维补充；下文正式实例示例不是新 clone 自带的脚本或目录。
+
 PalBot 使用 MIRIX `9077e4b229dd8f61c5703b431a97788c6b61acfb`。MIRIX 单独运行，PalBot 连接其 API，并用一个只读 PostgreSQL 角色读取 Core。图检索和 graph union 采用同一个服务配置。工作流程见 [决定 045](../decisions/045-秘书长期记忆接入MIRIX.md)。
 
 ## 启动依赖
