@@ -1,6 +1,6 @@
 # PalBot 真实使用反馈：显式记忆、按需召回与 Commentary
 
-2026-11-29（北京时间）。PalBot 基线 [e811177](https://github.com/zzp-elio/PalBot/commit/e8111777096a96542974012c951e2811c9389103)，MIRIX 固定版本 [9077e4b](https://github.com/Mirix-AI/MIRIX/tree/9077e4b229dd8f61c5703b431a97788c6b61acfb)。本轮依据用户反馈和远端源码只读核对，未运行测试、未访问正式记忆库或本机 oss-ref。
+2026-11-29（北京时间）。PalBot 基线 [e811177](https://github.com/zzp-elio/PalBot/commit/e8111777096a96542974012c951e2811c9389103)，MIRIX 固定版本 [9077e4b](https://github.com/Mirix-AI/MIRIX/tree/9077e4b229dd8f61c5703b431a97788c6b61acfb)。初稿依据用户反馈和远端源码记录。实施前的本机证据见下方复核。
 
 ## 源码证据与取舍
 
@@ -10,3 +10,10 @@
 - MIRIX [rest_api.py:5867–6128](https://github.com/Mirix-AI/MIRIX/blob/9077e4b229dd8f61c5703b431a97788c6b61acfb/mirix/server/rest_api.py#L5867-L6128) GET /memory/components 按 user_id/memory_type/limit 返回各组件 total_count 与 items；Core 列表仍受内部读取限制，Vault 含 secret_value，不能无筛选公开结果。Neo4j V7Anchor/V7Fact 另用只读查询。开发者按正式配置在本机查看即可，暂不开发管理 UI；不清空真实历史或故意触发大压缩。
 
 本轮优先修 Telegram，再显式记忆，最后按需召回。既有 OSS 证据不足的实现细节（特别是后台提交生命周期和中转工具 schema 支持）由本机 Codex 在认领前核实适用的 oss-ref 项目及固定版本，补证据到本页；若与批准的轻量合同冲突，先说明再改，不冒充已检查本地源码。
+
+## 本机复核
+
+- Telegram。核对本机 Codex `529d965d` 的 `codex-rs/prompts/templates/persistent_mode.md:3–5`、`codex-rs/core/src/tools/user_messaging.rs:19–31`，中途说明与最终答复有独立交付边界。PalBot 当前 `StreamAssembler.consume` 在 `response.output_item.done` 以槽位标记避免重发，`Runtime._turn` 已分别传完整正文和 delta，并把 commentary 排除在最终正文累积外。nanobot `955b1ed` 的 `nanobot/channels/telegram/runtime.py:1087–1102` 遇到进度事件时保留 typing。OpenClaw `f77032845` 的 `extensions/telegram/src/bot-message-dispatch-reply.ts:289–318` 区分 block 和 final 两类交付。PalBot 现有回调和出站队列已能满足相同的生命周期边界。
+- 显式记忆。复核本机 MIRIX `9077e4b` 的 `mirix/server/rest_api.py:2333–2390,3024–3066` 和 `mirix/server/server.py:914–951,974–1048,1300–1355`。同步 add 用已有 Meta Agent，以单条 user 消息进入现有载荷。服务端 `load_agent` 的锁覆盖装载，整个 add 的转换、提取及回执并无该锁保护，因此由 PalBot 单消费者串行发起两类 HTTP 调用。用历史记录时间标识来源，避免把实际发生时间等同于日志时间。HTTP 失去回执后远端状态仍未知。
+- 参考本机 nanobot `955b1ed` 的 `nanobot/agent/memory.py:1041–1063`，以会话键共用归档锁。Hermes Agent `1fcc57e6` 的 `agent/memory_provider.py:21–33,138–168` 将慢同步的工作与提示路径分开。Open Duet `601282f` 的 `backend/app/services/memory_explicit.py:30–86` 限制真人直接输入、标注来源并按提交结果给回执。Letta Code `233c003` 的 `src/tools/impl/memory.ts:347` 直接操作本地记忆，OpenClaw `f77032845` 的 `src/auto-reply/reply/memory-flush-plan.ts:75–118` 主力是压缩前写入。本轮沿用 PalBot 已有后台消费者，只在原回执边界加有界显式输入。
+- 按需召回。OpenClaw 同版本 `extensions/memory-core/src/memory-tool-contract.ts:137–154` 按回答是否依赖历史或已有偏好决定检索。Hermes Agent 同版本 `agent/memory_provider.py:66–81` 有固定正则短路。本轮维持已批准的完整上下文模型判断，优先处理历史指代与偏好。使用现有配置的 Responses 中转，以一条合成问候验证强制函数 `plan_memory_recall`，严格 schema 必填 `action`（枚举 `search`、`skip`）和 `query`（字符串）。中转接受，返回一个合法 `skip`，Query 为空。该探针没有连接 MIRIX、读入聊天历史或形成延迟样本。

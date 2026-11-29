@@ -113,7 +113,7 @@ def test_tui_and_telegram_share_backend_and_refresh(tmp_path, monkeypatch):
                 assert [card.text_buffer for card in app.query(AssistantMessageCard)] == [
                     "TUI 的回复",
                 ]
-                assert bot.texts == ["Telegram 的回复"]
+                assert bot.texts == ["过程文字", "Telegram 的回复"]
 
                 before = session.read_bytes()
                 inp.value = "/refresh"

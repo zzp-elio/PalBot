@@ -44,19 +44,39 @@ _QUERY_CHARS = 2000
 _PASSIVE_TIMEOUT_S = 30.0
 _PLAN_TIMEOUT_S = 20.0
 _RECALL_TIMEOUT_S = 10.0
+RECALL_PLAN_TOOL = {
+    "type": "function",
+    "name": "plan_memory_recall",
+    "description": "判断当前新输入是否需要从长期记忆召回资料。",
+    "strict": True,
+    "parameters": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "action": {"type": "string", "enum": ["search", "skip"]},
+            "query": {"type": "string", "description": "search 时提供具体检索描述。skip 时留空。"},
+        },
+        "required": ["action", "query"],
+    },
+}
 _QUERY_INSTRUCTION = (
-    "本阶段只为下一步准备历史记忆。根据最新接收的消息、当前有效上下文和任务状态，"
-    "调用 search_memory 生成一条具体检索描述。补全需要的实体、关系或时间，"
-    "保留原始关系表达。不要回答用户、执行实际任务或把未经确认的猜测写成事实。"
+    "本阶段只决定当前新输入是否需要历史记忆。结合完整有效上下文、Core 和任务状态，"
+    "调用一次 plan_memory_recall。只有明确不需要任何历史或个性化时才选 skip，"
+    "例如普通问候，或只依赖当前给定材料的任务。选 skip 时 query 必须是空字符串。"
+    "涉及历史指代、用户偏好、任务续办或个性化时选 search。不确定时也选 search，"
+    "补全要找的实体、关系或时间，并保留用户原意。只返回检索决策。"
 )
 
 
 class MemoryServiceError(RuntimeError):
     """可降级的 MIRIX 协议、连接及配置错误。"""
 
-    def __init__(self, message: str, *, response_known: bool = False) -> None:
+    def __init__(
+        self, message: str, *, response_known: bool = False, http_status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.response_known = response_known
+        self.http_status = http_status
 
 
 def _json_text(value: Any) -> str:
@@ -160,6 +180,7 @@ class MemoryClient:
         except httpx.HTTPStatusError as exc:
             raise MemoryServiceError(
                 f"MIRIX HTTP {exc.response.status_code}", response_known=True,
+                http_status=exc.response.status_code,
             ) from None
         except httpx.HTTPError as exc:
             raise MemoryServiceError(f"MIRIX 请求失败（{type(exc).__name__}）") from None
@@ -325,17 +346,17 @@ class PassiveRecall:
                   recall_id=self._recall_id, recall_mode="passive")
 
     def prepare(
-        self, client: Any, model: str, inputs: list[dict], instructions: str, tool: dict,
+        self, client: Any, model: str, inputs: list[dict], instructions: str,
         cache_key: str, control: TurnControl | None,
     ) -> dict[str, str] | None:
         recall_id = uuid4().hex[:12]
         self._recall_id = recall_id
         with actor_context(recall_id=recall_id, recall_mode="passive"):
-            return self._prepare(client, model, inputs, instructions, tool, cache_key, control,
+            return self._prepare(client, model, inputs, instructions, cache_key, control,
                                  recall_id)
 
     def _prepare(
-        self, client: Any, model: str, inputs: list[dict], instructions: str, tool: dict,
+        self, client: Any, model: str, inputs: list[dict], instructions: str,
         cache_key: str, control: TurnControl | None, recall_id: str,
     ) -> dict[str, str] | None:
         self.pending = False
@@ -347,13 +368,13 @@ class PassiveRecall:
 
         started = time.monotonic()
         event(logger, "memory.passive_start")
-        result: queue.Queue[MemorySearchResult | str] = queue.Queue(maxsize=1)
+        result: queue.Queue[MemorySearchResult | str | None] = queue.Queue(maxsize=1)
         consumer_done = threading.Event()
         turn_id = current_turn()
 
         def retrieve() -> None:
             with turn_context(turn_id), actor_context(recall_id=recall_id, recall_mode="passive"):
-                self._retrieve(client, model, inputs, instructions, tool, cache_key, started,
+                self._retrieve(client, model, inputs, instructions, cache_key, started,
                                result, control)
                 if consumer_done.is_set():
                     event(logger, "memory.passive_late", outcome="discarded")
@@ -377,7 +398,9 @@ class PassiveRecall:
                     control.raise_if_cancelled()
                 if time.monotonic() - started >= _PASSIVE_TIMEOUT_S:
                     break
-                if isinstance(answer, str):
+                if answer is None:
+                    outcome = "skipped"
+                elif isinstance(answer, str):
                     outcome = answer
                 else:
                     outcome = "ready" if answer.records else "empty"
@@ -403,8 +426,8 @@ class PassiveRecall:
                   elapsed_ms=round((time.monotonic() - started) * 1000))
 
     def _retrieve(
-        self, client: Any, model: str, inputs: list[dict], instructions: str, tool: dict,
-        cache_key: str, started: float, result: queue.Queue[MemorySearchResult | str],
+        self, client: Any, model: str, inputs: list[dict], instructions: str,
+        cache_key: str, started: float, result: queue.Queue[MemorySearchResult | str | None],
         control: TurnControl | None,
     ) -> None:
         try:
@@ -412,8 +435,8 @@ class PassiveRecall:
             with model_request(logger, "recall_plan", model, len(inputs)) as measurement:
                 response = planner.responses.create(
                     model=model, instructions=instructions + "\n\n" + _QUERY_INSTRUCTION,
-                    input=inputs, tools=[tool],
-                    tool_choice={"type": "function", "name": tool["name"]},
+                    input=inputs, tools=[RECALL_PLAN_TOOL],
+                    tool_choice={"type": "function", "name": RECALL_PLAN_TOOL["name"]},
                     store=False, stream=False, max_output_tokens=1024, prompt_cache_key=cache_key,
                 )
                 measurement.terminal_response(response)
@@ -425,15 +448,29 @@ class PassiveRecall:
             if control is not None and control.cancelled:
                 result.put("cancelled")
                 return
+            if getattr(response, "status", None) not in (None, "completed"):
+                result.put("planner_incomplete")
+                return
             calls = [item for item in response.output if item.type == "function_call"]
-            if len(calls) != 1 or calls[0].name != tool["name"]:
+            if len(calls) != 1 or calls[0].name != RECALL_PLAN_TOOL["name"]:
                 result.put("invalid_tool_call")
                 return
-            params = json.loads(calls[0].arguments)
-            if not isinstance(params, dict) or set(params) != {"query"}:
+            try:
+                params = json.loads(calls[0].arguments)
+            except (TypeError, ValueError):
                 result.put("invalid_tool_arguments")
                 return
-            result.put(self.memory.search(params["query"], timeout_s=remaining))
+            if not isinstance(params, dict) or params.keys() != {"action", "query"}:
+                result.put("invalid_tool_arguments")
+                return
+            action, query = params["action"], params["query"]
+            if action == "skip" and query == "":
+                result.put(None)
+            elif (action == "search" and isinstance(query, str)
+                  and 0 < len(query) <= _QUERY_CHARS and query.strip()):
+                result.put(self.memory.search(query, timeout_s=remaining))
+            else:
+                result.put("invalid_tool_arguments")
         except Exception as exc:
             # 后台迟到时也不改请求状态。错误只记类型，避免记录模型材料。
-            result.put(type(exc).__name__)
+            result.put(f"recall_error:{type(exc).__name__}")

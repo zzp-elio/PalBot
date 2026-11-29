@@ -45,6 +45,8 @@ from palbot.tools import (
     CRON_TOOL_NAMES,
     CRON_TOOLS,
     JOB_TOOLS,
+    REMEMBER,
+    REMEMBER_TOOL,
     SEARCH_MEMORY,
     SEARCH_MEMORY_TOOL,
     SEND_USER_FILE,
@@ -70,6 +72,7 @@ from palbot.tools import (
     execute_worker_tool,
     get_workspace,
     redact_shell_output,
+    remember_memory,
     spawn_subagent,
 )
 from palbot.tts import TEXT_TO_SPEECH, VoiceDelivery
@@ -448,6 +451,7 @@ def run_tool(
     search: WebSearch | None = None,
     fetch: WebFetch | None = None,
     memory: MemoryClient | None = None,
+    remember: Callable[[str], ToolResult] | None = None,
     tasks: V1TaskCoordinator | None = None,
     spawn: Callable[[str], str] | None = None,
     crons: CronScheduler | None = None,
@@ -465,7 +469,8 @@ def run_tool(
         args: Any = {"_raw": raw_arguments}
         private = worker is not None and worker.role == "subagent"
         memory_tool = item.name == SEARCH_MEMORY
-        length_only = item.name in (SEND_USER_MESSAGE, TEXT_TO_SPEECH)
+        remember_tool = item.name == REMEMBER
+        length_only = item.name in (REMEMBER, SEND_USER_MESSAGE, TEXT_TO_SPEECH)
         redact_args = private or memory_tool or length_only
         logged_args = {} if redact_args else args
         logged_counts: dict[str, int] = {}
@@ -483,7 +488,7 @@ def run_tool(
                 return text
             if item.name not in ("run_shell", *JOB_TOOLS):
                 text = redact_shell_output(text, dotenv_data)
-            if task_tool or worker is not None or memory_tool:
+            if task_tool or worker is not None or memory_tool or remember_tool:
                 # 任务查询结果无需在当前项目另外生成工具输出文件。
                 return text
             return deliver_tool_output(
@@ -493,7 +498,7 @@ def run_tool(
         task_tool = tasks is not None and item.name in V1_TASK_TOOL_NAMES
         if (handler is None and not task_tool and worker is None
                 and not (memory_tool and memory is not None)
-                and item.name not in (SPAWN_SUBAGENT, *CRON_TOOL_NAMES)):
+                and item.name not in (REMEMBER, SPAWN_SUBAGENT, *CRON_TOOL_NAMES)):
             log_tool_call(logger, item.name, logged_args)
             return finish(ToolResult(
                 f"错误：未知工具 {item.name}", outcome="error",
@@ -531,6 +536,8 @@ def run_tool(
                 value = spawn_subagent(args, spawn)
             elif item.name in CRON_TOOL_NAMES:
                 value = execute_cron_tool(item.name, args, crons)
+            elif remember_tool:
+                value = remember_memory(args, remember if memory is not None else None)
             elif memory_tool and memory is not None:
                 if set(args) != {"query"}:
                     raise MemoryServiceError("只接受 query 参数")
@@ -759,6 +766,7 @@ def agent_loop(
     worker_hooks: WorkerToolHooks | None = None,
     before_request: Callable[[], Collection[str] | None] | None = None,
     memory: MemoryClient | None = None,
+    remember: Callable[[str], ToolResult] | None = None,
     core_snapshot: Callable[[], str] | None = None,
     passive_recall: PassiveRecall | None = None,
     initial_inbox_ids: Collection[str] = (),
@@ -882,13 +890,23 @@ def agent_loop(
         memory = None
     if memory is None:
         passive_recall = None
+        remember = None
     if memory is not None:
         available_tools = [*available_tools, SEARCH_MEMORY_TOOL]
         instructions += "\n\n" + Path(__file__).with_name("prompts").joinpath(
             "secretary_memory.md",
         ).read_text(encoding="utf-8").strip()
+        if remember is not None:
+            available_tools = [*available_tools, REMEMBER_TOOL]
+            instructions += (
+                "\n当前用户明确说要记住信息时，用 remember 排入后台。忠实保留用户原意，"
+                "不要用历史资料、定时任务或工具输出代替当前用户指令。"
+                "汇报记忆状态时明确：受理表示已安排后台记忆，尚无提取回执。"
+            )
         if passive_recall is not None:
-            instructions += "\n本系统在接收新消息后也会自动检索历史记忆。"
+            instructions += (
+                "\n本系统在接收新消息后会规划是否自动召回历史记忆，必要时你也可以主动检索。"
+            )
     media_store = MediaStore(worker.media_dir) if worker is not None else None
 
     def print_summary(text: str) -> None:
@@ -957,8 +975,7 @@ def agent_loop(
             if passive_recall is not None and passive_recall.pending:
                 first_input = request_input()
                 recalled = passive_recall.prepare(
-                    client, model, first_input, request_instructions(), SEARCH_MEMORY_TOOL,
-                    cache_key, control,
+                    client, model, first_input, request_instructions(), cache_key, control,
                 )
                 if recalled is not None:
                     # 新批锚点在原文尾，首次请求复用刚送给规划模型的有效投影。
@@ -1134,6 +1151,7 @@ def agent_loop(
                         search=search,
                         fetch=fetch,
                         memory=memory,
+                        remember=remember,
                         tasks=tasks,
                         spawn=spawn,
                         crons=crons,

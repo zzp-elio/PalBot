@@ -1,7 +1,7 @@
 ---
 id: task-119
 title: 被动记忆召回增加保守跳过决策
-status: todo
+status: done
 depends_on: [task-118]
 created: 2026-11-29
 ---
@@ -26,9 +26,9 @@ src/palbot/memory.py、agent.py（仅规划工具接线所需）、tools.py（�
 
 ## 验收标准
 
-- [ ] 合法 skip：规划只调用一次 SDK，MIRIX 零调用、正常回复继续，旧投影清除，日志为 skipped。合法 search：一次 SDK 规划后原有 embedding/BM25/graph union 及注入路径不变。
-- [ ] malformed/错误/超时/取消/迟到不是合法 skip；不新增等待、不泄露正文，不污染下一批。已有主动记忆工具、Core、插话及压缩回归通过。
-- [ ] 使用假模型验证契约；如进行真实模型性能和决策质量对照，只用合成材料与隔离环境，分报规划、检索、首字，说明实际样本而非预设收益。明确仍有规划调用延迟。
+- [x] 合法 skip：规划只调用一次 SDK，MIRIX 零调用、正常回复继续，旧投影清除，日志为 skipped。合法 search：一次 SDK 规划后原有 embedding/BM25/graph union 及注入路径不变。
+- [x] malformed/错误/超时/取消/迟到不是合法 skip；不新增等待、不泄露正文，不污染下一批。已有主动记忆工具、Core、插话及压缩回归通过。
+- [x] 使用假模型验证契约；如进行真实模型性能和决策质量对照，只用合成材料与隔离环境，分报规划、检索、首字，说明实际样本而非预设收益。明确仍有规划调用延迟。
 
 ```sh
 sh scripts/test_background_workflow.sh tests
@@ -44,3 +44,7 @@ git diff --check
 ## 备注
 
 依据[决定047](../decisions/047-显式记忆与按需被动召回.md)。真实使用反馈后再考虑更轻量的规划或全自主检索。
+
+范围补记。最终回归复核发现上一卡的同步消费者在清除唤醒信号时可能覆盖同时到来的停止信号。补 `src/palbot/memory_sync.py` 中的停机复查和 `tests/test_memory_sync.py` 并发回归，保证空闲消费者可退出。
+
+验收。最终隔离全量 1091 项通过，停机修正后的记忆定向 43 项通过。合法 skip 在单次规划后直接继续，旧投影已清除。测试覆盖 search、非法参数、未完成、取消和迟到。实际 Responses 中转只用一条合成问候核对严格函数结构，返回合法 skip。规划调用仍在，正式记忆库使用不在本次验收范围。

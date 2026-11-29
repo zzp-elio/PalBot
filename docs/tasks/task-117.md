@@ -1,7 +1,7 @@
 ---
 id: task-117
 title: Telegram 原生 Commentary 正文展示
-status: todo
+status: done
 depends_on: [task-116]
 created: 2026-11-29
 ---
@@ -26,9 +26,9 @@ src/palbot/telegram.py；如确有必要的小范围回调接线 src/palbot/runt
 
 ## 验收标准
 
-- [ ] 假 Responses 先后产生两条 commentary、工具调用及最终正文；Telegram 在最终回复前按顺序收到每个完整 commentary 一次，最终回复一次。
-- [ ] 不转发 reasoning、普通非 commentary 的中途正文或 delta；空文本不发。typing 在回合结束前保持原语义；已有 send_user_message 与最终投递回归不退化。
-- [ ] 同文不同 item 可合法各发一次；不复制 JSONL，不向其他入口广播；取消/发送失败沿用原路径及日志。
+- [x] 假 Responses 先后产生两条 commentary、工具调用及最终正文；Telegram 在最终回复前按顺序收到每个完整 commentary 一次，最终回复一次。
+- [x] 不转发 reasoning、普通非 commentary 的中途正文或 delta；空文本不发。typing 在回合结束前保持原语义；已有 send_user_message 与最终投递回归不退化。
+- [x] 同文不同 item 可合法各发一次；不复制 JSONL，不向其他入口广播；取消/发送失败沿用原路径及日志。
 
 ```sh
 sh scripts/test_background_workflow.sh tests
@@ -44,3 +44,9 @@ git diff --check
 ## 备注
 
 依据[决定048](../decisions/048-Telegram原生Commentary展示.md)。用户反馈优先，完成后按 118、119 继续。
+
+共享入口原有回归 `tests/test_runtime.py` 的 Telegram 断言随已批准的展示行为更新，仍检查 TUI 不接收私聊回合。
+
+验收。Telegram 和共享 Runtime 定向 38 项通过，隔离全量 1066 项通过。假流在最终请求阻塞期间正常投递两个独立 commentary，验证相同正文各发一次、取消、typing 和历史配对。
+
+复核补记。端到端夹具使用已注册的 `job_list` 工具，覆盖实际工具成功回执。

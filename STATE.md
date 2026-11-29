@@ -6,7 +6,7 @@
 
 ## 当前焦点
 
-- 2026-11-29 真实使用反馈：用户确认新增显式异步记忆、按需被动检索及 Telegram 原生 commentary。见[本轮调研](docs/research/palbot-interaction-followup-2026-11-29.md)、[决定047](docs/decisions/047-显式记忆与按需被动召回.md)、[决定048](docs/decisions/048-Telegram原生Commentary展示.md)。按 task-117 → 118 → 119 顺序认领，均尚未实施；不扩大到工程收口。MIRIX 内部记忆查看直接使用既有 /memory/components 与只读数据库，不另建功能卡。
+- 2026-11-29 真实使用反馈：用户确认新增显式异步记忆、按需被动检索及 Telegram 原生 commentary。见[本轮调研](docs/research/palbot-interaction-followup-2026-11-29.md)、[决定047](docs/decisions/047-显式记忆与按需被动召回.md)、[决定048](docs/decisions/048-Telegram原生Commentary展示.md)。task-117 至 task-119 均已验收，隔离全量 1091 项通过；不扩大到工程收口。MIRIX 内部记忆查看直接使用既有 /memory/components 与只读数据库，不另建功能卡。
 
 - [决定 046](docs/decisions/046-日志V2与运行关联.md) 已实施。[task-112](docs/tasks/task-112.md) 至 [task-116](docs/tasks/task-116.md) 均已验收，隔离全量 1064 项通过。[运行日志入口](README.md#查看运行日志)和 [MIRIX 排障指南](docs/deployment/mirix-local.md#正式实例排障)已更新。正式 Compose 已为四个服务配置轮转，API 已生效，三个依赖服务留待计划维护重建。
 
@@ -193,9 +193,9 @@
 - [task-114](docs/tasks/task-114.md) | done | 模型请求与上下文维护诊断
 - [task-115](docs/tasks/task-115.md) | done | 后台账本与通知日志关联
 - [task-116](docs/tasks/task-116.md) | done | Telegram、媒体及日志 V2 验收
-- [task-117](docs/tasks/task-117.md) | todo | Telegram 原生 Commentary 正文展示
-- [task-118](docs/tasks/task-118.md) | todo | 秘书异步 remember 显式记忆
-- [task-119](docs/tasks/task-119.md) | todo | 被动记忆召回增加保守跳过决策
+- [task-117](docs/tasks/task-117.md) | done | Telegram 原生 Commentary 正文展示
+- [task-118](docs/tasks/task-118.md) | done | 秘书异步 remember 显式记忆
+- [task-119](docs/tasks/task-119.md) | done | 被动记忆召回增加保守跳过决策
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）

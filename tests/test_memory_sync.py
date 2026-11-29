@@ -1,4 +1,5 @@
 import json
+import logging
 import queue
 import threading
 import time
@@ -7,9 +8,11 @@ from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
+from openai.types.responses import ResponseFunctionToolCall
 from PIL import Image
 
 from palbot import compaction, memory_sync
+from palbot.agent import agent_loop, run_tool
 from palbot.media import MediaStore
 from palbot.memory import MemoryServiceError
 from palbot.memory_sync import MemorySync
@@ -18,7 +21,9 @@ from palbot.session import append_compaction, append_items, append_response_boun
 from palbot.stt import Transcriber
 from palbot.task_messages import AgentInbox
 from palbot.task_store import V1TaskStore
-from tests.test_agent import FakeClient
+from palbot.tool_context import ToolContext
+from palbot.tools import REMEMBER
+from tests.test_agent import FakeClient, completed_event, item_done_event
 from tests.test_compaction_runtime import seed
 from tests.test_v1_runtime import answer
 
@@ -235,6 +240,264 @@ def test_filter_only_range_advances_but_corruption_pauses(tmp_path):
         wait_for(lambda: sync._progress is None)
         assert state(sync)["cursor"] == safe_eof
         assert log.read_bytes() == expected and writes.empty()
+    finally:
+        sync.close()
+
+
+def _remember_call(arguments, call_id="remember-call"):
+    return ResponseFunctionToolCall(
+        type="function_call", id="fc_remember", call_id=call_id, name=REMEMBER,
+        arguments=json.dumps(arguments, ensure_ascii=False),
+    )
+
+
+def test_remember_returns_before_add_and_leaves_ordinary_cursor_alone(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    log = tmp_path / "secretary.jsonl"
+    hidden_intent = "合成显式记忆正文"
+    writes, replies, finished = queue.Queue(), queue.Queue(), queue.Queue()
+    release = threading.Event()
+
+    def add(messages):
+        writes.put(messages)
+        assert release.wait(4)
+
+    memory = client_for(add)
+    sync = MemorySync(log, memory)
+    call = _remember_call({"content": hidden_intent})
+    model = FakeClient([[item_done_event(call), completed_event()], answer("已经安排")])
+    store = V1TaskStore(tmp_path / "tasks.sqlite", tmp_path / "tasks")
+    view = TurnView(reply=replies.put, finished=lambda: finished.put(True))
+    runtime = Runtime(model, "fake", log, [], agent_inbox=AgentInbox(store),
+                      memory=memory, memory_sync=sync)
+    try:
+        runtime.start(view)
+        previous = state(sync)
+        runtime.submit("请记住合成用户原话", view)
+        assert replies.get(timeout=3) == "已经安排"
+        assert finished.get(timeout=3)
+        explicit = writes.get(timeout=3)
+        assert state(sync) == previous and not release.is_set()
+        history = load_session(log).history
+        user, saved_call, saved_output, _reply = history
+        assert explicit == [{
+            "role": "user",
+            "content": (f"[日志记录时间 {user['recorded_at']}] "
+                        f"[用户明确要求记忆，来源消息 {user['message_id']}]"
+                        f"\n{hidden_intent}"),
+        }]
+        assert saved_call["call_id"] == saved_output["call_id"] == call.call_id
+        assert saved_output["output"] == "已安排后台记忆，尚无提取回执。"
+        assert REMEMBER in {tool["name"] for tool in model.calls[0]["tools"]}
+        assert "当前用户明确说要记住信息" in model.calls[0]["instructions"]
+        release.set()
+        wait_for(lambda: any(record.msg == "memory.remember_acknowledged"
+                             for record in caplog.records))
+        assert state(sync) == previous
+        sync.consider(force=True)
+        regular = writes.get(timeout=3)
+        assert [message["role"] for message in regular] == ["user", "assistant"]
+        assert "请记住合成用户原话" in str(regular) and hidden_intent not in str(regular)
+        wait_for(lambda: state(sync)["cursor"] == log.stat().st_size)
+    finally:
+        release.set()
+        runtime.close()
+        store.close()
+
+    records = [record.palbot_fields for record in caplog.records
+               if record.msg in ("memory.remember_queued", "memory.remember_acknowledged")]
+    assert len(records) == 2 and records[0]["remember_id"] == records[1]["remember_id"]
+    assert all(record["call_id"] == call.call_id for record in records)
+    assert all(hidden_intent not in str(getattr(record, "palbot_fields", {}))
+               for record in caplog.records)
+
+
+def test_remember_has_priority_without_starving_ready_ordinary_work(tmp_path):
+    path = tmp_path / "secretary.jsonl"
+    writes = queue.Queue()
+    release = threading.Event()
+
+    def add(messages):
+        writes.put((threading.get_ident(), str(messages)))
+        assert release.wait(4)
+
+    sync = MemorySync(path, client_for(add))
+    sync.start()
+    try:
+        assert sync.accepting_remember()
+        append_items(path, [{"role": "user", "content": "普通批次一"}], durable=True)
+        sync.consider(force=True)
+        thread_id, first = writes.get(timeout=3)
+        assert "普通批次一" in first
+        source = {"message_id": "inbox-v1:fixture"}
+        for body in ("显式请求一", "显式请求二"):
+            assert sync.queue_remember(body, source).executed
+        append_items(path, [{"role": "user", "content": "普通批次二"}], durable=True)
+        sync.consider(force=True)
+        assert writes.empty()
+        release.set()
+        for expected in ("显式请求一", "普通批次二", "显式请求二"):
+            actual_thread, actual = writes.get(timeout=3)
+            assert actual_thread == thread_id and expected in actual
+            if "显式" in expected:
+                assert "日志记录时间" not in actual
+        wait_for(lambda: state(sync)["cursor"] == path.stat().st_size)
+    finally:
+        release.set()
+        sync.close()
+
+
+def test_remember_can_run_during_ordinary_backoff_and_retry_is_bounded(
+    tmp_path, monkeypatch, caplog,
+):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(memory_sync, "_RETRY_START_S", 30)
+    monkeypatch.setattr(memory_sync, "_REMEMBER_RETRY_S", 0)
+    writes = queue.Queue()
+
+    def add(messages):
+        body = str(messages)
+        writes.put(body)
+        if "限流夹具" in body:
+            raise MemoryServiceError("429", response_known=True, http_status=429)
+        raise MemoryServiceError("无确认")
+
+    path = tmp_path / "secretary.jsonl"
+    sync = MemorySync(path, client_for(add))
+    sync.start()
+    try:
+        append_items(path, [{"role": "user", "content": "普通回执未知"}], durable=True)
+        sync.consider(force=True)
+        assert "普通回执未知" in writes.get(timeout=3)
+        before = state(sync)
+        source = {"message_id": "inbox-v1:fixture"}
+        assert sync.queue_remember("限流夹具", source).executed
+        assert sync.queue_remember("显式回执未知", source).executed
+        assert "限流夹具" in writes.get(timeout=3)
+        assert "限流夹具" in writes.get(timeout=3)
+        assert "显式回执未知" in writes.get(timeout=3)
+        assert state(sync) == before
+        wait_for(lambda: sum(record.msg == "memory.remember_failed"
+                             for record in caplog.records) == 3)
+        assert writes.empty()
+    finally:
+        sync.close()
+    failures = [record.palbot_fields for record in caplog.records
+                if record.msg == "memory.remember_failed"]
+    assert [entry["retry"] for entry in failures] == [True, False, False]
+    assert failures[-1]["outcome"] == "receipt_unknown"
+
+
+@pytest.mark.parametrize("shutdown_reason", ["paused", "stopping"])
+def test_remember_queue_full_pause_and_stopping_are_explicit(
+    tmp_path, caplog, monkeypatch, shutdown_reason,
+):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(memory_sync, "_REMEMBER_QUEUE_SIZE", 1)
+    entered, release = threading.Event(), threading.Event()
+
+    def add(_messages):
+        entered.set()
+        assert release.wait(4)
+
+    sync = MemorySync(tmp_path / "secretary.jsonl", client_for(add))
+    source = {"message_id": "inbox-v1:fixture"}
+    assert not sync.accepting_remember()
+    assert sync.queue_remember("未就绪夹具", source).error_code == "unavailable"
+    sync.start()
+    try:
+        assert sync.queue_remember("当前夹具", source).executed
+        assert entered.wait(3)
+        assert sync.queue_remember("待放弃夹具", source).executed
+        assert not sync.accepting_remember()
+        assert sync.queue_remember("满位夹具", source).error_code == "queue_full"
+        if shutdown_reason == "paused":
+            sync._pause(ValueError("合成状态损坏"), phase="register")
+            assert sync.queue_remember("暂停夹具", source).error_code == "unavailable"
+        else:
+            sync.stop()
+            assert sync.queue_remember("退出夹具", source).error_code == "stopping"
+    finally:
+        release.set()
+        sync.close()
+    dropped = [record.palbot_fields for record in caplog.records
+               if record.msg == "memory.remember_dropped"]
+    assert len(dropped) == 1 and dropped[0]["reason"] == shutdown_reason
+    assert all("夹具" not in str(getattr(record, "palbot_fields", {})) for record in caplog.records)
+
+
+@pytest.mark.parametrize("params", [
+    {}, {"content": " "}, {"content": 7}, {"content": "x" * 4001},
+    {"content": "合成材料", "user_id": "别的身份"},
+])
+def test_remember_tool_rejects_invalid_arguments_without_scheduling(params):
+    calls, outcomes = [], []
+    run_tool(_remember_call(params), jobs=None, memory=object(), remember=calls.append,
+             on_result=outcomes.append)
+    assert not calls and outcomes[0].error_code == "invalid_args"
+
+
+@pytest.mark.parametrize("role", ["disabled", "paused", "worker", "subagent"])
+def test_remember_is_not_exposed_without_an_available_secretary_writer(tmp_path, role):
+    memory = None if role == "disabled" else object()
+    schedule = None if role == "paused" else pytest.fail
+    worker = (
+        ToolContext("task", "sub", "run", tmp_path.resolve(), role=role)
+        if role in ("worker", "subagent") else None
+    )
+    model = FakeClient([answer("收到")])
+    agent_loop(
+        model, "fake", [{"role": "user", "content": "合成输入"}],
+        lambda _: None, lambda *_: None, lambda _: None,
+        jobs=None, cache_key="fixture", drain_steer=list, memory=memory, remember=schedule,
+        worker=worker, inbox_inputs=True,
+    )
+    assert REMEMBER not in {tool["name"] for tool in model.calls[0]["tools"]}
+    results = []
+    run_tool(_remember_call({"content": "合成记忆"}), jobs=None, memory=memory,
+             on_result=results.append)
+    assert results[0].error_code == "memory_unavailable" and "未安排" in results[0].text
+
+
+def test_idle_sync_cannot_clear_a_concurrent_stop_notification(tmp_path, monkeypatch):
+    sync = MemorySync(tmp_path / "secretary.jsonl", client_for(pytest.fail))
+    entering_clear, release = threading.Event(), threading.Event()
+    clear = sync._wake.clear
+
+    def clear_after_stop():
+        entering_clear.set()
+        assert release.wait(3)
+        clear()
+
+    monkeypatch.setattr(sync._wake, "clear", clear_after_stop)
+    sync.start()
+    try:
+        assert entering_clear.wait(3)
+        sync.stop()
+        release.set()
+        sync._thread.join(timeout=1)
+        assert not sync._thread.is_alive()
+    finally:
+        release.set()
+        sync.close()
+
+
+def test_remember_pair_does_not_count_towards_the_ordinary_threshold(tmp_path):
+    path = tmp_path / "secretary.jsonl"
+    writes = queue.Queue()
+    sync = MemorySync(path, client_for(writes.put, threshold=64))
+    sync.start()
+    try:
+        before = state(sync)
+        append_items(path, [
+            {"role": "user", "content": "短原话"},
+            {"type": "function_call", "name": REMEMBER, "call_id": "memo", "arguments": "x" * 4000},
+            {"type": "function_call_output", "call_id": "memo", "output": "y" * 4000},
+        ], durable=True)
+        sync.consider()
+        assert state(sync) == before and writes.empty()
+        sync.consider(force=True)
+        assert "短原话" in str(writes.get(timeout=3))
     finally:
         sync.close()
 

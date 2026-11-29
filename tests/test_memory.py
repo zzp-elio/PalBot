@@ -12,7 +12,6 @@ from palbot.agent import run_tool
 from palbot.config import MemoryConfig
 from palbot.logs import turn_context
 from palbot.memory import MemoryClient, MemorySearchResult, MemoryServiceError, PassiveRecall
-from palbot.tools import SEARCH_MEMORY_TOOL
 
 
 @pytest.fixture
@@ -99,7 +98,10 @@ def test_active_and_passive_query_privacy_and_correlation(settings, mock_http, c
     arguments = json.dumps({"query": query})
     client = MemoryClient(settings)
     tool_call = SimpleNamespace(name="search_memory", arguments=arguments, call_id="active-1")
-    output = [SimpleNamespace(type="function_call", name="search_memory", arguments=arguments)]
+    output = [SimpleNamespace(
+        type="function_call", name="plan_memory_recall",
+        arguments=json.dumps({"action": "search", "query": query}),
+    )]
     planner = SimpleNamespace(with_options=lambda **_: SimpleNamespace(
         responses=SimpleNamespace(create=lambda **_: SimpleNamespace(output=output)),
     ))
@@ -107,7 +109,7 @@ def test_active_and_passive_query_privacy_and_correlation(settings, mock_http, c
         assert run_tool(tool_call, jobs=None, memory=client)
         recall = PassiveRecall(client)
         recall.accepted(1)
-        item = recall.prepare(planner, "fake", [], "", SEARCH_MEMORY_TOOL, "fake", None)
+        item = recall.prepare(planner, "fake", [], "", "fake", None)
         recall.submitted([item])
 
     events = [(record.msg, record.palbot_fields) for record in caplog.records

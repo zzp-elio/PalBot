@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from openai.types.responses import ResponseFunctionToolCall
+from openai.types.responses import ResponseFunctionToolCall, ResponseReasoningItem
 from telegram import Update
 from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, TimedOut
 from telegram.request import HTTPXRequest
@@ -319,6 +319,67 @@ def test_telegram_headless_approval(decision, tmp_path, monkeypatch):
             runtime.close()
 
     asyncio.run(drive())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_native_commentary_is_delivered_before_the_final_request_finishes(tmp_path, cancel):
+    entered, release = threading.Event(), threading.Event()
+    commentary = "完整的中途说明"
+    final = "最终回复"
+    calls = []
+
+    def initial_stream():
+        yield SimpleNamespace(type="response.output_text.delta", delta="仅增量", output_index=0)
+        yield from turn(
+            reply(commentary, phase="commentary").model_copy(update={"id": "comment-1"}),
+            reply(commentary, phase="commentary").model_copy(update={"id": "comment-2"}),
+            reply("  ", phase="commentary"),
+            ResponseReasoningItem(id="reason", type="reasoning", summary=[
+                {"type": "summary_text", "text": "仅推理摘要"},
+            ]),
+            reply("普通工具轮次正文"),
+            ResponseFunctionToolCall(
+                type="function_call", call_id="read-jobs", name="job_list", arguments="{}",
+            ),
+        )
+
+    def create(**request):
+        calls.append(request)
+        if len(calls) == 1:
+            return initial_stream()
+        entered.set()
+        assert release.wait(4)
+        return turn(reply(final, phase="final_answer"))
+
+    runtime = Runtime(SimpleNamespace(responses=SimpleNamespace(create=create)), "fake",
+                      tmp_path / "main.jsonl", [])
+    local = []
+    view = TurnView(text=lambda *args: local.append(args), reply=local.append)
+
+    async def drive():
+        bot, adapter = attach_fake_bot(runtime)
+        runtime.start(view)
+        try:
+            await adapter.on_message(owner_update("开始处理"), None)
+            await until(entered.is_set)
+            await until(lambda: bot.texts == [commentary, commentary])
+            assert adapter._typing is not None and adapter._turn_active
+            if cancel:
+                assert runtime.cancel()
+            release.set()
+            ending = "已中断本回合。" if cancel else final
+            await until(lambda: bot.texts == [commentary, commentary, ending])
+            assert not adapter._turn_active and adapter._typing is None
+        finally:
+            release.set()
+            runtime.close()
+
+    asyncio.run(drive())
+    history = load_history(runtime.session_path)
+    displayed = [item for item in history if item.get("phase") == "commentary"
+                 and item["content"][0]["text"] == commentary]
+    assert [item["id"] for item in displayed] == ["comment-1", "comment-2"]
+    assert not local and len(calls) == 2
 
 
 def test_long_reply_and_send_failure_keep_jsonl(tmp_path, caplog):

@@ -8,30 +8,41 @@ import re
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from palbot.jobs import TaskNotification
-from palbot.logs import actor_context, event
+from palbot.logs import ToolResult, actor_context, current_call, current_turn, event
 from palbot.media import MediaStore
 from palbot.memory import MemoryClient, MemoryServiceError
-from palbot.session import SessionFormatError, read_session_range, session_extent, sync_directory
-from palbot.tools import SEARCH_MEMORY
+from palbot.session import (
+    SessionFormatError,
+    parse_recorded_at,
+    read_session_range,
+    session_extent,
+    sync_directory,
+)
+from palbot.tools import REMEMBER, SEARCH_MEMORY
 
 logger = logging.getLogger(__name__)
 
 _RETRY_START_S = 5
 _RETRY_MAX_S = 300
 _BATCH_TOKENS = 32_768
+_REMEMBER_QUEUE_SIZE = 8
+_REMEMBER_RETRY_S = 1
 _TOOL_BYTES = 8_192
 _IMAGE_INPUT_BYTES = 24 * 1024 * 1024
 _MEDIA_ID = re.compile(r"(?:sha256:)?[0-9a-f]{64}")
 _AUDIO = ("input_audio", "audio")
 _METADATA = ("response_boundary", "compaction")
 _REASONING = ("reasoning", "reasoning_stale")
+_MEMORY_TOOLS = (REMEMBER, SEARCH_MEMORY)
 
 
 @dataclass(frozen=True)
@@ -39,6 +50,13 @@ class _Progress:
     identity: tuple[int, int] | None
     cursor: int
     target: int
+
+
+@dataclass(frozen=True)
+class _RememberRequest:
+    message: dict[str, str]
+    fields: dict[str, str]
+    content_chars: int
 
 
 def _item(entry: dict[str, Any]) -> dict[str, Any]:
@@ -169,7 +187,7 @@ def _export(
             if not isinstance(call_id, str) or not isinstance(name, str):
                 raise SessionFormatError("工具调用缺少来源")
             tools[call_id] = name
-            if name != SEARCH_MEMORY:
+            if name not in _MEMORY_TOOLS:
                 messages.append({
                     "role": "assistant", "content": location + "[秘书工具调用]",
                     "tool_calls": [{
@@ -180,7 +198,7 @@ def _export(
         elif kind == "function_call_output":
             call_id = item.get("call_id")
             name = tools.get(call_id) if isinstance(call_id, str) else None
-            if name and name != SEARCH_MEMORY:
+            if name and name not in _MEMORY_TOOLS:
                 output = item.get("output", "")
                 parts = (_content_parts(output, store, transcript) if isinstance(output, list)
                          else [{"type": "text", "text": _short(output)}])
@@ -236,6 +254,7 @@ class MemorySync:
         self._wake = threading.Event()
         self._stopping = threading.Event()
         self._progress: _Progress | None = None
+        self._remember_pending: deque[_RememberRequest] = deque()
         self._thread = threading.Thread(target=self._run, name="palbot-memory-sync", daemon=True)
 
     def start(self) -> None:
@@ -297,6 +316,80 @@ class MemorySync:
                 temp.unlink(missing_ok=True)
         self._progress = progress
 
+    def accepting_remember(self) -> bool:
+        """回合开始时核对记忆消费者是否可受理。"""
+        with self._lock:
+            return (self._progress is not None and self._thread.is_alive()
+                    and not self._stopping.is_set()
+                    and len(self._remember_pending) < _REMEMBER_QUEUE_SIZE)
+
+    def queue_remember(self, content: str, source: dict[str, Any]) -> ToolResult:
+        """只接收秘书提供的耐久用户来源，返回本地受理结果。"""
+        fields = {"remember_id": uuid4().hex[:12], "source_message_id": source["message_id"]}
+        if turn_id := current_turn():
+            fields["origin_turn"] = turn_id
+        if call_id := current_call():
+            fields["call_id"] = call_id
+        stamp = source.get("recorded_at")
+        time_label = f"[日志记录时间 {stamp}] " if parse_recorded_at(stamp) else ""
+        message = {
+            "role": "user",
+            "content": (f"{time_label}[用户明确要求记忆，来源消息 {source['message_id']}]"
+                        f"\n{content}"),
+        }
+        request = _RememberRequest(message, fields, len(content))
+        with self._lock:
+            if self._stopping.is_set():
+                reason, detail = "stopping", "后台记忆正在退出。"
+            elif self._progress is None or not self._thread.is_alive():
+                reason, detail = "unavailable", "后台记忆未就绪或已暂停。"
+            elif len(self._remember_pending) >= _REMEMBER_QUEUE_SIZE:
+                reason, detail = "queue_full", "待处理的显式记忆已满。"
+            else:
+                self._remember_pending.append(request)
+                event(logger, "memory.remember_queued", **fields, content_chars=len(content),
+                      pending=len(self._remember_pending))
+                self._wake.set()
+                return ToolResult("已安排后台记忆，尚无提取回执。", executed=True)
+        event(logger, "memory.remember_rejected", **fields, reason=reason,
+              content_chars=len(content))
+        return ToolResult(f"未安排记忆：{detail}", outcome="unavailable", error_code=reason)
+
+    def _submit_remember(self, request: _RememberRequest) -> None:
+        with actor_context(**request.fields):
+            for attempt in (1, 2):
+                if self._stopping.is_set():
+                    event(logger, "memory.remember_dropped", reason="stopping")
+                    return
+                started = time.monotonic()
+                event(logger, "memory.remember_start", attempt=attempt,
+                      content_chars=request.content_chars)
+                try:
+                    self.client.add([request.message])
+                except MemoryServiceError as exc:
+                    # HTTP 限流明确拒绝时才重试，避免对回执未知的写入立即重放。
+                    retry = attempt == 1 and exc.http_status == 429
+                    event(logger, "memory.remember_failed", level=logging.WARNING,
+                          attempt=attempt, http_status=exc.http_status, retry=retry,
+                          outcome="request_failed" if exc.response_known else "receipt_unknown",
+                          elapsed_ms=round((time.monotonic() - started) * 1000))
+                    if not retry:
+                        return
+                    self._stopping.wait(_REMEMBER_RETRY_S)
+                except (OSError, ValueError, TypeError) as exc:
+                    event(logger, "memory.remember_failed", level=logging.WARNING,
+                          attempt=attempt, error_type=type(exc).__name__, outcome="local_error")
+                    return
+                else:
+                    event(logger, "memory.remember_acknowledged", attempt=attempt,
+                          elapsed_ms=round((time.monotonic() - started) * 1000))
+                    return
+
+    def _drop_remember_pending(self, reason: str) -> None:
+        while self._remember_pending:
+            request = self._remember_pending.popleft()
+            event(logger, "memory.remember_dropped", **request.fields, reason=reason)
+
     def consider(self, *, force: bool = False, compaction_id: str | None = None) -> None:
         """在正常回合结束或压缩开始时检查并登记当前 EOF。"""
         try:
@@ -335,7 +428,7 @@ class MemorySync:
             for _, row in entries:
                 item = _item(row)
                 kind = item.get("type")
-                if kind == "function_call" and item.get("name") == SEARCH_MEMORY:
+                if kind == "function_call" and item.get("name") in _MEMORY_TOOLS:
                     if isinstance(call_id := item.get("call_id"), str):
                         memory_calls.add(call_id)
                     continue
@@ -366,7 +459,7 @@ class MemorySync:
                 exported = True
                 if isinstance(call_id := item.get("call_id"), str):
                     if kind == "function_call":
-                        exported = item.get("name") != SEARCH_MEMORY
+                        exported = item.get("name") not in _MEMORY_TOOLS
                         open_calls[call_id] = exported
                     elif kind == "function_call_output":
                         exported = open_calls.pop(call_id, True)
@@ -379,73 +472,92 @@ class MemorySync:
     def _pause(self, exc: Exception, *, phase: str, **fields: Any) -> None:
         with self._lock:
             self._progress = None
+            self._drop_remember_pending("paused")
         event(logger, "memory.sync_paused", level=logging.WARNING, phase=phase,
               session=str(self.session), **fields,
               reason=str(exc) if isinstance(exc, SessionFormatError) else type(exc).__name__)
 
     def _run(self) -> None:
         delay = _RETRY_START_S
+        retry_at = 0.0
         attempt = 0
+        served_remember = False
         while not self._stopping.is_set():
-            self._wake.wait()
             self._wake.clear()
-            while not self._stopping.is_set():
+            now = time.monotonic()
+            with self._lock:
+                progress = self._progress
+                if self._stopping.is_set() or progress is None:
+                    return
+                ordinary_pending = progress.cursor < progress.target
+                ordinary_ready = ordinary_pending and now >= retry_at
+                # 普通批次可运行时交替，显式待办优先且无法持续占用消费者。
+                remember = (
+                    self._remember_pending.popleft() if self._remember_pending
+                    and not (served_remember and ordinary_ready) else None
+                )
+            if remember is not None:
+                self._submit_remember(remember)
+                served_remember = True
+                continue
+            if not ordinary_ready:
+                self._wake.wait(max(0, retry_at - now) if ordinary_pending else None)
+                continue
+            served_remember = False
+            attempt += 1
+            started = time.monotonic()
+            fields = {"start_byte": progress.cursor, "target": progress.target,
+                      "attempt": attempt}
+            phase = "export"
+            try:
+                end, messages, lines, tokens = self._batch(progress)
+                fields["end_byte"] = end
+                if self._stopping.is_set():
+                    return
+                with actor_context(sync_session=str(self.session),
+                                   sync_batch=f"{progress.cursor}-{end}"):
+                    event(logger, "memory.sync_batch_start", **fields, lines=lines,
+                          messages=len(messages), estimated_tokens=tokens,
+                          images=sum(part.get("type") == "image_url"
+                                     for message in messages
+                                     for part in (message["content"]
+                                                  if isinstance(message["content"], list)
+                                                  else [])),
+                          export_ms=round((time.monotonic() - started) * 1000))
+                    if messages:
+                        phase = "submit"
+                        self.client.add(messages)
+                phase = "persist_cursor"
                 with self._lock:
-                    progress = self._progress
-                if progress is None or progress.cursor >= progress.target:
-                    break
-                attempt += 1
-                started = time.monotonic()
-                fields = {"start_byte": progress.cursor, "target": progress.target,
-                          "attempt": attempt}
-                phase = "export"
-                try:
-                    end, messages, lines, tokens = self._batch(progress)
-                    fields["end_byte"] = end
-                    if self._stopping.is_set():
+                    if self._stopping.is_set() or self._progress is None:
                         return
-                    with actor_context(sync_session=str(self.session),
-                                       sync_batch=f"{progress.cursor}-{end}"):
-                        event(logger, "memory.sync_batch_start", **fields, lines=lines,
-                              messages=len(messages), estimated_tokens=tokens,
-                              images=sum(part.get("type") == "image_url"
-                                         for message in messages
-                                         for part in (message["content"]
-                                                      if isinstance(message["content"], list)
-                                                      else [])),
-                              export_ms=round((time.monotonic() - started) * 1000))
-                        if messages:
-                            phase = "submit"
-                            self.client.add(messages)
-                    phase = "persist_cursor"
-                    with self._lock:
-                        if self._stopping.is_set() or self._progress is None:
-                            return
-                        target = self._progress.target
-                        self._persist(replace(self._progress, cursor=end))
-                    delay = _RETRY_START_S
-                    event(logger, "memory.sync_advanced", **fields, cursor=end,
-                          session=str(self.session), current_target=target,
-                          remaining_bytes=target - end,
-                          outcome="processed" if messages else "empty_batch",
-                          elapsed_ms=round((time.monotonic() - started) * 1000),
-                          submitted=bool(messages))
-                    attempt = 0
-                except MemoryServiceError as exc:
-                    event(logger, "memory.sync_retry", level=logging.WARNING, **fields,
-                          session=str(self.session), retry_s=delay, reason=str(exc),
-                          outcome="request_failed" if exc.response_known else "receipt_unknown",
-                          elapsed_ms=round((time.monotonic() - started) * 1000))
-                    self._stopping.wait(delay)
-                    delay = min(2 * delay, _RETRY_MAX_S)
-                except (OSError, ValueError, TypeError) as exc:
-                    self._pause(exc, phase=phase, **fields)
-                    break
+                    target = self._progress.target
+                    self._persist(replace(self._progress, cursor=end))
+                delay = _RETRY_START_S
+                retry_at = 0.0
+                event(logger, "memory.sync_advanced", **fields, cursor=end,
+                      session=str(self.session), current_target=target,
+                      remaining_bytes=target - end,
+                      outcome="processed" if messages else "empty_batch",
+                      elapsed_ms=round((time.monotonic() - started) * 1000),
+                      submitted=bool(messages))
+                attempt = 0
+            except MemoryServiceError as exc:
+                event(logger, "memory.sync_retry", level=logging.WARNING, **fields,
+                      session=str(self.session), retry_s=delay, reason=str(exc),
+                      outcome="request_failed" if exc.response_known else "receipt_unknown",
+                      elapsed_ms=round((time.monotonic() - started) * 1000))
+                retry_at = time.monotonic() + delay
+                delay = min(2 * delay, _RETRY_MAX_S)
+            except (OSError, ValueError, TypeError) as exc:
+                self._pause(exc, phase=phase, **fields)
+                break
 
     def stop(self) -> None:
         """拒绝新批次和迟到提交，唤醒空闲或退避中的线程。"""
         with self._lock:
             self._stopping.set()
+            self._drop_remember_pending("stopping")
             self._wake.set()
 
     def close(self) -> None:

@@ -1549,6 +1549,44 @@ SEARCH_MEMORY_TOOL = {
     },
 }
 
+REMEMBER = "remember"
+_REMEMBER_MAX_CHARS = 4000
+REMEMBER_TOOL = {
+    "type": "function",
+    "name": REMEMBER,
+    "description": "当前用户明确要求记住信息时安排后台提取。返回已安排只表示受理。",
+    "strict": True,
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "content": {
+                "type": "string",
+                "description": f"忠实保留用户要求记住的信息，最多 {_REMEMBER_MAX_CHARS} 字符。",
+            },
+        },
+        "required": ["content"],
+        "additionalProperties": False,
+    },
+}
+
+
+def remember_memory(
+    arguments: dict[str, Any], schedule: Callable[[str], ToolResult] | None,
+) -> ToolResult:
+    """校验模型只传记忆材料，提交能力由秘书 Runtime 注入。"""
+    content = arguments.get("content")
+    if (arguments.keys() != {"content"} or not isinstance(content, str)
+            or not content.strip() or len(content) > _REMEMBER_MAX_CHARS):
+        return ToolResult(
+            f"未安排记忆：content 必须是 1 到 {_REMEMBER_MAX_CHARS} 字符的非空文字。",
+            outcome="invalid", error_code="invalid_args",
+        )
+    if schedule is None:
+        return ToolResult("未安排记忆：后台记忆暂不可用。", outcome="unavailable",
+                          error_code="memory_unavailable")
+    return schedule(content.strip())
+
+
 SUBAGENT_SPAWN_TOOL = _tool(
     SPAWN_SUBAGENT,
     "在当前工作区后台派出一次性助手处理短活。立即返回已开始和短 id；无需轮询，"

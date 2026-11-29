@@ -32,7 +32,15 @@ from palbot.jobs import (
     TaskInbox,
     TaskNotification,
 )
-from palbot.logs import actor_value, app_logging, base_url_host, event, setup_logging, turn_context
+from palbot.logs import (
+    ToolResult,
+    actor_value,
+    app_logging,
+    base_url_host,
+    event,
+    setup_logging,
+    turn_context,
+)
 from palbot.media import DEFAULT_MEDIA_DIR, create_multimodal_message
 from palbot.memory import MemoryClient, MemoryServiceError, PassiveRecall
 from palbot.memory_sync import MemorySync
@@ -167,6 +175,7 @@ class Runtime:
         self._inbox = TaskInbox() if agent_inbox is None else None
         self.agent_inbox = agent_inbox
         self._processing: list[int] = []
+        self._remember_source: dict[str, Any] | None = None
         self._inbox_history_ids = {item["message_id"] for item in history if "message_id" in item}
         self._inbox_wakes = MAX_NOTIFICATION_WAKES
         self._inbox_cooldown_until = 0.0
@@ -667,7 +676,9 @@ class Runtime:
             self._inbox_wakes = max(0, self._inbox_wakes - 1)
             if self._inbox_wakes == 0:
                 self._inbox_cooldown_until = time.monotonic() + INBOX_COOLDOWN
-        for item in items:
+        for message, item in zip(messages, items, strict=True):
+            if message.kind == "user_input":
+                self._remember_source = item
             view.user_item(item)
         return {item["message_id"] for item in items}
 
@@ -804,6 +815,7 @@ class Runtime:
                     last_error = error
                 finally:
                     self._processing.clear()
+                    self._remember_source = None
                     with self._lock:
                         self._control = self._active_view = None
                         after_turn, self._after_turn = self._after_turn, None
@@ -848,6 +860,13 @@ class Runtime:
             protected += (self.memory_sync.path,)
         return self.subagents.spawn(instruction, get_workspace(), protected_paths=protected)
 
+    def _remember(self, content: str) -> ToolResult:
+        if self._remember_source is None or self._history_write_failed:
+            return ToolResult("未安排记忆：本回合没有可用的已落盘用户输入。",
+                              outcome="unavailable", error_code="memory_source_unavailable")
+        assert self.memory_sync is not None
+        return self.memory_sync.queue_remember(content, self._remember_source)
+
     def _turn(
         self, view: TurnView, control: TurnControl, initial_inbox_ids: Collection[str] = (),
     ) -> None:
@@ -890,6 +909,8 @@ class Runtime:
             ),
             inbox_inputs=self.agent_inbox is not None,
             memory=self.memory, core_snapshot=self._memory_core,
+            remember=(self._remember if self.memory_sync is not None
+                      and self.memory_sync.accepting_remember() else None),
             passive_recall=self.passive_recall,
         )
         if self.agent_inbox is not None:

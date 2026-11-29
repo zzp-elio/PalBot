@@ -207,6 +207,7 @@ class TelegramEntrance:
         self.view = TurnView(
             started=lambda: self._schedule(self._start_turn),
             finished=lambda: self._schedule(self._end_turn),
+            text=self._post_commentary,
             reply=self._post_reply,
             notice=self._post_turn_notice,
             # 共享 Shell 的结束提示在私聊中只显示摘要。
@@ -681,6 +682,10 @@ class TelegramEntrance:
     def _post_turn_notice(self, text: str) -> None:
         self._schedule(self._end_turn)
         self.post(text)
+
+    def _post_commentary(self, text: str, phase: str | None) -> None:
+        if phase == "commentary" and text.strip():
+            self.post(text, formatted=True)
 
     def _post_reply(self, text: str) -> None:
         self._schedule(self._end_turn)

@@ -1,3 +1,5 @@
+import json
+import logging
 import queue
 import threading
 import time
@@ -7,7 +9,7 @@ import pytest
 
 from palbot import agent, memory
 from palbot.compaction import projected_input
-from palbot.memory import MemorySearchResult, MemoryServiceError, PassiveRecall
+from palbot.memory import RECALL_PLAN_TOOL, MemorySearchResult, MemoryServiceError, PassiveRecall
 from palbot.runtime import Runtime, TurnView
 from palbot.session import CompactionCheckpoint, SessionMetadata
 from palbot.task_messages import AgentInbox, record_cron_due
@@ -19,9 +21,10 @@ from tests.test_v1_runtime import answer, job_result, running, tool_round
 
 
 class Planner(FakeClient):
-    def __init__(self, normal=()):
+    def __init__(self, normal=(), decisions=None):
         super().__init__(list(normal))
         self.plans = []
+        self.decisions = iter(decisions) if decisions is not None else None
         self.responses = self
 
     def with_options(self, **kwargs):
@@ -30,10 +33,13 @@ class Planner(FakeClient):
 
     def _plan(self, **kwargs):
         self.plans.append(kwargs)
-        number = len(self.plans)
-        return SimpleNamespace(output=[
-            SimpleNamespace(type="function_call", name="search_memory",
-                            arguments=f'{{"query":"batch-{number}"}}'),
+        decision = (
+            next(self.decisions) if self.decisions is not None
+            else {"action": "search", "query": f"batch-{len(self.plans)}"}
+        )
+        arguments = decision if isinstance(decision, str) else json.dumps(decision)
+        return SimpleNamespace(status="completed", output=[
+            SimpleNamespace(type="function_call", name="plan_memory_recall", arguments=arguments),
         ])
 
 
@@ -74,8 +80,8 @@ def test_passive_anchor_is_stable_across_tools_and_replaced_on_interjection(
 
     assert len(model.plans) == 2 and len(model.calls) == 3
     for plan in model.plans:
-        assert plan["tools"] == [SEARCH_MEMORY_TOOL]
-        assert plan["tool_choice"] == {"type": "function", "name": "search_memory"}
+        assert plan["tools"] == [RECALL_PLAN_TOOL]
+        assert plan["tool_choice"] == {"type": "function", "name": "plan_memory_recall"}
         assert not plan["store"] and not plan["stream"]
     first, second, third = [req["input"] for req in model.calls]
     assert "测试 Core" in first[0]["content"]
@@ -89,6 +95,43 @@ def test_passive_anchor_is_stable_across_tools_and_replaced_on_interjection(
     assert "batch-1" not in str(third)
     assert "retrieved" not in path.read_text()
     assert "search_memory" not in path.read_text()
+
+
+def test_skip_uses_one_plan_and_clears_previous_recall(inbox, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    model = Planner(
+        [answer("历史相关"), answer("你好")],
+        decisions=[{"action": "search", "query": "旧项目"}, {"action": "skip", "query": ""}],
+    )
+    searches, replies = [], queue.Queue()
+
+    def search(query, **kwargs):
+        searches.append(query)
+        return search_result(query, **kwargs)
+
+    client = SimpleNamespace(read_core=lambda: "测试 Core", search=search)
+    recall = PassiveRecall(client)
+    path = tmp_path / "secretary.jsonl"
+    with running(inbox, path, model, TurnView(reply=replies.put),
+                 memory=client, passive_recall=recall) as runtime:
+        inbox.enqueue_user("historical-question", "上次那个项目如何了？")
+        runtime.wake_inbox()
+        assert replies.get(timeout=3) == "历史相关"
+        inbox.enqueue_user("plain-greeting", "你好")
+        runtime.wake_inbox()
+        assert replies.get(timeout=3) == "你好"
+        assert recall.projection() is None
+
+    assert len(model.plans) == len(model.calls) == 2
+    assert searches == ["旧项目"]
+    assert "retrieved 旧项目" in str(model.calls[0]["input"])
+    assert "测试 Core" in str(model.calls[1]["input"])
+    assert "retrieved 旧项目" not in str(model.calls[1]["input"])
+    assert SEARCH_MEMORY_TOOL in model.calls[1]["tools"]
+    assert RECALL_PLAN_TOOL not in model.calls[1]["tools"]
+    assert "plan_memory_recall" not in path.read_text()
+    assert [record.palbot_fields["outcome"] for record in caplog.records
+            if record.msg == "memory.passive_wait"] == ["ready", "skipped"]
 
 
 def test_passive_reclaim_uses_real_claim_even_when_no_raw_row_is_added(inbox, tmp_path):
@@ -168,7 +211,7 @@ def test_projection_drops_removed_anchor_and_filters_stale_globally():
 
 
 def prepare(recall, planner, control=None):
-    return recall.prepare(planner, "fake", [], "测试提示", SEARCH_MEMORY_TOOL, "test", control)
+    return recall.prepare(planner, "fake", [], "测试提示", "test", control)
 
 
 def test_deadline_drops_late_result_and_next_batch_never_reuses_it(monkeypatch):
@@ -201,7 +244,77 @@ def test_deadline_drops_late_result_and_next_batch_never_reuses_it(monkeypatch):
         release.set()
 
 
-def test_passive_failure_and_cancel_leave_no_memory_injected():
+@pytest.mark.parametrize("decision", [
+    "触发 JSON 错误的合成材料",
+    {"action": "skip", "query": "非空内容"},
+    {"action": "maybe", "query": ""},
+    {"action": "skip"},
+    {"action": "search", "query": " "},
+    {"action": "search", "query": "长" * 2001},
+])
+def test_invalid_planner_arguments_do_not_count_as_skip(decision, caplog):
+    caplog.set_level(logging.INFO)
+    planner = Planner(decisions=[decision])
+    recall = PassiveRecall(SimpleNamespace(search=pytest.fail))
+    recall.accepted(1)
+    assert prepare(recall, planner) is None
+    assert recall.projection() is None and len(planner.plans) == 1
+    [result] = [record.palbot_fields for record in caplog.records
+                if record.msg == "memory.passive_wait"]
+    assert result["outcome"] == "invalid_tool_arguments"
+    assert "合成材料" not in caplog.text
+
+
+def test_incomplete_plan_with_skip_arguments_is_a_failure(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    planner = Planner(decisions=[{"action": "skip", "query": ""}])
+    original = planner._plan
+
+    def incomplete(**kwargs):
+        response = original(**kwargs)
+        response.status = "incomplete"
+        return response
+
+    monkeypatch.setattr(planner, "_plan", incomplete)
+    recall = PassiveRecall(SimpleNamespace(search=pytest.fail))
+    recall.accepted(1)
+    assert prepare(recall, planner) is None
+    assert [record.palbot_fields["outcome"] for record in caplog.records
+            if record.msg == "memory.passive_wait"] == ["planner_incomplete"]
+
+
+def test_late_skip_never_reports_a_valid_skip_or_affects_the_next_batch(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(memory, "_PASSIVE_TIMEOUT_S", 0.10)
+    entered, release = threading.Event(), threading.Event()
+    planner = Planner(decisions=[{"action": "skip", "query": ""}])
+    original = planner._plan
+
+    def slow(**kwargs):
+        entered.set()
+        assert release.wait(2)
+        return original(**kwargs)
+
+    monkeypatch.setattr(planner, "_plan", slow)
+    recall = PassiveRecall(SimpleNamespace(search=search_result))
+    recall.accepted(1)
+    try:
+        assert prepare(recall, planner) is None and entered.is_set()
+        thread = recall._thread
+        assert thread is not None
+        release.set()
+        thread.join(timeout=1)
+        assert not thread.is_alive() and recall.projection() is None
+    finally:
+        release.set()
+    recall.accepted(2)
+    assert "retrieved batch-1" in prepare(recall, Planner())["content"]
+    assert [record.palbot_fields["outcome"] for record in caplog.records
+            if record.msg == "memory.passive_wait"] == ["deadline", "ready"]
+
+
+def test_passive_failure_and_cancel_leave_no_memory_injected(caplog):
+    caplog.set_level(logging.INFO)
     planner = Planner()
 
     def broken(query, **kwargs):
@@ -222,3 +335,6 @@ def test_passive_failure_and_cancel_leave_no_memory_injected():
     with pytest.raises(TurnInterrupted):
         prepare(recall, planner, control)
     assert recall.projection() is None
+    outcomes = [record.palbot_fields["outcome"] for record in caplog.records
+                if record.msg == "memory.passive_wait"]
+    assert outcomes == ["recall_error:MemoryServiceError", "cancelled"]
