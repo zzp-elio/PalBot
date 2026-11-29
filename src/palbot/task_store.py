@@ -178,6 +178,15 @@ class V1TaskStore:
         with self._write_lock:
             self._closed = True
 
+    def old_confirmed_run_ids(self, keep: int) -> set[str]:
+        """按已确认结束的账本顺序，识别可清理诊断文件的班次。"""
+        with self._database() as db:
+            return {row[0] for row in db.execute(
+                "SELECT run_id FROM task_runs WHERE worker_stop_confirmed=1 "
+                "AND status IN ('completed','failed','stopped') AND finished_at IS NOT NULL "
+                "ORDER BY finished_at DESC, rowid DESC LIMIT -1 OFFSET ?", (keep,),
+            )}
+
     def _check_schema(self, db: sqlite3.Connection, schema: str) -> None:
         self._check_integrity(db)
         expected = {" ".join(stmt.split()) for stmt in schema.split(";") if stmt.strip()}
@@ -673,15 +682,17 @@ class V1TaskStore:
                 f"SELECT run_id FROM task_runs WHERE status IN ({ACTIVE_RUN_STATES})",
             )}
 
-    def note_unconfirmed(self, run_id: str, detail: str) -> None:
+    def note_unconfirmed(self, run_id: str, detail: str) -> bool:
         """已保存的最终回复及停止意图仍可在之后核实结算。"""
         with self._write() as db:
-            db.execute(
+            changed = db.execute(
                 "UPDATE task_runs SET status=CASE WHEN status IN ('starting','running')"
                 " THEN 'unconfirmed' ELSE status END,error_summary=? WHERE run_id=?"
-                f" AND status IN ({ACTIVE_RUN_STATES})",
-                (detail, run_id),
+                f" AND status IN ({ACTIVE_RUN_STATES})"
+                " AND (status IN ('starting','running') OR error_summary IS NOT ?)",
+                (detail, run_id, detail),
             )
+            return changed.rowcount > 0
 
     def queue_reason(self, run_id: str) -> str | None:
         with self._database() as db, db:

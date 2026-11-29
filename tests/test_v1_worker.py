@@ -18,12 +18,13 @@ from openai.types.responses import ResponseFunctionToolCall, ResponseReasoningIt
 
 from palbot import tools
 from palbot.agent import run_tool
+from palbot.logs import worker_log_path
 from palbot.runtime import Runtime, TurnView
 from palbot.session import load_history
 from palbot.task_messages import AgentInbox
 from palbot.task_store import V1TaskStore
 from palbot.worker_main import main
-from palbot.worker_runtime import V1WorkerSupervisor
+from palbot.worker_runtime import V1WorkerSupervisor, prune_worker_logs
 from tests.test_runtime import reply, turn
 
 _INITIAL_DOCS = {
@@ -743,6 +744,13 @@ def test_five_seats_preserve_repo_exclusion_and_skip_blocked_queue(tmp_path):
         held = [first, *others[:4]]
         try:
             wait_for(lambda: all(run_status(store, item["run_id"], "running") for item in held))
+            paths = [worker_log_path(item["run_id"]) for item in held]
+            wait_for(lambda: all(path.exists() and "event=turn.start" in path.read_text()
+                                 for path in paths))
+            for path, receipt in zip(paths, held, strict=True):
+                contents = path.read_text()
+                assert f"run_id={receipt['run_id']}" in contents and "role=worker" in contents
+                assert all(other.stem not in contents for other in paths if other != path)
             assert len(store.active_worker_ids()) == 5
             assert tasks.get_task(blocked["task_id"])["queued_run"]["queue_reason"] == (
                 "repository_busy"
@@ -755,6 +763,23 @@ def test_five_seats_preserve_repo_exclusion_and_skip_blocked_queue(tmp_path):
                 (tmp_path / f"{item['run_id']}.release").touch()
         for item in [first, blocked, *others]:
             wait_for(lambda run_id=item["run_id"]: run_status(store, run_id, "completed"))
+
+
+def test_prune_worker_logs_only_removes_confirmed_old_groups():
+    old, current, unknown = (worker_log_path(ch * 32) for ch in "abc")
+    old.parent.mkdir(parents=True)
+    for path in (old, old.with_suffix(".log.1"), current, unknown):
+        path.write_text("fixture")
+    calls = []
+
+    def retired(keep):
+        calls.append(keep)
+        return {old.stem}
+
+    prune_worker_logs(SimpleNamespace(old_confirmed_run_ids=retired))
+    assert calls == [30]
+    assert not old.exists() and not old.with_suffix(".log.1").exists()
+    assert current.is_file() and unknown.is_file()
 
 
 @pytest.mark.parametrize("mode", ["empty", "many"])

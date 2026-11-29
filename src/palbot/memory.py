@@ -5,9 +5,11 @@ import logging
 import queue
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import psycopg
@@ -15,8 +17,15 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 
 from palbot.config import MemoryConfig
-from palbot.logs import event
-from palbot.turn_control import TurnControl
+from palbot.logs import (
+    actor_context,
+    current_turn,
+    diagnostic_preview,
+    event,
+    model_request,
+    turn_context,
+)
+from palbot.turn_control import TurnControl, TurnInterrupted
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +54,10 @@ _QUERY_INSTRUCTION = (
 class MemoryServiceError(RuntimeError):
     """可降级的 MIRIX 协议、连接及配置错误。"""
 
+    def __init__(self, message: str, *, response_known: bool = False) -> None:
+        super().__init__(message)
+        self.response_known = response_known
+
 
 def _json_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
@@ -59,13 +72,16 @@ class MemorySearchResult:
         """优先保留完整记录，小预算下省略内容而保留合法 JSON。"""
         prefix = "部分召回未完成。\n" if self.partial else ""
         if not self.records:
+            event(logger, "memory.render", rows=0, rendered=0, omitted=0)
             return prefix + "本次检索未返回记忆。"
         # 预留 JSON 边界、分隔符和截断提示，输出保持为完整记录。
         limit = max_bytes - len((prefix + "\n[部分条目省略]").encode()) - 2
         rows = []
-        omitted = False
+        truncated = 0
+        ids: list[dict[str, str]] = []
         for record in self.records:
             line = _json_text(record)
+            shortened = False
             if len(line.encode()) + 1 > limit:
                 compact = {
                     key: value[:500] + "…"
@@ -74,14 +90,30 @@ class MemorySearchResult:
                     for key, value in record.items()
                 }
                 line = _json_text(compact)
+                shortened = compact != record
             size = len(line.encode()) + 1
             if size > limit:
-                omitted = True
                 continue
+            truncated += int(shortened)
             rows.append(line)
             limit -= size
+            if (logger.isEnabledFor(logging.DEBUG) and len(ids) < 20
+                    and (ident := _result_id(record))):
+                ids.append(ident)
+        omitted = len(self.records) - len(rows)
         detail = "\n[部分条目省略]" if omitted else ""
-        return prefix + "[" + ",".join(rows) + "]" + detail
+        result = prefix + "[" + ",".join(rows) + "]" + detail
+        event(logger, "memory.render", rows=len(self.records), rendered=len(rows),
+              truncated=truncated, omitted=omitted, output_bytes=len(result.encode()))
+        event(logger, "memory.render_ids", level=logging.DEBUG, ids=ids)
+        return result
+
+
+def _result_id(record: dict[str, Any]) -> dict[str, str] | None:
+    ident, kind = record.get("id"), record.get("memory_type")
+    if isinstance(ident, str) and isinstance(kind, str) and kind in _SEARCH_TYPES:
+        return {"type": kind, "id": diagnostic_preview(ident, limit=96)}
+    return None
 
 
 class MemoryClient:
@@ -126,13 +158,15 @@ class MemoryClient:
             response.raise_for_status()
             payload = response.json()
         except httpx.HTTPStatusError as exc:
-            raise MemoryServiceError(f"MIRIX HTTP {exc.response.status_code}") from None
+            raise MemoryServiceError(
+                f"MIRIX HTTP {exc.response.status_code}", response_known=True,
+            ) from None
         except httpx.HTTPError as exc:
             raise MemoryServiceError(f"MIRIX 请求失败（{type(exc).__name__}）") from None
         except ValueError:
-            raise MemoryServiceError("MIRIX 响应无法解析") from None
+            raise MemoryServiceError("MIRIX 响应无法解析", response_known=True) from None
         if not isinstance(payload, dict) or payload.get("success") is not True:
-            raise MemoryServiceError("MIRIX 返回失败")
+            raise MemoryServiceError("MIRIX 返回失败", response_known=True)
         return payload
 
     def read_core(self) -> str:
@@ -164,8 +198,10 @@ class MemoryClient:
                 "session_tag": "conversation",
             })
         if payload.get("status") != "processed":
-            raise MemoryServiceError("MIRIX 未确认同步提交")
-        event(logger, "memory.add_acknowledged", messages=len(messages),
+            raise MemoryServiceError("MIRIX 未确认同步提交", response_known=True)
+        warnings = payload.get("warnings")
+        event(logger, "memory.add_acknowledged", messages=len(messages), status="processed",
+              warning_count=len(warnings) if isinstance(warnings, list) else None,
               elapsed_ms=round((time.monotonic() - started) * 1000))
 
     def search(self, query: str, *, timeout_s: float = 10.0) -> MemorySearchResult:
@@ -173,6 +209,12 @@ class MemoryClient:
         if not isinstance(query, str) or not query.strip() or len(query) > _QUERY_CHARS:
             raise MemoryServiceError("检索描述应为 1 到 2000 字的非空字符串")
         started = time.monotonic()
+        outgoing_query = self._redact(query.strip())
+        event(logger, "memory.search_start", query_chars=len(query),
+              budget_ms=round(timeout_s * 1000))
+        if logger.isEnabledFor(logging.DEBUG):
+            event(logger, "memory.search_query", level=logging.DEBUG,
+                  query=diagnostic_preview(outgoing_query))
         methods = ("embedding", "bm25") if self.settings.bm25_enabled else ("embedding",)
         records: list[dict[str, Any]] = []
         identifiers: dict[tuple[str, str], dict[str, Any]] = {}
@@ -183,12 +225,14 @@ class MemoryClient:
                 remaining = timeout_s - (time.monotonic() - started)
                 if remaining <= 0:
                     failures.append("MIRIX 检索超时")
+                    event(logger, "memory.search_route", method=method, outcome="budget_skipped")
                     continue
+                route_start = time.monotonic()
                 try:
                     payload = self._request(
                         http, "GET", "/memory/search", remaining, params={
                             "user_id": self.settings.user_id,
-                            "query": self._redact(query.strip()),
+                            "query": outgoing_query,
                             "memory_type": "all",
                             "search_method": method,
                             "limit": self.settings.search_limit,
@@ -199,17 +243,30 @@ class MemoryClient:
                         raise MemoryServiceError("MIRIX 检索响应缺少结果数组")
                 except MemoryServiceError as exc:
                     failures.append(str(exc))
-                    event(logger, "memory.search_route_failed", method=method, reason=str(exc))
+                    event(logger, "memory.search_route_failed", level=logging.WARNING,
+                          method=method, reason=str(exc),
+                          elapsed_ms=round((time.monotonic() - route_start) * 1000))
                     continue
+                event(logger, "memory.search_route", method=method,
+                      outcome="partial" if payload.get("warnings") else "ok", rows=len(rows),
+                      elapsed_ms=round((time.monotonic() - route_start) * 1000))
                 partial |= bool(payload.get("warnings"))
                 for row in rows:
                     if isinstance(row, dict) and isinstance(row.get("memory_type"), str):
                         _merge_record(records, identifiers, row)
         if len(failures) == len(methods):
+            event(logger, "memory.search", outcome="failed", level=logging.WARNING,
+                  elapsed_ms=round((time.monotonic() - started) * 1000))
             raise MemoryServiceError(failures[0])
+        safe_records = tuple(self._redact(records))
         event(logger, "memory.search", rows=len(records), partial=partial or bool(failures),
+              outcome="partial" if partial or failures else ("ok" if records else "empty"),
+              by_type=dict(Counter(row["memory_type"] for row in records)),
               elapsed_ms=round((time.monotonic() - started) * 1000))
-        return MemorySearchResult(tuple(self._redact(records)), partial or bool(failures))
+        if logger.isEnabledFor(logging.DEBUG):
+            event(logger, "memory.search_ids", level=logging.DEBUG,
+                  ids=[ident for row in safe_records[:20] if (ident := _result_id(row))])
+        return MemorySearchResult(safe_records, partial or bool(failures))
 
 
 def _merge_record(
@@ -246,19 +303,40 @@ class PassiveRecall:
         self._anchor = 0
         self._item: dict[str, str] | None = None
         self._thread: threading.Thread | None = None
+        self._recall_id: str | None = None
+        self._injection_logged = False
 
     def accepted(self, anchor: int) -> None:
         """实际认领成功才清除旧召回，连续认领固定在最后一个批末。"""
         self.pending = True
         self._anchor = anchor
         self._item = None
+        self._recall_id = None
+        self._injection_logged = False
 
     def projection(self) -> tuple[int, dict[str, str]] | None:
         return (self._anchor, self._item) if self._item is not None else None
 
+    def submitted(self, inputs: list[dict]) -> None:
+        """只在已发起的普通请求确实带上这次投影时报告。"""
+        if self._item is not None and not self._injection_logged and self._item in inputs:
+            self._injection_logged = True
+            event(logger, "memory.recall_consumed",
+                  recall_id=self._recall_id, recall_mode="passive")
+
     def prepare(
         self, client: Any, model: str, inputs: list[dict], instructions: str, tool: dict,
         cache_key: str, control: TurnControl | None,
+    ) -> dict[str, str] | None:
+        recall_id = uuid4().hex[:12]
+        self._recall_id = recall_id
+        with actor_context(recall_id=recall_id, recall_mode="passive"):
+            return self._prepare(client, model, inputs, instructions, tool, cache_key, control,
+                                 recall_id)
+
+    def _prepare(
+        self, client: Any, model: str, inputs: list[dict], instructions: str, tool: dict,
+        cache_key: str, control: TurnControl | None, recall_id: str,
     ) -> dict[str, str] | None:
         self.pending = False
         if control is not None:
@@ -268,41 +346,61 @@ class PassiveRecall:
             return None
 
         started = time.monotonic()
+        event(logger, "memory.passive_start")
         result: queue.Queue[MemorySearchResult | str] = queue.Queue(maxsize=1)
+        consumer_done = threading.Event()
+        turn_id = current_turn()
+
+        def retrieve() -> None:
+            with turn_context(turn_id), actor_context(recall_id=recall_id, recall_mode="passive"):
+                self._retrieve(client, model, inputs, instructions, tool, cache_key, started,
+                               result, control)
+                if consumer_done.is_set():
+                    event(logger, "memory.passive_late", outcome="discarded")
+
         self._thread = threading.Thread(
-            target=self._retrieve,
-            args=(client, model, inputs, instructions, tool, cache_key, started, result, control),
+            target=retrieve,
             name="palbot-memory-recall", daemon=True,
         )
         self._thread.start()
-        while (remaining := _PASSIVE_TIMEOUT_S - (time.monotonic() - started)) > 0:
+        outcome = "deadline"
+        try:
+            while (remaining := _PASSIVE_TIMEOUT_S - (time.monotonic() - started)) > 0:
+                if control is not None:
+                    control.raise_if_cancelled()
+                try:
+                    answer = result.get(timeout=min(remaining, 0.05))
+                except queue.Empty:
+                    continue
+                self._thread = None
+                if control is not None:
+                    control.raise_if_cancelled()
+                if time.monotonic() - started >= _PASSIVE_TIMEOUT_S:
+                    break
+                if isinstance(answer, str):
+                    outcome = answer
+                else:
+                    outcome = "ready" if answer.records else "empty"
+                    if answer.partial:
+                        outcome = "partial"
+                    if answer.records:
+                        # 临时提示只进入模型请求。
+                        self._item = {
+                            "role": "user",
+                            "content": "[本批自动召回的长期记忆，仅供历史参考]\n" + answer.render(),
+                        }
+                return self._item
             if control is not None:
                 control.raise_if_cancelled()
-            try:
-                answer = result.get(timeout=min(remaining, 0.05))
-            except queue.Empty:
-                continue
-            self._thread = None
-            if control is not None:
-                control.raise_if_cancelled()
-            if time.monotonic() - started >= _PASSIVE_TIMEOUT_S:
-                break
-            if isinstance(answer, str):
-                event(logger, "memory.passive_unavailable", reason=answer)
-            elif answer.records:
-                # 历史数据不进入 instructions 或 JSONL，避免解析成真实新来信。
-                self._item = {
-                    "role": "user",
-                    "content": "[本批自动召回的长期记忆，仅供历史参考]\n" + answer.render(),
-                }
-            event(logger, "memory.passive_wait",
+            return None
+        except TurnInterrupted:
+            outcome = "cancelled"
+            raise
+        finally:
+            if outcome in ("cancelled", "deadline"):
+                consumer_done.set()
+            event(logger, "memory.passive_wait", outcome=outcome,
                   elapsed_ms=round((time.monotonic() - started) * 1000))
-            return self._item
-        if control is not None:
-            control.raise_if_cancelled()
-        event(logger, "memory.passive_unavailable", reason="deadline",
-              elapsed_ms=round((time.monotonic() - started) * 1000))
-        return None
 
     def _retrieve(
         self, client: Any, model: str, inputs: list[dict], instructions: str, tool: dict,
@@ -311,20 +409,15 @@ class PassiveRecall:
     ) -> None:
         try:
             planner = client.with_options(timeout=_PLAN_TIMEOUT_S, max_retries=0)
-            response = planner.responses.create(
-                model=model, instructions=instructions + "\n\n" + _QUERY_INSTRUCTION,
-                input=inputs, tools=[tool], tool_choice={"type": "function", "name": tool["name"]},
-                store=False, stream=False, max_output_tokens=1024, prompt_cache_key=cache_key,
-            )
+            with model_request(logger, "recall_plan", model, len(inputs)) as measurement:
+                response = planner.responses.create(
+                    model=model, instructions=instructions + "\n\n" + _QUERY_INSTRUCTION,
+                    input=inputs, tools=[tool],
+                    tool_choice={"type": "function", "name": tool["name"]},
+                    store=False, stream=False, max_output_tokens=1024, prompt_cache_key=cache_key,
+                )
+                measurement.terminal_response(response)
             elapsed = time.monotonic() - started
-            usage = getattr(response, "usage", None)
-            cache = getattr(usage, "input_tokens_details", None)
-            event(
-                logger, "memory.passive_plan", elapsed_ms=round(elapsed * 1000),
-                input_tokens=getattr(usage, "input_tokens", None),
-                output_tokens=getattr(usage, "output_tokens", None),
-                cached_tokens=getattr(cache, "cached_tokens", None),
-            )
             remaining = min(_RECALL_TIMEOUT_S, _PASSIVE_TIMEOUT_S - elapsed)
             if remaining <= 0 or elapsed > _PLAN_TIMEOUT_S:
                 result.put("planner_deadline")

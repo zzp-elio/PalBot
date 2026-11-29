@@ -15,7 +15,7 @@ from typing import Any
 
 from palbot.agent import agent_loop
 from palbot.compaction import CompactionError, Compactor
-from palbot.logs import ToolResult
+from palbot.logs import ToolResult, current_turn, event, setup_logging, turn_context
 from palbot.session import (
     SessionFormatError,
     SessionWriteError,
@@ -58,7 +58,8 @@ class Worker:
             if self.closed.is_set():
                 raise EOFError("Worker 已断连")
             self.sequence += 1
-            send(self.channel, {**self.identity, "seq": self.sequence, "kind": kind, **data})
+            send(self.channel, {**self.identity, "seq": self.sequence, "kind": kind,
+                                "log_turn": current_turn(), **data})
             reply = receive(self.channel)
             if reply.get("seq") != self.sequence:
                 raise ValueError("Worker 回复顺序错误")
@@ -146,6 +147,7 @@ class Worker:
             if self.closed.is_set():
                 raise TurnInterrupted()
             append_compaction(session, loaded.metadata, boundary_id, summary)
+            event(logger, "compaction.checkpoint_saved", boundary_id=boundary_id)
 
         def before_request() -> set[str]:
             self.before_request()
@@ -191,28 +193,29 @@ class Worker:
                 partial(_redact_shell_values, values=self._preview_secrets),
             )
             while True:
-                text = agent_loop(
-                    client, model, history, save, self.visible_text, self.visible_delta,
-                    jobs=None, cache_key=worker.sub_id, drain_steer=lambda: [],
-                    worker=worker, worker_hooks=hooks, control=self.control,
-                    session_path=session, before_request=before_request, on_tool_start=tool_started,
-                    on_response_boundary=save_boundary,
-                    compactor=compactor,
-                    on_reasoning_summary=self.reasoning_summary,
-                    on_tool_result=lambda result: self.tool_observed(
-                        current_call, current_args, result,
-                    ),
-                )
-                while True:
-                    self.control.raise_if_cancelled()
-                    self.changed.clear()
-                    result = self.rpc("final", text=text)
-                    action = result["action"]
-                    if action == "finish":
-                        return
-                    if action == "input":
-                        break
-                    self.changed.wait(0.25)
+                with turn_context():
+                    text = agent_loop(
+                        client, model, history, save, self.visible_text, self.visible_delta,
+                        jobs=None, cache_key=worker.sub_id, drain_steer=lambda: [],
+                        worker=worker, worker_hooks=hooks, control=self.control,
+                        session_path=session, before_request=before_request,
+                        on_tool_start=tool_started, on_response_boundary=save_boundary,
+                        compactor=compactor,
+                        on_reasoning_summary=self.reasoning_summary,
+                        on_tool_result=lambda result: self.tool_observed(
+                            current_call, current_args, result,
+                        ),
+                    )
+                    while True:
+                        self.control.raise_if_cancelled()
+                        self.changed.clear()
+                        result = self.rpc("final", text=text)
+                        action = result["action"]
+                        if action == "finish":
+                            return
+                        if action == "input":
+                            break
+                        self.changed.wait(0.25)
         except (TurnInterrupted, EOFError):
             return
         except (SessionWriteError, SessionFormatError):
@@ -242,9 +245,17 @@ def main(
         ):
             raise ValueError("Worker 许可身份不符")
         channel.settimeout(None)
+        context = config["context"]
+        setup_logging({}, level=config.get("log_level", "INFO"), worker={
+            "run_id": run_id, "task_id": context["task_id"], "sub_id": context["sub_id"],
+        })
+        event(logger, "worker.runtime_started")
         worker = Worker(channel, control, config)
         threading.Thread(target=worker.listen, daemon=True).start()
-        worker.run(config, client_factory)
+        try:
+            worker.run(config, client_factory)
+        finally:
+            event(logger, "worker.runtime_exit")
 
 
 if __name__ == "__main__":

@@ -72,6 +72,34 @@ def test_initial_eof_short_tail_and_processed_restart(tmp_path):
         restarted.close()
 
 
+def test_sync_log_distinguishes_acknowledgement_from_cursor_failure(tmp_path, monkeypatch, caplog):
+    log = tmp_path / "secretary.jsonl"
+    writes = queue.Queue()
+    sync = MemorySync(log, client_for(writes.put))
+    sync.start()
+    original_persist = sync._persist
+
+    def fail_cursor(progress):
+        if progress.cursor:
+            raise OSError("私有故障细节")
+        original_persist(progress)
+
+    monkeypatch.setattr(sync, "_persist", fail_cursor)
+    try:
+        append_items(log, [{"role": "user", "content": "不进入运行日志的对话"}], durable=True)
+        sync.consider(force=True)
+        assert writes.get(timeout=3)
+        wait_for(lambda: any(record.msg == "memory.sync_paused" for record in caplog.records))
+        [failure] = [record.palbot_fields for record in caplog.records
+                     if record.msg == "memory.sync_paused"]
+        assert failure["phase"] == "persist_cursor"
+        assert state(sync)["cursor"] == failure["start_byte"] == 0
+        assert state(sync)["target"] == failure["end_byte"] == log.stat().st_size
+        assert "私有故障细节" not in caplog.text and "不进入运行日志的对话" not in caplog.text
+    finally:
+        sync.close()
+
+
 def test_cursor_keeps_new_target_while_old_add_is_inflight(tmp_path):
     log = tmp_path / "secretary.jsonl"
     entered, release = threading.Event(), threading.Event()

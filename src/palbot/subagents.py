@@ -11,6 +11,7 @@ from openai import OpenAI
 
 from palbot.agent import agent_loop
 from palbot.jobs import SharedShellJobs, ShellJobs, TaskInbox
+from palbot.logs import actor_context, current_turn, event
 from palbot.task_messages import record_subagent_result
 from palbot.task_store import V1TaskStore
 from palbot.tool_context import JobOwner, ToolContext
@@ -67,8 +68,9 @@ class Subagents:
                 protected_paths=protected_paths if worker is None else worker.protected_paths,
                 skills_dir=None if worker is None else worker.skills_dir, role="subagent",
             )
+            parent_turn = current_turn()
             thread = threading.Thread(
-                target=self._run, args=(short_id, instruction, context, inbox),
+                target=self._run, args=(short_id, instruction, context, inbox, parent_turn),
                 name=f"palbot-subagent-{short_id}", daemon=True,
             )
             self._running[short_id] = _ShortRun(
@@ -76,6 +78,8 @@ class Subagents:
             )
             try:
                 thread.start()
+                event(logger, "subagent.started", subagent_id=short_id,
+                      parent_run_id=worker.run_id if worker else None)
             except RuntimeError:
                 del self._running[short_id]
                 raise
@@ -90,9 +94,23 @@ class Subagents:
 
     def _run(
         self, short_id: str, instruction: str, context: ToolContext, inbox: TaskInbox,
+        parent_turn: str | None,
     ) -> None:
         with self._lock:
             run = self._running[short_id]
+        fields = {"role": "subagent", "subagent_id": short_id}
+        if parent_turn is not None:
+            fields["parent_turn"] = parent_turn
+        if run.parent is not None:
+            fields["parent_run_id"] = run.parent.run_id
+            fields["parent_task_id"] = run.parent.task_id
+        with actor_context(**fields):
+            self._execute(short_id, instruction, context, inbox, run)
+
+    def _execute(
+        self, short_id: str, instruction: str, context: ToolContext, inbox: TaskInbox,
+        run: _ShortRun,
+    ) -> None:
         history = [{"role": "user", "content": instruction}]
         status, text = "completed", ""
         try:
@@ -120,6 +138,8 @@ class Subagents:
         except Exception as exc:
             status = "failed"
             text = f"{type(exc).__name__}: {exc}"
+            event(logger, "subagent.failed", level=logging.WARNING,
+                  error_type=type(exc).__name__, exc_info=True, stack_only=True)
         finally:
             run.jobs.close()
             self._finish(short_id, run, status, text)
@@ -128,20 +148,25 @@ class Subagents:
         with self._lock:
             try:
                 if self._closed:
+                    event(logger, "subagent.result_dropped", subagent_id=short_id,
+                          reason="shutdown")
                     return
                 result = redact_shell_output(text, self.dotenv_data)
                 result = result if result.strip() else "子助手未返回最后正文。"
                 with self.store._write() as db:
-                    record_subagent_result(
+                    message_id = record_subagent_result(
                         db, short_id, status, result,
                         parent=run.parent,
                     )
+                event(logger, "subagent.result_registered", subagent_id=short_id, status=status,
+                      message_id=message_id, result_chars=len(result))
                 if run.parent is None:
                     self.jobs.wake()
                 elif self.jobs.wake_worker is not None:
                     self.jobs.wake_worker(run.parent.run_id)
-            except Exception:
-                logger.warning("event=subagent.notification_failed subagent_id=%s", short_id)
+            except Exception as exc:
+                event(logger, "subagent.notification_failed", level=logging.WARNING,
+                      subagent_id=short_id, error_type=type(exc).__name__)
             finally:
                 del self._running[short_id]
 

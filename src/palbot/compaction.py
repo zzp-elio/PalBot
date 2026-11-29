@@ -8,13 +8,14 @@ from contextlib import suppress
 from dataclasses import dataclass
 from importlib.resources import files
 from typing import Any, Literal
+from uuid import uuid4
 
 import openai
 
-from palbot.logs import event, redact_log_text
+from palbot.logs import actor_context, event, model_request, redact_log_text
 from palbot.session import SessionMetadata
 from palbot.task_messages import merge_inbox_user_items
-from palbot.turn_control import TurnControl
+from palbot.turn_control import TurnControl, TurnInterrupted
 from palbot.wire import build_input
 
 KEEP_TOKENS = 20_000
@@ -80,6 +81,9 @@ class Compactor:
             self.maintain(client, model, history, protected_ids, control, trigger=(
                 "emergency" if urgent else "normal"
             ))
+        elif tokens >= NORMAL_TOKENS:
+            event(logger, "compaction.cooldown", level=logging.DEBUG,
+                  context_tokens=tokens, retry_ms=round((self.retry_at - self.clock()) * 1000))
         return urgent
 
     def maintain(
@@ -89,6 +93,27 @@ class Compactor:
         should_yield: Callable[[], bool] | None = None,
     ) -> None:
         """一次维护至多两次摘要请求，只有同步提交才替换现有投影。"""
+        started = time.monotonic()
+        with actor_context(compaction_id=uuid4().hex[:12], role=self.role):
+            event(logger, "compaction.start", trigger=trigger,
+                  context_tokens=self.metadata.context_tokens)
+            try:
+                self._maintain(client, model, history, protected_ids, control, trigger,
+                               should_yield, started)
+            except TurnInterrupted:
+                event(logger, "compaction.cancelled", trigger=trigger,
+                      elapsed_ms=round((time.monotonic() - started) * 1000))
+                raise
+            except (OSError, ValueError) as exc:
+                event(logger, "compaction.commit_failed", level=logging.ERROR,
+                      trigger=trigger, error_type=type(exc).__name__)
+                raise
+
+    def _maintain(
+        self, client: Any, model: str, history: list[dict], protected_ids: Collection[str],
+        control: TurnControl | None, trigger: Literal["normal", "dream", "emergency", "overflow"],
+        should_yield: Callable[[], bool] | None, started: float,
+    ) -> None:
         if control is not None:
             control.raise_if_cancelled()
         plan = prepare_compaction(
@@ -96,28 +121,43 @@ class Compactor:
             read_transcript=self.read_transcript,
         )
         failure = "没有可安全压缩的闭合区间"
+        yielded = False
         if plan is not None:
+            event(logger, "compaction.plan", boundary_id=plan.boundary_id,
+                  evicted_items=len(plan.evicted), recent_reference_items=len(plan.recent),
+                  kept_items=len(history) - self.metadata.boundaries[plan.boundary_id],
+                  estimated_before_tokens=plan.before_tokens, keep_target_tokens=self.keep_tokens,
+                  protected_items=len(protected_ids), trigger=trigger)
             if self.before_summary is not None:
                 self.before_summary()
             for attempt in (1, 2):
                 try:
-                    summary = generate_summary(
-                        client, model, plan, self.role, redact=self.redact, control=control,
-                    )
+                    event(logger, "compaction.attempt", attempt=attempt,
+                          boundary_id=plan.boundary_id, trigger=trigger)
+                    with actor_context(compaction_attempt=str(attempt)):
+                        summary = generate_summary(
+                            client, model, plan, self.role, redact=self.redact, control=control,
+                        )
                 except CompactionError as exc:
                     failure = str(exc)
                     if attempt == 1 and should_yield is not None and should_yield():
+                        yielded = True
                         break
                 else:
                     self.commit(plan.boundary_id, summary, control)
                     self.retry_at = 0
                     event(logger, "compaction.saved", role=self.role, trigger=trigger,
-                          boundary_id=plan.boundary_id, attempts=attempt)
+                          boundary_id=plan.boundary_id, attempts=attempt,
+                          elapsed_ms=round((time.monotonic() - started) * 1000),
+                          summary_chars=len(summary))
                     return
         if control is not None:
             control.raise_if_cancelled()
         self.retry_at = self.clock() + _COOLDOWN
-        event(logger, "compaction.failed", role=self.role, trigger=trigger, reason=failure)
+        event(logger, "compaction.yielded" if yielded else "compaction.failed",
+              level=logging.INFO if yielded else logging.WARNING, role=self.role, trigger=trigger,
+              reason=failure, retry_s=_COOLDOWN,
+              elapsed_ms=round((time.monotonic() - started) * 1000))
         if trigger in ("emergency", "overflow"):
             raise CompactionError(f"紧急压缩失败：{failure}")
 
@@ -282,27 +322,31 @@ def generate_summary(
     try:
         if control is not None:
             control.raise_if_cancelled()
-        stream = client.with_options(max_retries=0, timeout=180).responses.create(
-            model=model, instructions=prompt, stream=True, store=False, max_output_tokens=32_000,
-            input=[{"role": "user", "content": json.dumps(material, ensure_ascii=False)}],
-        )
-        if control is not None:
-            control.bind_stream(stream)
-        for event in stream:
+        with model_request(logger, "compaction", model, 1,
+                           boundary_id=plan.boundary_id) as measurement:
+            stream = client.with_options(max_retries=0, timeout=180).responses.create(
+                model=model, instructions=prompt, stream=True, store=False,
+                max_output_tokens=32_000,
+                input=[{"role": "user", "content": json.dumps(material, ensure_ascii=False)}],
+            )
             if control is not None:
-                control.raise_if_cancelled()
-            if event.type == "response.completed":
-                summary = _redact(_text_summary(event.response), redact)
-                if not summary or _text_tokens(summary) >= plan.before_tokens:
-                    raise CompactionError("摘要为空或未释放上下文空间")
+                control.bind_stream(stream)
+            for frame in stream:
                 if control is not None:
                     control.raise_if_cancelled()
-                return summary
-            if event.type in ("error", "response.failed", "response.incomplete"):
-                break
-        if control is not None:
-            control.raise_if_cancelled()
-        raise CompactionError("摘要响应中断或未完整结束")
+                if frame.type == "response.completed":
+                    measurement.terminal_response(frame.response)
+                    summary = _redact(_text_summary(frame.response), redact)
+                    if not summary or _text_tokens(summary) >= plan.before_tokens:
+                        raise CompactionError("摘要为空或未释放上下文空间")
+                    if control is not None:
+                        control.raise_if_cancelled()
+                    return summary
+                if frame.type in ("error", "response.failed", "response.incomplete"):
+                    break
+            if control is not None:
+                control.raise_if_cancelled()
+            raise CompactionError("摘要响应中断或未完整结束")
     except (openai.APIError, OSError) as exc:
         if control is not None:
             control.raise_if_cancelled()

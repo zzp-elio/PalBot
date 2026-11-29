@@ -2,25 +2,27 @@
 
 import json
 import logging
+import re
 import select
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import asdict
 from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import Any
 
 from palbot.jobs import JobUnavailable, SharedShellJobs
-from palbot.logs import ToolResult, event
+from palbot.logs import ToolResult, actor_context, event, turn_context, worker_log_path
 from palbot.output import deliver_tool_output, read_regular
 from palbot.session import SessionWriteError
 from palbot.subagents import Subagents
 from palbot.task_messages import AgentInbox
-from palbot.task_store import TaskStoreError, repository_key, resolve_workspace
+from palbot.task_store import TaskStoreError, V1TaskStore, repository_key, resolve_workspace
 from palbot.tasks import V1TaskCoordinator
 from palbot.tool_context import (
     ToolContext,
@@ -46,6 +48,23 @@ logger = logging.getLogger(__name__)
 
 
 _PROGRESS_BYTES = 12 * 1024
+_WORKER_LOG_FILE = re.compile(r"([0-9a-f]{32})\.log(?:\.[12])?")
+
+
+def prune_worker_logs(store: V1TaskStore) -> None:
+    """仅轮到淘汰且已从账本确认停写的诊断文件可删除。"""
+    directory = worker_log_path("0" * 32).parent
+    try:
+        if not directory.is_dir() or directory.resolve() != directory:
+            return
+        old_runs = store.old_confirmed_run_ids(30)
+        for path in directory.iterdir():
+            match = _WORKER_LOG_FILE.fullmatch(path.name)
+            if match and match[1] in old_runs and not path.is_symlink() and path.is_file():
+                path.unlink(missing_ok=True)
+    except (OSError, sqlite3.Error, TaskStoreError) as exc:
+        event(logger, "worker.log_prune_failed", level=logging.WARNING,
+              error_type=type(exc).__name__)
 
 
 def read_worker_progress(task_dir: Path, secrets: dict[str, str]) -> dict:
@@ -149,7 +168,11 @@ class V1WorkerSupervisor:
                 raise ValueError("Worker 帧身份或顺序无效")
             seq += 1
             try:
-                result = dispatch(request)
+                log_turn = request.get("log_turn")
+                diagnostic = (turn_context(log_turn) if isinstance(log_turn, str)
+                              and re.fullmatch(r"[a-f0-9]{12}", log_turn) else nullcontext())
+                with diagnostic:
+                    result = dispatch(request)
             except SessionWriteError:
                 # Inbox 历史写入结果不确定时，当前班次需要退出，由后续班次重读文件。
                 raise
@@ -165,6 +188,7 @@ class V1WorkerSupervisor:
     def start_claimed(
         self, claimed: dict, *, model: str, environment: Mapping[str, str],
         entrypoint: Sequence[str], import_path: str | None, protected_paths: tuple[Path, ...],
+        log_level: str = "INFO",
     ) -> None:
         task, run = claimed["task"], claimed["run"]
         worker = ToolContext(
@@ -188,7 +212,7 @@ class V1WorkerSupervisor:
             Thread(
                 target=self._supervise_v1,
                 args=(worker, task, run["worker_nonce"], model, environment,
-                      entrypoint, import_path),
+                      entrypoint, import_path, log_level),
                 name=f"palbot-worker-{worker.run_id[:8]}", daemon=True,
             ).start()
 
@@ -223,10 +247,13 @@ class V1WorkerSupervisor:
     def _supervise_v1(
         self, worker: ToolContext, task: dict, nonce: str, model: str,
         environment: Mapping[str, str], entrypoint: Sequence[str], import_path: str | None,
+        log_level: str,
     ) -> None:
         run_id = worker.run_id
         process = None
         reason = "Worker 连接已关闭"
+        stage = "prepare"
+        identity_fields = {"run_id": run_id, "task_id": worker.task_id, "sub_id": worker.sub_id}
         try:
             if self._stop_requested() or self.store.get_run(run_id)["status"] != "starting":
                 return
@@ -251,38 +278,50 @@ class V1WorkerSupervisor:
                 env = worker_environment(environment, include_model=True)
                 if import_path is not None:
                     env["PYTHONPATH"] = import_path
+                stage = "spawn"
                 process = self._spawn_worker(
                     child, child_control, run_id, nonce, entrypoint, env,
                 )
                 child.close()
                 child_control.close()
                 self.store.record_worker_process(run_id, nonce=nonce, pid=process.pid)
+                event(logger, "worker.process_registered", **identity_fields,
+                      worker_pid=process.pid, log_path=str(worker_log_path(run_id)))
                 with self.lock:
                     self._control = control
+                stage = "hello"
                 parent.settimeout(5)
                 identity = {"version": VERSION, "run_id": run_id, "nonce": nonce}
                 if receive(parent) != {**identity, "kind": "hello", "pid": process.pid}:
                     raise TaskStoreError("Worker 身份确认失败")
                 with self._permit_lock:
+                    stage = "permit"
                     if self._stop_requested() or not self.store.mark_run_started(
                         run_id, nonce=nonce, pid=process.pid,
                     ):
                         return
+                    event(logger, "worker.started", **identity_fields, worker_pid=process.pid)
                     self.wake()
                     send(parent, {**identity, "kind": "permit", "model": model,
                                   "context": json.loads(json.dumps(asdict(worker), default=str)),
-                                  "session": str(session)})
+                                  "session": str(session), "log_level": log_level})
+                event(logger, "worker.permitted", **identity_fields, worker_pid=process.pid)
                 self._started_tick = time.monotonic()
                 self._progress("request")
-                self._serve_rpc(parent, identity, lambda request: self._dispatch_v1(
-                    worker, inbox, session, request,
-                ))
+                stage = "rpc"
+                with actor_context(**identity_fields):
+                    self._serve_rpc(parent, identity, lambda request: self._dispatch_v1(
+                        worker, inbox, session, request,
+                    ))
         except (ValueError, OSError, EOFError) as exc:
             reason = preview(str(exc), self._scene.secrets) or type(exc).__name__
+            if not self._stop_requested():
+                event(logger, "worker.supervision_error", level=logging.WARNING,
+                      **identity_fields, stage=stage, error_type=type(exc).__name__)
         except Exception as exc:
             reason = type(exc).__name__
-            event(logger, "worker.supervision_error", level=logging.WARNING, run_id=run_id,
-                  error_type=reason)
+            event(logger, "worker.supervision_error", level=logging.WARNING,
+                  **identity_fields, stage=stage, error_type=reason)
         finally:
             with self.lock:
                 self._disconnect()
@@ -293,6 +332,8 @@ class V1WorkerSupervisor:
                 finally:
                     if process is not None:
                         self._reap_worker(process)
+                        event(logger, "worker.process_exited", **identity_fields,
+                              worker_pid=process.pid, exit_code=process.returncode)
                 failure = self.snapshot().get("failure") or reason
                 self.reconcile(run_id, process=process, reason=failure)
             except Exception:
@@ -311,11 +352,15 @@ class V1WorkerSupervisor:
             return True
         pid = process.pid if process is not None else run["worker_pid"]
         if pid is not None and group_alive(pid):
-            self.store.note_unconfirmed(run_id, "Worker 进程组停写待核实")
+            if self.store.note_unconfirmed(run_id, "Worker 进程组停写待核实"):
+                event(logger, "worker.stop_unconfirmed", level=logging.WARNING,
+                      run_id=run_id, task_id=run["task_id"], stage="worker_group", worker_pid=pid)
             return False
         with self.store._database() as db:
             if self.store._has_live_jobs(db, run_id):
-                self.store.note_unconfirmed(run_id, "所属作业停写待核实")
+                if self.store.note_unconfirmed(run_id, "所属作业停写待核实"):
+                    event(logger, "worker.stop_unconfirmed", level=logging.WARNING,
+                          run_id=run_id, task_id=run["task_id"], stage="owned_jobs")
                 return False
         with self._permit_lock:
             run = self.store.get_run(run_id)
@@ -327,7 +372,12 @@ class V1WorkerSupervisor:
                 status, error = "completed", None
             else:
                 status, error = "failed", reason
-            self.store.settle_run(run_id, status, stop_confirmed=True, error_summary=error)
+            message_id = self.store.settle_run(
+                run_id, status, stop_confirmed=True, error_summary=error,
+            )
+        event(logger, "worker.settled", run_id=run_id, task_id=run["task_id"], status=status,
+              stop_confirmed=True, message_id=message_id)
+        prune_worker_logs(self.store)
         self.wake()
         return True
 
@@ -368,7 +418,11 @@ class V1WorkerSupervisor:
         if kind == "inbox":
             messages = inbox.pending(limit=1)
             items = [inbox.write_history(session, message) for message in messages]
-            inbox.claim([message.message_id for message in messages])
+            ids = [message.message_id for message in messages]
+            inbox.claim(ids)
+            if ids:
+                event(logger, "inbox.claimed", recipient_id=inbox.recipient_id, message_ids=ids,
+                      count=len(ids), kinds=sorted({message.kind for message in messages}))
             for message in messages:
                 self._scene.add_exchange(message.kind, preview(
                     message.content["text"], self._scene.secrets,
@@ -400,6 +454,8 @@ class V1WorkerSupervisor:
             if self.subagents is not None and self.subagents.waiting(worker.run_id):
                 return {"action": "wait"}
             if self.store.begin_finishing(worker.run_id, request["text"]):
+                event(logger, "worker.finishing", run_id=worker.run_id,
+                      result_chars=len(request["text"]))
                 if not request["text"]:
                     event(logger, "worker.final_empty", level=logging.WARNING, run_id=worker.run_id)
                 self._progress("finishing")

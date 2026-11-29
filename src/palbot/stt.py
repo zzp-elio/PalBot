@@ -9,16 +9,19 @@ import re
 import shutil
 import tarfile
 import tempfile
+import time
 import urllib.request
 import wave
 from array import array
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import copy_context
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
+from uuid import uuid4
 
-from palbot.logs import event
+from palbot.logs import actor_context, event
 
 if TYPE_CHECKING:
     from sherpa_onnx import OfflineRecognizer
@@ -166,7 +169,7 @@ def _read_cache(path: Path) -> str | None:
         return None
 
 
-def _write_cache(path: Path, text: str) -> None:
+def _write_cache(path: Path, text: str) -> bool:
     temp = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -176,8 +179,9 @@ def _write_cache(path: Path, text: str) -> None:
             temp = Path(dest.name)
             dest.write(text)
         os.replace(temp, path)
+        return True
     except (OSError, UnicodeError):
-        pass
+        return False
     finally:
         if temp is not None:
             try:
@@ -209,7 +213,8 @@ class Transcriber:
 
     def submit_dictation(self, pcm: bytes, sample_rate: int) -> Future[tuple[str | None, str]]:
         """把单声道 16 位 PCM 交给现有识别线程，无需媒体缓存。"""
-        return self._executor.submit(self._dictate, pcm, sample_rate)
+        with actor_context(stt_id=uuid4().hex[:12], stt_source="dictation"):
+            return self._executor.submit(copy_context().run, self._dictate, pcm, sample_rate)
 
     def _dictate(self, pcm: bytes, sample_rate: int) -> tuple[str | None, str]:
         if reason := self.unavailable_reason():
@@ -240,33 +245,54 @@ class Transcriber:
     def transcribe(self, media_id: str, audio_path: Path) -> tuple[str | None, str]:
         """返回文字和失败原因。超时后，后台任务仍会写入缓存。"""
         cache = self._cache_path(media_id)
-        if cache is not None and (text := _read_cache(cache)) is not None:
-            return text, ""
-        if reason := self.unavailable_reason():
-            return None, reason
-        future = self._executor.submit(self._transcribe, cache, audio_path)
-        try:
-            return future.result(timeout=self.timeout_s)
-        except TimeoutError:
-            return None, "timeout"
-        except Exception:
-            return None, "error"
+        with actor_context(stt_id=uuid4().hex[:12], stt_source="attachment"):
+            if cache is not None and (text := _read_cache(cache)) is not None:
+                event(logger, "stt.cache_hit", level=logging.DEBUG, result_chars=len(text))
+                return text, ""
+            if reason := self.unavailable_reason():
+                event(logger, "stt.unavailable", level=logging.DEBUG, reason=reason)
+                return None, reason
+            started = time.monotonic()
+            future = self._executor.submit(copy_context().run, self._transcribe, cache, audio_path)
+            try:
+                return future.result(timeout=self.timeout_s)
+            except TimeoutError:
+                event(logger, "stt.wait_timeout", level=logging.WARNING,
+                      elapsed_ms=round((time.monotonic() - started) * 1000))
+                return None, "timeout"
+            except Exception:
+                return None, "error"
 
     def _transcribe(
         self, cache: Path | None, audio_path: Path | BinaryIO,
     ) -> tuple[str | None, str]:
         # 排队时前一个任务可能已完成同一文件的转写。
         if cache is not None and (text := _read_cache(cache)) is not None:
+            event(logger, "stt.cache_hit", level=logging.DEBUG, queued=True, result_chars=len(text))
             return text, ""
+        started = time.monotonic()
         try:
             samples = _decode_audio(audio_path)
-        except Exception:
+        except Exception as exc:
+            event(logger, "stt.recognition_failed", level=logging.WARNING, stage="decode",
+                  error_type=type(exc).__name__)
             return None, "decode_failed"
-        if self._recognizer is None:
-            self._recognizer = _make_recognizer(self.models_dir / MODEL_NAME, self.hotwords)
-        text = _recognize(self._recognizer, samples)
-        if cache is not None:
-            _write_cache(cache, text)
+        decoded = time.monotonic()
+        try:
+            if self._recognizer is None:
+                self._recognizer = _make_recognizer(self.models_dir / MODEL_NAME, self.hotwords)
+            text = _recognize(self._recognizer, samples)
+        except Exception as exc:
+            event(logger, "stt.recognition_failed", level=logging.WARNING, stage="recognize",
+                  error_type=type(exc).__name__)
+            raise
+        cache_saved = _write_cache(cache, text) if cache is not None else None
+        if cache_saved is False:
+            event(logger, "stt.cache_write_failed", level=logging.WARNING)
+        event(logger, "stt.recognized", result_chars=len(text), cache_saved=cache_saved,
+              audio_seconds=round(len(samples) / SAMPLE_RATE, 2),
+              decode_ms=round((decoded - started) * 1000),
+              elapsed_ms=round((time.monotonic() - started) * 1000))
         return text, ""
 
 

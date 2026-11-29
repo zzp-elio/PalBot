@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -11,9 +12,12 @@ from types import SimpleNamespace
 import pytest
 from telegram import Update
 
+from palbot import runtime as runtime_module
+from palbot.logs import setup_logging
 from palbot.runtime import TurnView, open_runtime
 from palbot.session import append_items, load_history
 from palbot.worker_shell import group_alive
+from tests.test_logs import log_home as log_home
 from tests.test_runtime import reply, turn, until
 from tests.test_telegram import attach_fake_bot
 from tests.test_telegram_durable_inbox import incoming
@@ -58,10 +62,11 @@ class Secretary:
         raise AssertionError("意外的秘书请求")
 
 
-def test_tui_and_telegram_share_production_runtime_and_real_worker(tmp_path, monkeypatch):
+def test_tui_and_telegram_share_production_runtime_and_real_worker(tmp_path, monkeypatch, log_home):
     fixture = tmp_path.resolve()
     secretary = Secretary()
     install_worker_fixture(monkeypatch, fixture, "workflow", secretary)
+    monkeypatch.setattr(runtime_module, "setup_logging", setup_logging)
 
     async def drive():
         with open_runtime("tui", task_db_path=fixture / "v1.sqlite",
@@ -117,7 +122,8 @@ def test_tui_and_telegram_share_production_runtime_and_real_worker(tmp_path, mon
                                       ).fetchone()
 
             await until(lambda: owned_job() is not None and owned_job()["background"])
-            pid = owned_job()["pgid"]
+            job_row = owned_job()
+            pid = job_row["pgid"]
             command = incoming(24, f"/task_stop {task_id} {successor}")
             await adapter.on_message(command, None)
             await until(lambda: run_status(store, successor, "stopped"), timeout=12)
@@ -137,6 +143,41 @@ def test_tui_and_telegram_share_production_runtime_and_real_worker(tmp_path, mon
             ))
             controls = [item for item in messages(store) if item["kind"] == "control"]
             assert len(controls) == 2 and {item["state"] for item in controls} == {"handled"}
+
+        log_root = log_home / ".palbot" / "logs"
+        log = (log_root / "palbot.log").read_text().splitlines()
+
+        def find(name, **fields):
+            return next(line for line in log if f"event={name} " in line and all(
+                f"{key}={value}" in line for key, value in fields.items()
+            ))
+
+        local_input = find("inbox.accepted", source="local")
+        local_id = re.search(r"message_id=(\d+)", local_input)[1]
+        claim = find("inbox.claimed", message_ids=f"[{local_id}]", recipient_id="secretary")
+        delegation = find("worker.delegate_receipt", run_id=original_run)
+        settle = find("inbox.settled", message_ids=f"[{local_id}]", status="handled")
+        turn_id = re.search(r"turn=([a-f0-9]{12})", claim)[1]
+        assert all(f"turn={turn_id}" in line for line in (delegation, settle))
+        find("worker.claimed", run_id=original_run)
+        find("worker.permitted", run_id=original_run)
+        notice = find("worker.settled", run_id=original_run, status="completed")
+        notice_id = re.search(r"message_id=(\d+)", notice)[1]
+        find("inbox.claimed", message_ids=f"[{notice_id}]", recipient_id="secretary")
+        find("worker.stop_receipt", run_id=successor, status="stopping")
+        job = find("job.background", job_id=job_row["job_id"], run_id=successor)
+        worker_turn = re.search(r"origin_turn=([a-f0-9]{12})", job)[1]
+        assert f"turn={worker_turn}" in (log_root / "workers" / f"{successor}.log").read_text()
+        find("job.settled", job_id=job_row["job_id"], status="stopped")
+        find("worker.settled", run_id=successor, status="stopped", stop_confirmed="True")
+        receive = find("telegram.receipt", outcome="accepted", state="pending")
+        received_id = re.search(r"message_id=(\d+)", receive)[1]
+        telegram_claim = find("inbox.claimed", message_ids=f"[{received_id}]")
+        telegram_turn = re.search(r"turn=([a-f0-9]{12})", telegram_claim)[1]
+        queued = find("telegram.delivery_queued", turn=telegram_turn)
+        delivery_id = re.search(r"delivery_id=([a-f0-9]{12})", queued)[1]
+        find("telegram.delivery_finished", turn=telegram_turn, delivery_id=delivery_id,
+             outcome="confirmed", fragments_confirmed=1)
 
     asyncio.run(drive())
 

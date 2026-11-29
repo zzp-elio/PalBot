@@ -1,10 +1,12 @@
 """秘书任务工具的输入校验与任务账本协调。"""
 
+import logging
 import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from palbot.logs import event
 from palbot.output import read_regular
 from palbot.task_store import StopTarget, TaskStoreError, V1TaskStore
 from palbot.tool_context import TaskFileScope
@@ -15,6 +17,7 @@ from palbot.worker_progress import preview
 if TYPE_CHECKING:
     from palbot.task_notifications import V1TaskDispatch
 
+logger = logging.getLogger(__name__)
 NOT_SCHEDULED = "已登记，本阶段尚未接通后台执行。"
 
 
@@ -67,6 +70,9 @@ class V1TaskCoordinator:
             repo_path=_repo_argument(repo_path, workspace),
             agents_md=agents_md, progress_md=progress_md, task_md=task_md,
         )
+        event(logger, "worker.delegate_receipt", operation_id=operation_id,
+              task_id=result["task_id"], sub_id=result["sub_id"], run_id=result["run_id"],
+              message_id=result["message_id"], status=result["status"])
         if self.dispatch is None:
             result.update(scheduler_ready=False, acknowledgement=NOT_SCHEDULED)
         else:
@@ -76,6 +82,9 @@ class V1TaskCoordinator:
 
     def send_worker_message(self, task_id: str, message: str, *, operation_id: str) -> dict:
         result = self.store.send_worker_message(task_id, message, operation_id=operation_id)
+        event(logger, "worker.input_receipt", operation_id=operation_id,
+              task_id=result["task_id"], sub_id=result["sub_id"], run_id=result["run_id"],
+              message_id=result["message_id"], status=result["status"])
         if self.dispatch is not None:
             self.dispatch.notify_input(result["run_id"])
         return self._refresh_receipt(result)

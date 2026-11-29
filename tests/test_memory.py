@@ -1,4 +1,5 @@
 import json
+import logging
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -7,8 +8,11 @@ import psycopg
 import pytest
 
 import palbot.memory as memory_module
+from palbot.agent import run_tool
 from palbot.config import MemoryConfig
-from palbot.memory import MemoryClient, MemorySearchResult, MemoryServiceError
+from palbot.logs import turn_context
+from palbot.memory import MemoryClient, MemorySearchResult, MemoryServiceError, PassiveRecall
+from palbot.tools import SEARCH_MEMORY_TOOL
 
 
 @pytest.fixture
@@ -82,6 +86,49 @@ def test_search_distinguishes_failed_routes_from_empty(settings, mock_http):
         MemoryClient(replace(settings, bm25_enabled=False)).search("synthetic")
     mock_http(lambda request: httpx.Response(200, json={"success": True, "results": []}))
     assert client.search("synthetic") == MemorySearchResult(())
+
+
+@pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG])
+def test_active_and_passive_query_privacy_and_correlation(settings, mock_http, caplog, level):
+    caplog.set_level(level)
+    records = [{"memory_type": "graph_fact", "id": f"fact-{i}", "details": "私有结果正文"}
+               for i in range(25)]
+    mock_http(lambda request: httpx.Response(200, json={"success": True, "results": records}))
+    query = (f"query-fixture {settings.api_key} https://unit.invalid/?sig=prv-url-value "
+             + "长" * 501 + "截断后的内容")
+    arguments = json.dumps({"query": query})
+    client = MemoryClient(settings)
+    tool_call = SimpleNamespace(name="search_memory", arguments=arguments, call_id="active-1")
+    output = [SimpleNamespace(type="function_call", name="search_memory", arguments=arguments)]
+    planner = SimpleNamespace(with_options=lambda **_: SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **_: SimpleNamespace(output=output)),
+    ))
+    with turn_context("test-turn"):
+        assert run_tool(tool_call, jobs=None, memory=client)
+        recall = PassiveRecall(client)
+        recall.accepted(1)
+        item = recall.prepare(planner, "fake", [], "", SEARCH_MEMORY_TOOL, "fake", None)
+        recall.submitted([item])
+
+    events = [(record.msg, record.palbot_fields) for record in caplog.records
+              if hasattr(record, "palbot_fields")]
+    queries = [fields for name, fields in events if name == "memory.search_query"]
+    ids = [fields for name, fields in events if name == "memory.search_ids"]
+    consumed = [fields for name, fields in events if name == "memory.recall_consumed"]
+    assert {fields["recall_mode"] for fields in consumed} == {"active", "passive"}
+    if level == logging.INFO:
+        assert not queries and not ids
+    else:
+        assert {fields["recall_mode"] for fields in queries} == {"active", "passive"}
+        assert {fields["recall_id"] for fields in queries} == {
+            fields["recall_id"] for fields in consumed
+        }
+        assert all("query-fixture" in fields["query"] and "已截断" in fields["query"]
+                   for fields in queries)
+        assert len(ids) == 2 and all(len(fields["ids"]) == 20 for fields in ids)
+    assert not any(text in str(events) for text in (
+        settings.api_key, "prv-url-value", "私有结果正文", "截断后的内容",
+    ))
 
 
 @pytest.mark.parametrize("failure", [None, "stored", "timeout"])

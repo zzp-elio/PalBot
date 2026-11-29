@@ -22,7 +22,7 @@ from palbot import runtime as runtime_module
 from palbot.agent import RequestHistory, StreamFailedError, agent_loop, run_tool
 from palbot.config import load_config, load_environment
 from palbot.jobs import ShellJobs
-from palbot.logs import MAX_ARG_VALUE_CHARS, format_tool_args, setup_logging
+from palbot.logs import MAX_ARG_VALUE_CHARS, event, format_tool_args, setup_logging, worker_log_path
 from palbot.sandbox import is_seatbelt_available
 from palbot.session import append_items
 from palbot.tavily_search import TavilyError
@@ -35,6 +35,49 @@ _ASSISTANT_TEXT = "PALBOT_PRIVATE_ASSISTANT_BODY"
 _FILE_TEXT = "PALBOT_PRIVATE_WRITE_BODY"
 _EDIT_TEXT = "PALBOT_PRIVATE_EDIT_BODY"
 _STDOUT = "PALBOT_PRIVATE_TOOL_STDOUT"
+
+
+def test_structured_redaction_and_safe_setup_failure(log_home, capsys):
+    directory = log_home / ".palbot" / "logs"
+    directory.parent.mkdir()
+    directory.write_text("阻挡日志目录")
+    setup_logging({"LOG_FIXTURE_KEY": "fake-nested-full-secret"})
+    setup_logging({})
+    event(logger, "demo", error="fake-nested-full-secret")
+    assert capsys.readouterr().err == "PalBot 诊断日志暂时无法写入。\n"
+    root = logging.getLogger()
+    root.removeHandler(next(h for h in root.handlers if h.name == "palbot-unavailable"))
+    directory.unlink()
+    setup_logging({"LOG_FIXTURE_KEY": "fake-nested-full-secret"})
+    event(logger, "demo.nested", values={"list": ["fake-nested-full-secret"],
+                                        "password": "unregistered-secret"})
+    content = _log_path(log_home).read_text()
+    assert "pid=" in content and "role=secretary" in content
+    assert "event=demo.nested" in content and "已隐藏" in content
+    assert "fake-nested-full-secret" not in content and "unregistered-secret" not in content
+
+
+def test_worker_rotation_is_independent_and_private(log_home):
+    run_id = "1" * 32
+    setup_logging({}, worker={"run_id": run_id, "task_id": "task", "sub_id": "sub"}, max_bytes=200)
+    for serial in range(10):
+        event(logger, "fixture.worker", seq=serial, note="x" * 100)
+    path = worker_log_path(run_id)
+    files = sorted(path.parent.glob("*.log*"))
+    assert files == [path, path.with_suffix(".log.1"), path.with_suffix(".log.2")]
+    assert all(stat.S_IMODE(item.stat().st_mode) == 0o600 for item in files)
+    assert "role=worker" in path.read_text() and f"run_id={run_id}" in path.read_text()
+    assert not _log_path(log_home).exists()
+
+
+def test_message_and_tts_preview_only_reports_length(log_home, shell_jobs):
+    setup_logging({})
+    body = "不写入工具日志的消息内容"
+    for tool in ("send_user_message", "text_to_speech"):
+        run_tool(_tool(tool, tool, text=body), jobs=shell_jobs)
+    content = _log_path(log_home).read_text()
+    assert "tool=send_user_message" in content and "tool=text_to_speech" in content
+    assert f"text_chars={len(body)}" in content and body not in content
 
 
 @pytest.fixture
@@ -200,6 +243,14 @@ log_level = "DEBUG"
     ids = {line.split("turn=", 1)[1].split()[0] for line in worker_lines}
     assert len(ids) == 1 and "-" not in ids
     assert "outcome=completed rounds=2" in text
+    req_starts = [line for line in text.splitlines() if "event=model.request_start" in line]
+    req_ends = [line for line in text.splitlines() if "event=model.request_end" in line]
+    assert len(req_starts) == len(req_ends) == 2
+    assert [re.search(r"request_id=(\w+)", line)[1] for line in req_starts] == [
+        re.search(r"request_id=(\w+)", line)[1] for line in req_ends
+    ]
+    assert all("purpose=normal" in line and "boundary=unavailable" in line for line in req_ends)
+    assert "first_text_ms=" not in req_ends[0] and "first_text_ms=" in req_ends[1]
     assert "input_tokens=38 cached_tokens=10" in text
     assert "tool=write_file" in text and "call_id=write-1" in text
     assert "note.txt" in text and _FILE_TEXT in text
@@ -437,7 +488,10 @@ def test_uncaught_exceptions_log_safe_stack_and_display_default_traceback(
             sys.excepthook(type(e), e, e.__traceback__)
         level, event_name = "CRITICAL", "app.crash"
     text = _log_path(log_home).read_text()
-    assert f"{level} turn=- palbot.logs: event={event_name} error_type=RuntimeError" in text
+    assert re.search(
+        rf"{level} pid=\d+ role=secretary turn=- palbot.logs: "
+        rf"event={event_name} error_type=RuntimeError", text,
+    )
     assert "Traceback" in text and _USER_TEXT not in text
     stderr = capsys.readouterr().err
     assert stderr.count("Traceback (most recent call last):") == 1

@@ -16,6 +16,8 @@ from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from palbot.logs import event
+
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 TICK_SECONDS = 1
 _MONTH_NAMES = {
@@ -174,6 +176,8 @@ class CronScheduler:
             ) else rule for key, rule in saved.items()}
             if saved != rules:
                 self._save(rules)
+                event(logger, "cron.startup_updated", rule_count=len(rules),
+                      changed_count=sum(rule != saved[key] for key, rule in rules.items()))
             else:
                 self._rules = rules
         self._thread.start()
@@ -194,6 +198,8 @@ class CronScheduler:
                 next_at = CronSchedule.parse(cron).next_after(now)
             rule = CronRule(uuid4().hex[:12], instruction, at, cron, True, next_at.isoformat())
             self._save(self._rules | {rule.cron_id: rule})
+            event(logger, "cron.created", cron_id=rule.cron_id, next_at=rule.next_at,
+                  recurring=rule.cron is not None)
             return rule.receipt()
 
     def list(self) -> list[dict]:
@@ -204,8 +210,11 @@ class CronScheduler:
         with self._lock:
             if not isinstance(cron_id, str) or cron_id not in self._rules:
                 raise ValueError("未找到定时规则，请使用实际返回的 cron_id")
-            rule = replace(self._rules[cron_id], enabled=False, next_at=None)
+            previous = self._rules[cron_id]
+            rule = replace(previous, enabled=False, next_at=None)
             self._save(self._rules | {cron_id: rule})
+            if previous != rule:
+                event(logger, "cron.cancelled", cron_id=cron_id)
             return rule.receipt()
 
     def tick(self) -> None:
@@ -217,14 +226,25 @@ class CronScheduler:
                     return
                 if rule.next_at is not None and _once_at(rule.next_at) <= now:
                     self._due(rule)
-                    self._save(self._rules | {rule.cron_id: rule.advance(now)})
+                    advanced = rule.advance(now)
+                    self._save(self._rules | {rule.cron_id: advanced})
+                    event(logger, "cron.advanced", cron_id=rule.cron_id,
+                          due_at=rule.next_at, next_at=advanced.next_at, enabled=advanced.enabled)
 
     def _run(self) -> None:
+        last_error = None
         while not self._stop.is_set():
             try:
                 self.tick()
-            except (OSError, ValueError, sqlite3.Error):
-                logger.warning("event=cron.tick_failed", exc_info=True)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                if type(exc) is not last_error:
+                    event(logger, "cron.tick_failed", level=logging.WARNING,
+                          error_type=type(exc).__name__, exc_info=True, stack_only=True)
+                last_error = type(exc)
+            else:
+                if last_error is not None:
+                    event(logger, "cron.tick_recovered")
+                    last_error = None
             self._stop.wait(TICK_SECONDS)
 
     def close(self) -> None:

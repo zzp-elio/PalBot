@@ -8,12 +8,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from palbot.jobs import SharedShellJobs
+from palbot.logs import event
 from palbot.subagents import Subagents
 from palbot.task_store import WORKER_LIMIT, StopTarget, TaskStoreError
 from palbot.tasks import V1TaskCoordinator
 from palbot.tool_context import worker_environment
 from palbot.tools import WebFetch, WebSearch
-from palbot.worker_runtime import V1WorkerSupervisor
+from palbot.worker_runtime import V1WorkerSupervisor, prune_worker_logs
 
 logger = logging.getLogger(__name__)
 QUEUE_REASONS = {
@@ -34,6 +35,7 @@ class V1TaskDispatch:
         import_path: str | None = None, protected_paths: tuple[Path, ...] = (),
         search: WebSearch | None = None, fetch: WebFetch | None = None,
         subagents: Subagents | None = None,
+        log_level: str = "INFO",
     ) -> None:
         self.jobs = jobs
         self.wake_inbox = wake
@@ -47,6 +49,7 @@ class V1TaskDispatch:
         self._clock = time.monotonic
         self._next_job_sample = 0.0
         self.model = model
+        self.log_level = log_level
         self.environment = {
             **worker_environment(environment),
             "PALBOT_API_KEY": api_key, "PALBOT_BASE_URL": base_url, "PALBOT_MODEL": model,
@@ -63,6 +66,7 @@ class V1TaskDispatch:
     def start(self) -> None:
         self.jobs.reconcile(recovery=True)
         self._reconcile_inactive()
+        prune_worker_logs(self.tasks.store)
         self._thread.start()
 
     def stop(self) -> None:
@@ -109,6 +113,7 @@ class V1TaskDispatch:
                     logger.debug("班次 %s 仍待核对（%s）", run_id, type(exc).__name__)
 
     def _run(self) -> None:
+        last_error = None
         while not self.stopping.is_set():
             self.wake.clear()
             try:
@@ -116,8 +121,15 @@ class V1TaskDispatch:
                 for _ in self._supervisors:
                     if not self.schedule_one():
                         break
-            except Exception:
-                logger.warning("任务调度暂未完成", exc_info=True)
+            except Exception as exc:
+                if type(exc) is not last_error:
+                    event(logger, "worker.scheduler_failed", level=logging.WARNING,
+                          error_type=type(exc).__name__, exc_info=True, stack_only=True)
+                last_error = type(exc)
+            else:
+                if last_error is not None:
+                    event(logger, "worker.scheduler_recovered")
+                    last_error = None
             self.wake.wait(0.2)
 
     def force_stop(self, task_id: str, run_id: str) -> bool:
@@ -151,12 +163,14 @@ class V1TaskDispatch:
             if claimed is None:
                 return False
             run_id = claimed["run"]["run_id"]
+            event(logger, "worker.claimed", run_id=run_id, task_id=claimed["task"]["task_id"],
+                  sub_id=claimed["task"]["sub_id"])
             self._claim = (run_id, slot)
             try:
                 slot.start_claimed(
                     claimed, model=self.model, environment=self.environment,
                     entrypoint=self.entrypoint, import_path=self.import_path,
-                    protected_paths=self.protected_paths,
+                    protected_paths=self.protected_paths, log_level=self.log_level,
                 )
             finally:
                 self._claim = None
@@ -180,6 +194,8 @@ class V1TaskDispatch:
 
     def notify_stop(self, task_id: str, result: dict) -> None:
         """停止事务提交后唤醒对应监督器及秘书。"""
+        event(logger, "worker.stop_receipt", task_id=task_id, run_id=result["run_id"],
+              status=result["status"], cancelled_run_ids=result["cancelled_run_ids"])
         if result["status"] == "stopping":
             self.force_stop(task_id, result["run_id"])
         self.wake.set()

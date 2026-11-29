@@ -42,3 +42,30 @@ uv run --no-sync uvicorn mirix.server.rest_api:app --host 127.0.0.1 --port 8531 
 单元测试使用假传输和数据库连接，运行 `uv run pytest tests/test_memory.py tests/test_config.py`。真实配置和结果按 [task-106](../tasks/task-106.md) 记录。检索和 Core 读取属于派生资料，实际记忆可见性可能晚于对话或压缩进度。
 
 后台 add 读超时为 300 秒。若失去回执，PalBot 保留原 Cursor 并有界退避。前台自动准备默认总等待 30 秒，可用 `memory_passive_enabled = false` 仅保留 Core 与主动查找。BM25 是独立增强开关。先用 [V1 实测](../research/palbot-mirix-memory-v1-validation.md) 的等待、召回和引用指标对照，再调用户配置。
+
+## 正式实例排障
+
+在本机部署目录查看 Docker 健康状态和有界日志。
+
+```sh
+cd ~/.palbot/mirix
+./mirixctl status
+docker compose --env-file deploy.env logs --timestamps --since 30m --tail 200 api
+docker compose --env-file deploy.env logs --timestamps --tail 100 postgres redis neo4j
+```
+
+PalBot 的 `memory.sync_target` 说明登记，`memory.add_acknowledged` 说明收到 HTTP 回执，`memory.sync_advanced` 说明本地 Cursor 已推进。用本地会话、字节区间和时间窗口对应 MIRIX 的阶段日志。主动与自动召回的 `memory.search_route` 记录两路 HTTP 检索，Graph Union 可以在 API 日志看到。PalBot 的 `log_level = "DEBUG"` 可查看主动、被动的脱敏限长 Query 及有界结果 ID，排查后恢复 INFO。Neo4j 的服务内文件位于容器 `/logs`。上游图日志可能含衍生词项，应按私有资料处理。[正式实例实测](../research/palbot-observability-v2-independent-review.md#正式-mirix-日志现场)
+
+### Docker 日志轮转
+
+正式 Compose 的 API、PostgreSQL、Redis 和 Neo4j 均配置 `json-file`，每个容器最多保留三份、每份约 10 MB。Docker 在创建容器时读取日志配置。API 已有限额，三个依赖服务的配置已写入本机 Compose，会在下次计划维护重建依赖容器时生效。轮转上限适用于 Docker 的 stdout/stderr 日志。Neo4j 在容器 `/logs` 另有内部文件。
+
+在计划维护时，先停止 PalBot，再在 `~/.palbot/mirix` 重建依赖容器并保留既有命名卷。
+
+```sh
+docker compose --env-file deploy.env up -d --force-recreate --wait postgres redis neo4j
+./mirixctl status
+docker compose --env-file deploy.env ps -q api postgres redis neo4j | xargs docker inspect --format '{{.Name}} {{json .HostConfig.LogConfig}}'
+```
+
+确认 API 与数据库恢复健康后再启动 PalBot。数据库持久卷应继续挂载到原服务。

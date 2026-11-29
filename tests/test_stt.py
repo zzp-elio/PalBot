@@ -1,5 +1,6 @@
 import hashlib
 import io
+import logging
 import sys
 import tarfile
 import tempfile
@@ -166,6 +167,7 @@ def test_transcription_failure_uses_neutral_placeholder(
 
 
 def test_timeout_still_populates_cache(fake_model, media, make_transcriber, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG, logger=stt.__name__)
     store, ref, audio = media
     recognition = FakeRecognizer("后台完成")
     release = Event()
@@ -194,6 +196,11 @@ def test_timeout_still_populates_cache(fake_model, media, make_transcriber, monk
     wire = build_input([audio], store, transcriber)
     assert wire[0]["content"][0]["text"] == "[语音转写 a.wav]：后台完成"
     assert recognition.segments == [1]
+    stages = {record.msg: record.palbot_fields for record in caplog.records
+              if record.msg in {"stt.wait_timeout", "stt.recognized", "stt.cache_hit"}}
+    assert stages["stt.wait_timeout"]["stt_id"] == stages["stt.recognized"]["stt_id"]
+    assert stages["stt.recognized"]["cache_saved"] is True
+    assert stages["stt.cache_hit"]["result_chars"] == 4 and "后台完成" not in caplog.text
 
 
 def test_dictation_future_owns_wav_after_timeout(

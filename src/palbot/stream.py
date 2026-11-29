@@ -119,9 +119,12 @@ class TurnAssembler:
         self.completed: bool = False
         self.failure: StreamFailure | None = None
         self.usage_cached_tokens: int = 0
+        self.cached_tokens: int | None = None
         self.usage_input_tokens: int = 0
         self.response_usage: tuple[int | None, int | None] = (None, None)
         self.verified_output = False
+        self.response_id: str | None = None
+        self.boundary = "unavailable" if verify_output else "not_requested"
         self._active_index: int = 0
         self.active_render_slot: int | None = None
 
@@ -291,22 +294,26 @@ class TurnAssembler:
             self._complete(getattr(event, "response", event))
 
     def _complete(self, response: Any) -> None:
+        self.response_id = _field(response, "id")
         slots = [self.slots[index] for index in sorted(self.slots)]
         items = [slot.item for slot in slots if slot.item is not None]
         if self.verify_output and (output := _field(response, "output")) is not None:
             # 终止快照用于核对身份，缺项不从快照补出工具调用。
             if not _matching_output(output, items):
+                self.boundary = "mismatch"
                 self.failure = StreamFailure(
                     kind="incomplete", code=None, message="模型终止快照与已接收输出不一致",
                 )
                 return
             self.verified_output = bool(items)
+            self.boundary = "verified" if items else "no_items"
         self.completed = True
         self._flush_pending_slots()
         usage = _field(response, "usage")
-        self.usage_cached_tokens = _token_count(
+        self.cached_tokens = _token_count(
             _field(_field(usage, "input_tokens_details"), "cached_tokens"),
-        ) or 0
+        )
+        self.usage_cached_tokens = self.cached_tokens or 0
         self.response_usage = (
             _token_count(_field(usage, "input_tokens")),
             _token_count(_field(usage, "output_tokens")),

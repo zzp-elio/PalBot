@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol
 from uuid import uuid4
 
-from palbot.logs import event, redact_log_text
+from palbot.logs import current_call, current_turn, event, redact_log_text
 from palbot.output import deliver_tool_output
 from palbot.task_schema import ACTIVE_JOB_STATES
 from palbot.tool_context import JobOwner, worker_environment
@@ -130,9 +130,18 @@ class ShellJob:
     expiry: threading.Timer | None = None
     owner: JobOwner | None = None
     call_id: str | None = None
+    origin_turn: str | None = None
     lease: JobLease | None = None
     output_identity: tuple[int, int] | None = None
     output_secrets: dict[str, str] | None = None
+
+    def log_fields(self) -> dict[str, str | None]:
+        owner = self.owner
+        return {
+            "job_id": self.id, "call_id": self.call_id, "origin_turn": self.origin_turn,
+            "task_id": owner.task_id if owner else None, "sub_id": owner.sub_id if owner else None,
+            "run_id": owner.run_id if owner else None,
+        }
 
     def stop_process(self) -> None:
         if self.lease is None:
@@ -257,11 +266,12 @@ class ShellJobs:
 
             job = ShellJob(
                 job_id, command, process, output, cwd, checked_output, time.monotonic(), spool,
-                owner=owner, call_id=call_id, lease=lease, output_identity=identity,
+                owner=owner, call_id=call_id or current_call(), origin_turn=current_turn(),
+                lease=lease, output_identity=identity,
                 output_secrets=output_secrets,
             )
             self._entries[job.id] = job
-        event(logger, "job.start", job_id=job.id, pid=process.pid)
+        event(logger, "job.start", **job.log_fields(), job_pid=process.pid)
         return job
 
     @staticmethod
@@ -280,7 +290,7 @@ class ShellJobs:
                 raise JobUnavailable("PalBot 正在退出，无法转后台")
             job.background = True
             threading.Thread(target=self._watch, args=(job,), daemon=True).start()
-            event(logger, "job.background", job_id=job.id)
+            event(logger, "job.background", **job.log_fields())
 
     def release_foreground(self, job: ShellJob) -> None:
         """前台命令结束或取消后释放文件与名额。"""
@@ -340,7 +350,7 @@ class ShellJobs:
         # elapsed_ms 是单调时钟差值，不随系统墙钟调整。
         elapsed_ms = round((job.ended_at - job.started_at) * 1000)
         event(
-            logger, "job.stop" if reason else "job.complete", job_id=job.id,
+            logger, "job.stop" if reason else "job.complete", **job.log_fields(),
             state=job.state, exit_code=code, reason=reason, elapsed_ms=elapsed_ms,
         )
 
@@ -543,14 +553,19 @@ class SharedShellJobs(ShellJobs):
             return True
         if row["pgid"] is not None and group_alive(row["pgid"]):
             with self.store._write() as db:
-                db.execute(
-                    "UPDATE shell_jobs SET error_summary='作业组停写待核实' WHERE job_id=?",
+                changed = db.execute(
+                    "UPDATE shell_jobs SET error_summary='作业组停写待核实'"
+                    " WHERE job_id=? AND error_summary IS NOT '作业组停写待核实'",
                     (job_id,),
-                )
+                ).rowcount
+            if changed:
+                event(logger, "job.stop_unconfirmed", level=logging.WARNING, job_id=job_id,
+                      run_id=row["run_id"], pgid=row["pgid"])
             return False
         with self._lock:
             job = self._entries.get(job_id)
         tail = None
+        message_id = None
         if row["background"] and job is not None and job.output_identity is not None:
             tail = job_tail(job.output_path, job.output_secrets or {}, expected=job.output_identity)
         with self.store._write() as db:
@@ -575,9 +590,15 @@ class SharedShellJobs(ShellJobs):
                 )
                 if recipient_available:
                     text = f"作业 #{job_id} {status}，退出码 {code if code is not None else '未知'}"
-                    record_job_result(db, job_id, text + (f"\n{tail}" if tail else ""))
+                    message_id = record_job_result(db, job_id, text + (f"\n{tail}" if tail else ""))
             else:
                 db.execute("DELETE FROM shell_jobs WHERE job_id=?", (job_id,))
+        fields = job.log_fields() if job else {
+            "job_id": job_id, "run_id": current["run_id"],
+        }
+        event(logger, "job.settled", **fields, recipient_id=current["owner_agent_id"],
+              status=status, exit_code=code, background=bool(current["background"]),
+              message_id=message_id)
         if not current["background"]:
             output = Path(current["output_path"])
             if output.parent == self.root and output.name == f"{job_id}.log":
@@ -594,8 +615,10 @@ class SharedShellJobs(ShellJobs):
         try:
             confirmed = self._settle_guard(job.id, job.exit_code)
         except (OSError, sqlite3.Error, ValueError) as exc:
-            event(logger, "job.settlement_pending", level=logging.WARNING, job_id=job.id,
-                  error_type=type(exc).__name__)
+            with self._lock:
+                if job.id not in self._retry_results:
+                    event(logger, "job.settlement_pending", level=logging.WARNING,
+                          **job.log_fields(), error_type=type(exc).__name__)
         with self._lock:
             if confirmed:
                 self._retry_results.pop(job.id, None)

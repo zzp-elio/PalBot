@@ -1,6 +1,7 @@
 """复用当前模型客户端合成短语音，仅由秘书显式调用。"""
 
 import logging
+import time
 from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
@@ -9,7 +10,7 @@ from uuid import uuid4
 import av
 from openai import OpenAI
 
-from palbot.logs import ToolResult, begin_tool_execution
+from palbot.logs import ToolResult, begin_tool_execution, event
 from palbot.output import ensure_tmp_dir
 from palbot.turn_control import TurnControl, TurnInterrupted
 
@@ -60,22 +61,31 @@ def text_to_speech(
         return ToolResult("语音合成不可用。", outcome="unavailable", executed=False)
 
     source = ensure_tmp_dir(workspace) / f"speech-{uuid4().hex}.mp3"
+    started = time.monotonic()
+    stage = "synthesize"
     try:
         begin_tool_execution(logger, tool=TEXT_TO_SPEECH)
         response = client.audio.speech.create(
             model=_MODEL, voice=_VOICE, input=text, response_format="mp3",
         )
+        stage = "measure"
         if control is not None:
             control.raise_if_cancelled()
         with source.open("xb") as out:
             out.write(response.content)
         seconds = _duration(source)
+        event(logger, "tts.synthesized", audio_seconds=round(float(seconds), 2),
+              text_chars=len(text), audio_bytes=len(response.content),
+              elapsed_ms=round((time.monotonic() - started) * 1000))
     except TurnInterrupted:
         raise
     except _TooLong as exc:
+        event(logger, "tts.failed", level=logging.WARNING, stage=stage, reason="duration_exceeded")
         source.unlink(missing_ok=True)
         return ToolResult(str(exc), outcome="error", error_code="duration_exceeded", executed=True)
     except Exception as exc:
+        event(logger, "tts.failed", level=logging.WARNING, stage=stage,
+              error_type=type(exc).__name__)
         source.unlink(missing_ok=True)
         return ToolResult(
             f"语音合成或音频读取失败（{type(exc).__name__}）。", outcome="error",
@@ -86,27 +96,40 @@ def text_to_speech(
         return ToolResult(f"已生成 {float(seconds):.2f} 秒语音。本机路径 {source}", executed=True)
 
     voice = source.with_suffix(".ogg")
+    started = time.monotonic()
     try:
         _voice_file(source, voice)
         seconds = _duration(voice)
+        event(logger, "tts.encoded", audio_seconds=round(float(seconds), 2),
+              elapsed_ms=round((time.monotonic() - started) * 1000))
     except _TooLong as exc:
+        event(logger, "tts.failed", level=logging.WARNING, stage="encode",
+              reason="duration_exceeded")
         voice.unlink(missing_ok=True)
         return ToolResult(f"{exc} 本机原文件 {source}", outcome="error",
                           error_code="duration_exceeded", executed=True)
     except Exception as exc:
+        event(logger, "tts.failed", level=logging.WARNING, stage="encode",
+              error_type=type(exc).__name__)
         voice.unlink(missing_ok=True)
         return ToolResult(f"语音转码失败（{type(exc).__name__}）。本机原文件 {source}",
                           outcome="error", error_code="encoding_failed", executed=True)
 
+    started = time.monotonic()
     try:
         if control is not None:
             control.raise_if_cancelled()
         if deliver(voice, control):
+            event(logger, "tts.delivery", outcome="confirmed",
+                  elapsed_ms=round((time.monotonic() - started) * 1000))
             return ToolResult(f"已发送 {float(seconds):.2f} 秒 Telegram 语音。", executed=True)
-        reason = "当前入口未确认送达"
+        outcome, reason = "unconfirmed", "当前入口未确认送达"
     except TurnInterrupted:
         raise
     except Exception as exc:
+        outcome = getattr(exc, "error_code", "failed")
         reason = str(exc) or type(exc).__name__
+    event(logger, "tts.delivery", level=logging.WARNING, outcome=outcome,
+          elapsed_ms=round((time.monotonic() - started) * 1000))
     return ToolResult(f"Telegram 语音发送失败（{reason}）。本机路径 {voice}",
                       outcome="error", error_code="delivery_failed", executed=True)

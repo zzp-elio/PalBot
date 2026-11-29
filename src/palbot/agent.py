@@ -20,11 +20,13 @@ from palbot.input import QueuedInput, merge_queued_inputs
 from palbot.jobs import ShellJobs, TaskNotification
 from palbot.logs import (
     ToolResult,
+    actor_context,
     arg_char_counts,
     base_url_host,
     event,
     log_tool_call,
     log_tool_done,
+    model_request,
     tool_context,
     tool_was_started,
     turn_context,
@@ -341,6 +343,7 @@ class RequestHistory:
 
     last_success: float | None = None
     interrupted: bool = False
+    logged_checkpoint: str | None = None
 
 
 @dataclass
@@ -462,7 +465,10 @@ def run_tool(
         args: Any = {"_raw": raw_arguments}
         private = worker is not None and worker.role == "subagent"
         memory_tool = item.name == SEARCH_MEMORY
-        redact_args = private or memory_tool
+        length_only = item.name in (SEND_USER_MESSAGE, TEXT_TO_SPEECH)
+        redact_args = private or memory_tool or length_only
+        logged_args = {} if redact_args else args
+        logged_counts: dict[str, int] = {}
 
         def finish(result: ToolResult, *, exc_info: bool = False) -> Any:
             if on_result is not None:
@@ -470,7 +476,7 @@ def run_tool(
             log_tool_done(
                 logger, replace(result, exception=None) if redact_args else result, tool=item.name,
                 elapsed_ms=round((time.monotonic() - started) * 1000),
-                args={} if redact_args else args, exc_info=exc_info and not redact_args,
+                args=logged_args, exc_info=exc_info and not redact_args, **logged_counts,
             )
             text = result.text
             if not isinstance(text, str) or item.name in ("read_file", SEND_USER_MESSAGE):
@@ -488,7 +494,7 @@ def run_tool(
         if (handler is None and not task_tool and worker is None
                 and not (memory_tool and memory is not None)
                 and item.name not in (SPAWN_SUBAGENT, *CRON_TOOL_NAMES)):
-            log_tool_call(logger, item.name, {} if redact_args else args)
+            log_tool_call(logger, item.name, logged_args)
             return finish(ToolResult(
                 f"错误：未知工具 {item.name}", outcome="error",
                 error_code="unknown_tool", executed=False,
@@ -496,7 +502,7 @@ def run_tool(
         try:
             loaded = json.loads(raw_arguments)
         except json.JSONDecodeError as exc:
-            log_tool_call(logger, item.name, {} if redact_args else args)
+            log_tool_call(logger, item.name, logged_args)
             # 发送类工具原先把解析失败也回收成“未送达”，保持用户可见文案不变。
             message = (
                 "未送达：发送参数或入口无效。"
@@ -509,7 +515,8 @@ def run_tool(
             ))
         args = loaded if isinstance(loaded, dict) else {"_value": loaded}
         logged_args = {} if redact_args else args
-        log_tool_call(logger, item.name, logged_args, **arg_char_counts(logged_args))
+        logged_counts = arg_char_counts(args if length_only else logged_args)
+        log_tool_call(logger, item.name, logged_args, **logged_counts)
         try:
             if control is not None and item.name not in (SEND_USER_MESSAGE, SEND_USER_FILE):
                 control.raise_if_cancelled()
@@ -527,9 +534,11 @@ def run_tool(
             elif memory_tool and memory is not None:
                 if set(args) != {"query"}:
                     raise MemoryServiceError("只接受 query 参数")
-                value = memory.search(args["query"]).render()
-                if control is not None:
-                    control.raise_if_cancelled()
+                with actor_context(recall_mode="active", recall_id=uuid4().hex[:12]):
+                    value = memory.search(args["query"]).render()
+                    if control is not None:
+                        control.raise_if_cancelled()
+                    event(logger, "memory.recall_consumed")
             elif task_tool:
                 record = tasks.run_tool(item.name, args, operation_id=operation_id,
                                         workspace=get_workspace(), stop_targets=stop_targets)
@@ -609,7 +618,7 @@ def run_tool(
                     executed=tool_was_started(),
                 ),
                 tool=item.name, elapsed_ms=round((time.monotonic() - started) * 1000),
-                args=logged_args,
+                args=logged_args, **logged_counts,
             )
             raise
         except ToolPermissionError as exc:
@@ -927,6 +936,9 @@ def agent_loop(
             if control is not None:
                 control.raise_if_cancelled()
             on_response_boundary(*assembler.response_usage)
+            event(logger, "model.boundary_saved", request_id=measurement.request_id,
+                  boundary_id=(next(reversed(compactor.metadata.boundaries), None)
+                               if compactor is not None else None))
 
     stop_targets: dict[str, StopTarget] = {}
     with _record_turn(model, requests) as turn:
@@ -954,6 +966,7 @@ def agent_loop(
             turn.rounds += 1
             stale_fields: dict[str, Any] | None = None
             retry_outcome = "failed"
+            attempt = 0
             try:
                 while True:
                     turn.phase = "request"
@@ -964,22 +977,56 @@ def agent_loop(
                     assembler = None
                     saved_count = len(history)
                     try:
-                        stream = client.responses.create(
-                            model=model, instructions=request_instructions(), input=returned,
-                            tools=available_tools, store=False, stream=True,
-                            prompt_cache_key=cache_key, include=["reasoning.encrypted_content"],
-                            reasoning={"summary": "auto"},
-                        )
-                        turn.phase = "stream"
-                        assembler = TurnAssembler(
-                            on_delta=on_delta,
-                            on_text=on_text,
-                            on_reasoning_delta=on_reasoning_delta,
-                            on_reasoning_done=on_reasoning_done,
-                            on_reasoning_summary=on_reasoning_summary,
-                            verify_output=on_response_boundary is not None,
-                        )
-                        _read_stream(stream, assembler, control, history, on_item)
+                        request_instructions_text = request_instructions()
+                        checkpoint = compactor.metadata.checkpoint if compactor else None
+                        boundary_id = checkpoint.boundary_id if checkpoint else None
+                        attempt += 1
+                        if passive_recall is not None:
+                            passive_recall.submitted(returned)
+                        with model_request(logger, "normal", model, len(returned),
+                                           round=turn.rounds, attempt=attempt,
+                                           boundary_id=boundary_id) as measurement:
+                            stream = client.responses.create(
+                                model=model, instructions=request_instructions_text, input=returned,
+                                tools=available_tools, store=False, stream=True,
+                                prompt_cache_key=cache_key, include=["reasoning.encrypted_content"],
+                                reasoning={"summary": "auto"},
+                            )
+                            turn.phase = "stream"
+                            headers = getattr(getattr(stream, "response", None), "headers", {})
+                            measurement.fields["upstream_request_id"] = headers.get("x-request-id")
+
+                            def visible_delta(text: str) -> None:
+                                measurement.visible(text)
+                                on_delta(text)
+
+                            def visible_text(text: str, phase: str | None) -> None:
+                                measurement.visible(text)
+                                on_text(text, phase)
+
+                            assembler = TurnAssembler(
+                                on_delta=visible_delta,
+                                on_text=visible_text,
+                                on_reasoning_delta=on_reasoning_delta,
+                                on_reasoning_done=on_reasoning_done,
+                                on_reasoning_summary=on_reasoning_summary,
+                                verify_output=on_response_boundary is not None,
+                            )
+                            try:
+                                _read_stream(stream, assembler, control, history, on_item)
+                            finally:
+                                measured_input, measured_output = assembler.response_usage
+                                measurement.fields.update(
+                                    input_tokens=measured_input, output_tokens=measured_output,
+                                    cached_tokens=assembler.cached_tokens,
+                                    response_id=assembler.response_id, boundary=assembler.boundary,
+                                )
+                        if (boundary_id is not None and requests.logged_checkpoint != boundary_id
+                                and measured_input is not None):
+                            requests.logged_checkpoint = boundary_id
+                            event(logger, "compaction.first_usage", boundary_id=boundary_id,
+                                  request_id=measurement.request_id, input_tokens=measured_input,
+                                  output_tokens=measured_output)
                         break
                     except TurnInterrupted:
                         raise

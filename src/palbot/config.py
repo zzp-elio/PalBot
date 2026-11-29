@@ -126,6 +126,7 @@ class Config:
     stt_hotwords: tuple[str, ...] = DEFAULT_STT_HOTWORDS
     stt_timeout_s: float = 30.0
     memory: MemoryConfig | None = None
+    memory_requested: bool = False
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
@@ -315,4 +316,5 @@ def load_config(*, dotenv_data: Mapping[str, str | None] | None = None) -> Confi
         stt_hotwords=tuple(settings.get("stt_hotwords", DEFAULT_STT_HOTWORDS)),
         stt_timeout_s=float(settings.get("stt_timeout_s", 30.0)),
         memory=_memory_config(settings, dotenv_data or {}),
+        memory_requested=settings.get("memory_enabled", False),
     )

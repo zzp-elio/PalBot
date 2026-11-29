@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -32,7 +32,7 @@ from palbot.jobs import (
     TaskInbox,
     TaskNotification,
 )
-from palbot.logs import app_logging, event, setup_logging
+from palbot.logs import actor_value, app_logging, base_url_host, event, setup_logging, turn_context
 from palbot.media import DEFAULT_MEDIA_DIR, create_multimodal_message
 from palbot.memory import MemoryClient, MemoryServiceError, PassiveRecall
 from palbot.memory_sync import MemorySync
@@ -200,6 +200,7 @@ class Runtime:
         entrypoint: Sequence[str] = ("-m", "palbot.worker_main"),
         import_path: str | None = None, protected_paths: tuple[Path, ...] = (),
         history_root: Path | None = None,
+        log_level: str = "INFO",
     ) -> V1TaskCoordinator:
         """在启动前把五表运行时接到真实 Worker 与唯一共享作业管理器。"""
         if self.agent_inbox is None or self._thread.ident is not None or self.v1_dispatch:
@@ -223,7 +224,7 @@ class Runtime:
             coordinator, jobs, self.wake_inbox, model=self.model, api_key=api_key,
             base_url=base_url, environment=environment, entrypoint=entrypoint,
             import_path=import_path, protected_paths=protected,
-            search=self.search, fetch=self.fetch, subagents=self.subagents,
+            search=self.search, fetch=self.fetch, subagents=self.subagents, log_level=log_level,
         )
         self.v1_tasks = coordinator
         return coordinator
@@ -342,6 +343,8 @@ class Runtime:
         try:
             item = create_multimodal_message(text.strip(), attachments=attachments)
         except (ValueError, OSError) as exc:
+            event(logger, "input.attachment_rejected", level=logging.WARNING, source="local",
+                  attachment_count=len(attachments or ()), error_type=type(exc).__name__)
             view.notice(redact_shell_output(str(exc), self.dotenv_data))
             return False
         content = user_payload(item)
@@ -350,8 +353,13 @@ class Runtime:
                 if self._closed or self._after_turn is not None:
                     return False
                 queued = self._control is not None or self.agent_inbox.has_pending_user()
-                self.agent_inbox.enqueue_user(f"tui:{uuid4().hex}", content["text"],
-                                              media=content.get("media"))
+                message_id = self.agent_inbox.enqueue_user(
+                    f"tui:{uuid4().hex}", content["text"], media=content.get("media"),
+                )
+                event(logger, "inbox.accepted", message_id=message_id, source="local",
+                      text_chars=len(content["text"]),
+                      attachment_count=len(content.get("media", ())),
+                      attachment_types=sorted({part["type"] for part in content.get("media", ())}))
                 self._latest_view = view
                 self._channel_views["local"] = view
                 self.wake_inbox()
@@ -364,7 +372,10 @@ class Runtime:
     def _cron_due(self, rule: CronRule) -> None:
         assert self.agent_inbox is not None and rule.next_at is not None
         with self.agent_inbox.store._write() as db:
-            record_cron_due(db, rule.cron_id, rule.next_at, rule.instruction)
+            message_id = record_cron_due(db, rule.cron_id, rule.next_at, rule.instruction)
+            inserted = db.total_changes > 0
+        event(logger, "cron.due_registered", level=logging.INFO if inserted else logging.DEBUG,
+              cron_id=rule.cron_id, due_at=rule.next_at, message_id=message_id, inserted=inserted)
         self.wake_inbox()
 
     def wake_inbox(self) -> None:
@@ -581,22 +592,31 @@ class Runtime:
             except (OSError, SessionFormatError):
                 self._history_write_failed = True
                 raise
-        self._refresh_memory_core()
+        event(logger, "compaction.checkpoint_saved", boundary_id=boundary_id)
+        self._refresh_memory_core(trigger="compaction", boundary_id=boundary_id)
 
-    def _refresh_memory_core(self) -> None:
+    def _refresh_memory_core(self, *, trigger: str = "startup",
+                             boundary_id: str | None = None) -> None:
         if self.memory is None:
             return
+        started = time.monotonic()
         try:
             self._core_snapshot = self.memory.read_core()
         except MemoryServiceError as exc:
-            event(logger, "memory.core_unavailable", level=logging.WARNING, reason=str(exc))
+            event(logger, "memory.core_unavailable", level=logging.WARNING, reason=str(exc),
+                  trigger=trigger, boundary_id=boundary_id,
+                  snapshot="retained" if self._core_snapshot else "empty",
+                  elapsed_ms=round((time.monotonic() - started) * 1000))
+        else:
+            event(logger, "memory.core_snapshot", trigger=trigger, boundary_id=boundary_id,
+                  snapshot="updated" if self._core_snapshot else "empty")
 
     def _memory_core(self) -> str:
         return self._core_snapshot
 
     def _consider_memory(self, *, force: bool = False) -> None:
         if self.memory_sync is not None and not self._history_write_failed:
-            self.memory_sync.consider(force=force)
+            self.memory_sync.consider(force=force, compaction_id=actor_value("compaction_id"))
 
     def _pending_v1(self) -> list[AgentMessage]:
         now = time.monotonic()
@@ -622,13 +642,23 @@ class Runtime:
                     item = self.agent_inbox.write_history(
                         self.session_path, message, on_durable=self._keep_durable_inbox_item,
                     )
-                except (SessionWriteError, SessionFormatError):
+                except (SessionWriteError, SessionFormatError) as exc:
                     self._history_write_failed = True
+                    event(logger, "inbox.history_failed", level=logging.ERROR,
+                          message_id=message.message_id, error_type=type(exc).__name__)
                     raise
             items.append(item)
         ids = [message.message_id for message in messages]
-        self.agent_inbox.claim(ids)
+        try:
+            self.agent_inbox.claim(ids)
+        except (sqlite3.Error, TaskStoreError) as exc:
+            event(logger, "inbox.claim_failed", level=logging.ERROR, message_ids=ids[:20],
+                  count=len(ids), error_type=type(exc).__name__)
+            raise
         self._processing.extend(ids)
+        event(logger, "inbox.claimed", recipient_id=self.agent_inbox.recipient_id,
+              message_ids=ids[:20], count=len(ids), mode="initial" if idle else "steer",
+              kinds=sorted({message.kind for message in messages}))
         if self.passive_recall is not None:
             self.passive_recall.accepted(len(self.history))
         if any(message.kind == "user_input" for message in messages):
@@ -661,11 +691,19 @@ class Runtime:
     def _interrupt_v1(self, reason: str) -> None:
         if self.agent_inbox is not None and self._processing:
             try:
-                self.agent_inbox.finish(self._processing, error_summary=reason)
+                self._settle_v1(reason)
                 self._mark_interrupted_history()
             except (sqlite3.Error, TaskStoreError):
                 event(logger, "inbox.interrupt_failed", level=logging.ERROR, exc_info=True,
                       stack_only=True)
+
+    def _settle_v1(self, error_summary: str | None = None) -> None:
+        if not self._processing:
+            return
+        count = self.agent_inbox.finish(self._processing, error_summary=error_summary)
+        event(logger, "inbox.settled", recipient_id=self.agent_inbox.recipient_id,
+              message_ids=self._processing[:20], count=count, claimed_count=len(self._processing),
+              status="interrupted" if error_summary else "handled", reason=error_summary)
 
     def _idle_dream(self) -> None:
         compactor, inbox, client = self.compactor, self.agent_inbox, self.client
@@ -710,66 +748,74 @@ class Runtime:
                 control = TurnControl() if batch or wake else None
                 self._control, self._active_view = control, view
 
-            try:
-                if inbox is not None:
-                    if self._history_write_failed or self.client is None:
+            with ExitStack() as diagnostic:
+                try:
+                    if inbox is not None:
+                        if self._history_write_failed or self.client is None:
+                            continue
+                        if not (messages := self._pending_v1()):
+                            self._idle_dream()
+                            continue
+                        with self._lock:
+                            if self._closed:
+                                return
+                            if messages[0].kind == "cron_due":
+                                view, messages = self._latest_view, messages[:1]
+                            else:
+                                user = next((m for m in messages if m.kind == "user_input"), None)
+                                view = self._message_view(user) if user else self._latest_view
+                                messages = [
+                                    m for m in messages if m.kind != "cron_due"
+                                    and (m.kind != "user_input" or self._message_view(m) is view)
+                                ]
+                            control = TurnControl()
+                            self._control, self._active_view = control, view
+                        diagnostic.enter_context(turn_context())
+                        initial_ids = self._accept_v1(messages, view, idle=True)
+                        self._turn(view, control, initial_ids)
+                        last_error = None
                         continue
-                    if not (messages := self._pending_v1()):
-                        self._idle_dream()
-                        continue
+                    for notice in notices:
+                        self._append(notice.history_item())
+                    if control is not None:
+                        diagnostic.enter_context(turn_context())
+                        if batch and not self._accept(batch, view):
+                            continue
+                        self._turn(view, control)
+                        last_error = None
+                except TurnInterrupted:
+                    self._interrupt_v1("秘书回合已取消")
+                    view.notice("已中断本回合。")
+                except StreamIncompleteError as exc:
+                    self._interrupt_v1("模型响应未完整结束")
+                    view.notice(redact_shell_output(str(exc), self.dotenv_data))
+                except Exception as exc:
+                    self._interrupt_v1(f"秘书回合异常：{type(exc).__name__}")
+                    message = redact_shell_output(str(exc), self.dotenv_data)
+                    error = f"请求异常：{type(exc).__name__}: {message}"
+                    if self._history_write_failed:
+                        error += "\n会话写入已暂停，请重启 PalBot。"
+                    if inbox is None or error != last_error or self._processing:
+                        event(logger, "app.turn_failed", level=logging.ERROR,
+                              error_type=type(exc).__name__,
+                              history_paused=self._history_write_failed,
+                              exc_info=True, stack_only=True)
+                        view.notice(error)
+                    last_error = error
+                finally:
+                    self._processing.clear()
                     with self._lock:
-                        if self._closed:
-                            return
-                        if messages[0].kind == "cron_due":
-                            view, messages = self._latest_view, messages[:1]
-                        else:
-                            user = next((m for m in messages if m.kind == "user_input"), None)
-                            view = self._message_view(user) if user else self._latest_view
-                            messages = [
-                                m for m in messages if m.kind != "cron_due"
-                                and (m.kind != "user_input" or self._message_view(m) is view)
-                            ]
-                        control = TurnControl()
-                        self._control, self._active_view = control, view
-                    initial_ids = self._accept_v1(messages, view, idle=True)
-                    self._turn(view, control, initial_ids)
-                    last_error = None
-                    continue
-                for notice in notices:
-                    self._append(notice.history_item())
-                if control is not None:
-                    if batch and not self._accept(batch, view):
-                        continue
-                    self._turn(view, control)
-            except TurnInterrupted:
-                self._interrupt_v1("秘书回合已取消")
-                view.notice("已中断本回合。")
-            except StreamIncompleteError as exc:
-                self._interrupt_v1("模型响应未完整结束")
-                view.notice(redact_shell_output(str(exc), self.dotenv_data))
-            except Exception as exc:
-                self._interrupt_v1(f"秘书回合异常：{type(exc).__name__}")
-                message = redact_shell_output(str(exc), self.dotenv_data)
-                error = f"请求异常：{type(exc).__name__}: {message}"
-                if self._history_write_failed:
-                    error += "\n会话写入已暂停，请重启 PalBot。"
-                if inbox is None or error != last_error or self._processing:
-                    view.notice(error)
-                last_error = error
-            finally:
-                self._processing.clear()
-                with self._lock:
-                    self._control = self._active_view = None
-                    after_turn, self._after_turn = self._after_turn, None
+                        self._control = self._active_view = None
+                        after_turn, self._after_turn = self._after_turn, None
+                        if after_turn is not None:
+                            self._closed = True
+                            self._wake.set()
+                    if control is not None:
+                        if self.compactor is not None:
+                            self._last_activity = self.compactor.clock()
+                        view.finished()
                     if after_turn is not None:
-                        self._closed = True
-                        self._wake.set()
-                if control is not None:
-                    if self.compactor is not None:
-                        self._last_activity = self.compactor.clock()
-                    view.finished()
-                if after_turn is not None:
-                    after_turn()
+                        after_turn()
 
     def _accept(self, batch: list[tuple[QueuedInput, TurnView]], view: TurnView) -> bool:
         combined = merge_queued_inputs(msg for msg, _view in batch)
@@ -847,7 +893,7 @@ class Runtime:
             passive_recall=self.passive_recall,
         )
         if self.agent_inbox is not None:
-            self.agent_inbox.finish(self._processing)
+            self._settle_v1()
         if final_text:
             view.reply("\n\n".join(final_text))
         self._consider_memory()
@@ -887,6 +933,14 @@ def open_runtime(
                 )
             except MemoryServiceError as exc:
                 event(logger, "memory.config_unavailable", level=logging.WARNING, reason=str(exc))
+        settings = config.memory
+        event(logger, "memory.config",
+              outcome="enabled" if memory else ("unavailable" if config.memory_requested
+                                                 else "disabled"),
+              host=base_url_host(settings.base_url) if settings else None,
+              bm25=settings.bm25_enabled if settings else None,
+              passive=settings.passive_enabled if settings else None,
+              threshold=settings.extract_soft_tokens if settings else None)
         skill_warnings = prepare_skills(config.builtin_skills)
         transcriber = prepare_transcriber(config, DEFAULT_MEDIA_DIR)
         set_workspace(config.workspace_dir)
@@ -929,15 +983,23 @@ def open_runtime(
             )
             runtime.connect_workers(
                 api_key=config.api_key, base_url=config.base_url, environment=os.environ,
+                log_level=config.log_level,
             )
             with app_logging(logger, ui, config, config.session_path, len(loaded.history)):
                 yield runtime
         finally:
-            if runtime is None:
-                if service is not None:
-                    service.close()
-                store.close()
-            else:
-                runtime.close()
-                if runtime.task_handlers_stopped:
+            try:
+                if runtime is None:
+                    if service is not None:
+                        service.close()
                     store.close()
+                else:
+                    runtime.close()
+                    stopped = runtime.task_handlers_stopped
+                    if stopped:
+                        store.close()
+                    event(logger, "app.stopped", ui=ui, task_handlers_stopped=stopped)
+            except Exception as exc:
+                event(logger, "app.cleanup_failed", level=logging.ERROR, ui=ui,
+                      error_type=type(exc).__name__)
+                raise

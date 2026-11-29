@@ -7,13 +7,16 @@ import json
 import logging
 import os
 import re
+import stat
 import sys
 import threading
+import time
 import traceback
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from types import TracebackType
@@ -29,6 +32,7 @@ if TYPE_CHECKING:
 _TURN_ID: ContextVar[str] = ContextVar("palbot_turn", default="-")
 _CALL_ID: ContextVar[str] = ContextVar("palbot_call", default="")
 _TOOL_STARTED: ContextVar[bool] = ContextVar("palbot_tool_started", default=False)
+_ACTOR_FIELDS: ContextVar[Mapping[str, str] | None] = ContextVar("palbot_actor", default=None)
 # 已知原值之外的模式：SDK 密钥、Authorization、Telegram bot token、URL 登录凭证。
 _SECRET_PATTERN = (
     r"(?i:\bsk-[\w-]+"
@@ -45,31 +49,49 @@ _ASSIGNED_SECRET_RE = re.compile(
 _SENSITIVE_NAME_RE = re.compile(
     r"(?i)^(authorization|auth|passwd|password|pwd|secret|token|api[_-]?key|"
     r"access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|"
-    r"credentials?|session[_-]?key)$|.*(_api_key|_password|_secret|_token)$"
+    r"credentials?|session[_-]?key|dsn)$|.*(_api_key|_password|_secret|_token|_dsn)$"
 )
 _SENSITIVE_QUERY_KEYS = frozenset({
     "access_token", "api_key", "apikey", "auth", "authorization", "client_secret",
     "code", "key", "password", "refresh_token", "secret", "sig", "signature", "token",
 })
 _BOT_PATH_RE = re.compile(r"(?i)(/bot)\d{8,}:[A-Za-z0-9_-]{30,}")
+_HTTP_URL = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
 MAX_ARG_VALUE_CHARS = 500
 MAX_ARGS_CHARS = 2000
 MAX_LOG_FIELD_CHARS = 4000
 SUCCESS_OUTCOMES = frozenset({"ok", "background"})
+_LOG_FAILURE_NOTICE = "PalBot 诊断日志暂时无法写入。\n"
+_WORKER_RUN = re.compile(r"[0-9a-f]{32}")
 
 
 class _ContextFilter(logging.Filter):
+    def __init__(self, role: str, fields: Mapping[str, str]) -> None:
+        super().__init__()
+        self.role = role
+        self.fields = fields
+
     def filter(self, record: logging.LogRecord) -> bool:
         record.turn_id = _TURN_ID.get()
+        fields = getattr(record, "palbot_fields", None)
+        context = {**self.fields, **(_ACTOR_FIELDS.get() or {}), **(fields or {})}
+        record.role = context.pop("role", self.role)
+        if context or fields is not None:
+            record.palbot_fields = context
+            record.palbot_event = fields is not None
         return True
 
 
 class _PrivateFileHandler(RotatingFileHandler):
+    _failure_reported = False
+
     def _open(self):
         # 轮转后也走这里，避免新活动文件沿用默认创建权限。
         def open_private(path: str, flags: int) -> int:
-            fd = os.open(path, flags, 0o600)
+            fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
             try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("日志路径不是普通文件")
                 os.fchmod(fd, 0o600)
             except OSError:
                 os.close(fd)
@@ -80,6 +102,15 @@ class _PrivateFileHandler(RotatingFileHandler):
 
     def handleError(self, record: logging.LogRecord) -> None:
         # logging 的默认报错会把原始 record 写到 stderr。
+        if not self._failure_reported:
+            self._failure_reported = True
+            _warn_log_failure()
+
+
+def _warn_log_failure() -> None:
+    try:
+        sys.stderr.write(_LOG_FAILURE_NOTICE)
+    except (AttributeError, OSError, ValueError):
         pass
 
 
@@ -89,7 +120,10 @@ def _mask_assigned_secret(match: re.Match[str]) -> str:
 
 class _RedactingFormatter(logging.Formatter):
     def __init__(self, secrets: Mapping[str, str]) -> None:
-        super().__init__("%(asctime)s %(levelname)s turn=%(turn_id)s %(name)s: %(message)s")
+        super().__init__(
+            "%(asctime)s %(levelname)s pid=%(process)s role=%(role)s "
+            "turn=%(turn_id)s %(name)s: %(message)s", defaults={"role": "secretary"},
+        )
         self._secrets = secrets
         self._values = re.compile(
             "|".join([_SECRET_PATTERN, *map(re.escape, sorted(secrets, key=len, reverse=True))]),
@@ -104,17 +138,30 @@ class _RedactingFormatter(logging.Formatter):
         text = _USERINFO_RE.sub(r"\1[已隐藏:url凭证]\4", text)
         return _ASSIGNED_SECRET_RE.sub(_mask_assigned_secret, text)
 
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
+        return datetime.fromtimestamp(record.created).astimezone().isoformat(
+            timespec="milliseconds",
+        )
+
     def format(self, record: logging.LogRecord) -> str:
         record = copy.copy(record)
         fields = getattr(record, "palbot_fields", None)
         if fields is None:
             record.msg = self.redact(record.getMessage())
         else:
-            parts = [f"event={record.msg}"]
+            parts = [f"event={record.msg}" if getattr(record, "palbot_event", True)
+                     else self.redact(record.getMessage())]
             for key, value in fields.items():
                 if value is None:
                     continue
-                text = self.redact(value) if isinstance(value, str) else str(value)
+                if _is_sensitive_name(key):
+                    text = "[已隐藏:凭证]"
+                elif isinstance(value, (Mapping, list, tuple, bytes, bytearray)):
+                    text = self.redact(json.dumps(_sanitize_arg_value(
+                        value, redact=self.redact,
+                    ), ensure_ascii=False))
+                else:
+                    text = self.redact(str(value))
                 if len(text) > MAX_LOG_FIELD_CHARS:
                     text = text[:MAX_LOG_FIELD_CHARS] + f"[已截断:{len(text)}字]"
                 if not text or any(ch.isspace() or ch in '\"\\' for ch in text):
@@ -166,13 +213,14 @@ def _query_quote(value: str) -> str:
 def _redact_url(value: str) -> str:
     try:
         parts = urlsplit(value)
+        port = parts.port
     except ValueError:
         return value
     if parts.scheme.lower() not in {"http", "https"}:
         return value
     host = parts.hostname or ""
-    if parts.port:
-        host = f"{host}:{parts.port}"
+    if port:
+        host = f"{host}:{port}"
     if parts.username is not None or parts.password is not None:
         host = f"[已隐藏:url凭证]@{host}"
     query = []
@@ -191,21 +239,31 @@ def _clip(text: str, limit: int) -> str:
     return text[:limit] + f"[已截断:{len(text)}字]"
 
 
-def _sanitize_arg_value(value: Any, key: str | None = None) -> Any:
+def diagnostic_preview(text: str, *, limit: int = MAX_ARG_VALUE_CHARS) -> str:
+    """自然语言中的 URL 也需要查询参数脱敏，完成后才截断。"""
+    return _clip(redact_log_text(_HTTP_URL.sub(lambda m: _redact_url(m[0]), text)), limit)
+
+
+def _sanitize_arg_value(
+    value: Any, key: str | None = None, *, redact: Callable[[str], str] = redact_log_text,
+) -> Any:
     if key is not None and _is_sensitive_name(key):
         return f"[已隐藏:{key}]"
     if isinstance(value, (bytes, bytearray)):
         return f"[已省略:二进制 {len(value)}字节]"
     if isinstance(value, Mapping):
-        return {str(name): _sanitize_arg_value(item, str(name)) for name, item in value.items()}
+        return {
+            redact(str(name)): _sanitize_arg_value(item, str(name), redact=redact)
+            for name, item in value.items()
+        }
     if isinstance(value, (list, tuple)):
-        return [_sanitize_arg_value(item) for item in value]
+        return [_sanitize_arg_value(item, redact=redact) for item in value]
     if isinstance(value, bool) or value is None or isinstance(value, (int, float)):
         return value
     text = value if isinstance(value, str) else str(value)
     if "://" in text:
         text = _redact_url(text)
-    return _clip(redact_log_text(text), MAX_ARG_VALUE_CHARS)
+    return _clip(redact(text), MAX_ARG_VALUE_CHARS)
 
 
 def format_tool_args(args: Any) -> str:
@@ -299,32 +357,60 @@ def setup_logging(
     *,
     level: str = "INFO",
     home: Path | None = None,
-    max_bytes: int = 5 * 1024 * 1024,
+    max_bytes: int | None = None,
+    worker: Mapping[str, str] | None = None,
 ) -> None:
     """每个进程只注册一个 PalBot 文件 handler。"""
     root = logging.getLogger()
-    if any(isinstance(handler, _PrivateFileHandler) for handler in root.handlers):
+    if any(isinstance(handler, _PrivateFileHandler) or handler.name == "palbot-unavailable"
+           for handler in root.handlers):
         return
 
-    log_dir = (home if home is not None else Path.home()) / ".palbot" / "logs"
-    log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    handler = _PrivateFileHandler(
-        log_dir / "palbot.log", maxBytes=max_bytes, backupCount=3, encoding="utf-8",
-    )
-    handler.setFormatter(_RedactingFormatter(_secret_values(dotenv_data)))
-    handler.addFilter(_ContextFilter())
-    handler.setLevel(level)
     root.setLevel(level)
     # OPENAI_LOG 可能在 SDK 导入时已经通过 basicConfig 注册 stderr。
     for existing in root.handlers[:]:
         if isinstance(existing, logging.StreamHandler) and existing.stream is sys.stderr:
             root.removeHandler(existing)
+    path = (
+        worker_log_path(worker["run_id"], home=home) if worker is not None
+        else _log_root(home) / "palbot.log"
+    )
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if path.parent.resolve() != path.parent:
+            raise OSError("日志目录被重定向")
+        handler = _PrivateFileHandler(
+            path, maxBytes=(max_bytes if max_bytes is not None
+                            else (1 if worker else 5) * 1024 * 1024),
+            backupCount=2 if worker else 3, encoding="utf-8",
+        )
+    except OSError:
+        _warn_log_failure()
+        # 配置失败时也应抑制 logging 的 lastResort 原始 stderr 输出。
+        fallback = logging.NullHandler()
+        fallback.set_name("palbot-unavailable")
+        root.addHandler(fallback)
+        return
+    handler.setFormatter(_RedactingFormatter(_secret_values(dotenv_data)))
+    handler.addFilter(_ContextFilter("worker" if worker else "secretary", worker or {}))
+    handler.setLevel(level)
     root.addHandler(handler)
     logging.getLogger("openai").setLevel(logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     sys.excepthook = _log_uncaught
     threading.excepthook = _log_thread_uncaught
+
+
+def _log_root(home: Path | None = None) -> Path:
+    return (home or Path.home()).resolve() / ".palbot" / "logs"
+
+
+def worker_log_path(run_id: str, *, home: Path | None = None) -> Path:
+    """文件名只采用可信账本中生成的班次 ID。"""
+    if not _WORKER_RUN.fullmatch(run_id):
+        raise ValueError("Worker 日志班次 ID 无效")
+    return _log_root(home) / "workers" / f"{run_id}.log"
 
 
 def event(
@@ -337,6 +423,9 @@ def event(
     **fields: Any,
 ) -> None:
     """记录诊断字段，预览由文件 formatter 先脱敏再截断。"""
+    if not logger.isEnabledFor(level):
+        return
+    fields = {**(_ACTOR_FIELDS.get() or {}), **fields}
     if call_id := _CALL_ID.get():
         fields.setdefault("call_id", call_id)
     # 先格式化再脱敏，再作为字段写入，避免 caplog 等未走 Formatter 的 handler 泄露凭证。
@@ -355,7 +444,7 @@ def event(
             fields["stack"] = redact_log_text(stack)
         exc_info = False
     logger.log(level, name, exc_info=False, extra={
-        "palbot_fields": fields, "palbot_stack_only": stack_only,
+        "palbot_fields": fields, "palbot_stack_only": stack_only, "palbot_event": True,
     })
 
 
@@ -414,13 +503,95 @@ def log_tool_done(
 
 
 @contextmanager
-def turn_context() -> Iterator[None]:
+def turn_context(turn_id: str | None = None) -> Iterator[None]:
     """在实际执行回合的线程内绑定日志 ID。"""
-    token = _TURN_ID.set(uuid4().hex[:12])
+    token = _TURN_ID.set(turn_id or current_turn() or uuid4().hex[:12])
     try:
         yield
     finally:
         _TURN_ID.reset(token)
+
+
+def current_call() -> str | None:
+    """返回当前工具调用的诊断身份。"""
+    return _CALL_ID.get() or None
+
+
+def current_turn() -> str | None:
+    """返回当前线程绑定的诊断回合身份。"""
+    turn_id = _TURN_ID.get()
+    return turn_id if turn_id != "-" else None
+
+
+@contextmanager
+def actor_context(**fields: str) -> Iterator[None]:
+    """在当前线程绑定后台工作的已有身份。"""
+    token = _ACTOR_FIELDS.set({**(_ACTOR_FIELDS.get() or {}), **fields})
+    try:
+        yield
+    finally:
+        _ACTOR_FIELDS.reset(token)
+
+
+def actor_value(key: str) -> str | None:
+    """获取当前执行上下文的单个关联字段。"""
+    return (_ACTOR_FIELDS.get() or {}).get(key)
+
+
+@dataclass
+class ModelRequestLog:
+    """只持有一次 SDK 调用的诊断元数据。"""
+
+    request_id: str
+    started: float = field(default_factory=time.monotonic)
+    first_text_ms: int | None = None
+    fields: dict[str, Any] = field(default_factory=dict)
+
+    def visible(self, text: str) -> None:
+        if text and self.first_text_ms is None:
+            self.first_text_ms = round((time.monotonic() - self.started) * 1000)
+
+    def terminal_response(self, response: Any) -> None:
+        usage = getattr(response, "usage", None)
+        self.fields.update(
+            response_id=getattr(response, "id", None),
+            upstream_request_id=getattr(response, "_request_id", None),
+            input_tokens=getattr(usage, "input_tokens", None),
+            output_tokens=getattr(usage, "output_tokens", None),
+            cached_tokens=getattr(getattr(usage, "input_tokens_details", None),
+                                  "cached_tokens", None),
+        )
+
+
+@contextmanager
+def model_request(
+    logger: logging.Logger, purpose: str, model: str, input_items: int, **fields: Any,
+) -> Iterator[ModelRequestLog]:
+    """围绕应用发起的一次 SDK 调用，保留其真实终态。"""
+    from palbot.turn_control import TurnInterrupted
+
+    request = ModelRequestLog(uuid4().hex[:12])
+    common = dict(fields, request_id=request.request_id, purpose=purpose,
+                  model=model, input_items=input_items)
+    event(logger, "model.request_start", **common)
+    outcome = "completed"
+    try:
+        yield request
+    except (KeyboardInterrupt, TurnInterrupted):
+        outcome = "cancelled"
+        raise
+    except Exception as exc:
+        outcome = "failed"
+        request.fields.update(error_type=type(exc).__name__,
+                              status=getattr(exc, "status_code", None))
+        if isinstance(upstream_id := getattr(exc, "request_id", None), str):
+            request.fields["upstream_request_id"] = upstream_id
+        raise
+    finally:
+        event(logger, "model.request_end", **common, **request.fields, outcome=outcome,
+              level=logging.WARNING if outcome == "failed" else logging.INFO,
+              elapsed_ms=round((time.monotonic() - request.started) * 1000),
+              first_text_ms=request.first_text_ms)
 
 
 @contextmanager

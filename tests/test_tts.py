@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -66,6 +67,7 @@ def fake_openlux(monkeypatch, tmp_path):
 
 
 def test_local_tts_actual_request_and_path(fake_openlux, tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="palbot.tts")
     client, body, calls, credential = fake_openlux
     outcome = []
     result = run_tool(call("text_to_speech", text="恭喜完成！"), jobs=None, speech_client=client,
@@ -82,6 +84,11 @@ def test_local_tts_actual_request_and_path(fake_openlux, tmp_path, caplog):
     body.fail = True
     error = run_tool(call("text_to_speech", text="测试错误"), jobs=None, speech_client=client)
     assert "合成" in error and "失败" in error and credential not in error + result + caplog.text
+    synthesized = next(record.palbot_fields for record in caplog.records
+                       if record.msg == "tts.synthesized")
+    failure = next(record.palbot_fields for record in caplog.records if record.msg == "tts.failed")
+    assert synthesized["audio_seconds"] == 1 and synthesized["audio_bytes"] == len(body.data)
+    assert failure["stage"] == "synthesize" and "恭喜完成！" not in caplog.text
 
 
 @pytest.mark.parametrize("seconds", [30, 31])

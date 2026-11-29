@@ -273,19 +273,19 @@ class AgentInbox:
                 if claimed.rowcount != 1:
                     raise TaskStoreError("输入尚未交接历史或已被处理")
 
-    def finish(self, message_ids: list[int], *, error_summary: str | None = None) -> None:
+    def finish(self, message_ids: list[int], *, error_summary: str | None = None) -> int:
         """秘书历史耐久后结算当前认领批次。Worker 输入随 Run 结算。"""
         if not message_ids:
-            return
+            return 0
         if self.run_id is not None:
             raise TaskStoreError("Worker 输入由所属班次结算")
         state = "handled" if error_summary is None else "interrupted"
         with self.store._write() as db:
-            db.executemany(
+            return db.executemany(
                 "UPDATE agent_messages SET state=?,error_summary=?"
                 " WHERE recipient_id=? AND message_id=? AND state='processing'",
                 ((state, error_summary, self.recipient_id, mid) for mid in message_ids),
-            )
+            ).rowcount
 
     def recover_interrupted(self) -> int:
         """秘书重启只消费 pending，上次 processing 留作中断事实。"""

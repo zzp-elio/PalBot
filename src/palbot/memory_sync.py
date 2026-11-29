@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from palbot.jobs import TaskNotification
-from palbot.logs import event
+from palbot.logs import actor_context, event
 from palbot.media import MediaStore
 from palbot.memory import MemoryClient, MemoryServiceError
 from palbot.session import SessionFormatError, read_session_range, session_extent, sync_directory
@@ -248,12 +249,17 @@ class MemorySync:
                     saved = json.loads(self.path.read_text(encoding="utf-8"))
                 except FileNotFoundError:
                     self._persist(_Progress(identity, eof, eof))
+                    origin = "initial_eof"
                 else:
                     self._progress = self._restore(saved, identity, eof)
+                    origin = "restored"
+                event(logger, "memory.sync_start", session=str(self.session), origin=origin,
+                      cursor=self._progress.cursor, target=self._progress.target, eof=eof,
+                      threshold=self.threshold)
                 self._thread.start()
                 self._wake.set()
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            self._pause(exc)
+            self._pause(exc, phase="restore")
 
     def _restore(self, saved: dict, identity: tuple[int, int] | None, eof: int) -> _Progress:
         if saved["version"] != 1 or saved["binding"] != self.binding:
@@ -291,7 +297,7 @@ class MemorySync:
                 temp.unlink(missing_ok=True)
         self._progress = progress
 
-    def consider(self, *, force: bool = False) -> None:
+    def consider(self, *, force: bool = False, compaction_id: str | None = None) -> None:
         """在正常回合结束或压缩开始时检查并登记当前 EOF。"""
         try:
             with self._lock:
@@ -303,16 +309,26 @@ class MemorySync:
                         or progress.target > eof):
                     raise SessionFormatError("同步期间会话源或长度已变化")
                 if identity is None or progress.target == eof:
+                    event(logger, "memory.sync_check", level=logging.DEBUG, outcome="no_new_data",
+                          target=progress.target, eof=eof, compaction_id=compaction_id)
                     return
-                if not force and not self._meets_threshold(progress.target, eof, identity):
-                    return
+                if not force:
+                    tokens = self._scan_threshold(progress.target, eof, identity)
+                    reached = tokens >= self.threshold
+                    event(logger, "memory.sync_check", level=logging.DEBUG, scanned_tokens=tokens,
+                          target=progress.target, eof=eof, threshold=self.threshold,
+                          outcome="threshold_reached" if reached else "below_threshold")
+                    if not reached:
+                        return
                 self._persist(replace(progress, identity=identity, target=eof))
+                event(logger, "memory.sync_target", session=str(self.session), target=eof,
+                      previous_target=progress.target, cursor=progress.cursor, force=force,
+                      trigger="compaction" if force else "turn_end", compaction_id=compaction_id)
                 self._wake.set()
-                event(logger, "memory.sync_target", target=eof, force=force)
         except (OSError, ValueError) as exc:
-            self._pause(exc)
+            self._pause(exc, phase="register")
 
-    def _meets_threshold(self, start: int, end: int, identity: tuple[int, int]) -> bool:
+    def _scan_threshold(self, start: int, end: int, identity: tuple[int, int]) -> int:
         tokens = 0
         memory_calls = set()
         with closing(read_session_range(self.session, start, end, identity)) as entries:
@@ -329,10 +345,10 @@ class MemorySync:
                     continue
                 tokens += _estimated_tokens(item, self.transcript)
                 if tokens >= self.threshold:
-                    return True
-        return False
+                    break
+        return tokens
 
-    def _batch(self, progress: _Progress) -> tuple[int, list[dict[str, Any]]]:
+    def _batch(self, progress: _Progress) -> tuple[int, list[dict[str, Any]], int, int]:
         assert progress.identity is not None
         rows = []
         tokens = 0
@@ -358,16 +374,18 @@ class MemorySync:
                     tokens += _estimated_tokens(item, self.transcript)
                 if tokens >= _BATCH_TOKENS and not open_calls:
                     break
-        return end, _export(rows, self.media, self.transcript)
+        return end, _export(rows, self.media, self.transcript), len(rows), tokens
 
-    def _pause(self, exc: Exception) -> None:
+    def _pause(self, exc: Exception, *, phase: str, **fields: Any) -> None:
         with self._lock:
             self._progress = None
-        event(logger, "memory.sync_paused", level=logging.WARNING,
+        event(logger, "memory.sync_paused", level=logging.WARNING, phase=phase,
+              session=str(self.session), **fields,
               reason=str(exc) if isinstance(exc, SessionFormatError) else type(exc).__name__)
 
     def _run(self) -> None:
         delay = _RETRY_START_S
+        attempt = 0
         while not self._stopping.is_set():
             self._wake.wait()
             self._wake.clear()
@@ -376,25 +394,52 @@ class MemorySync:
                     progress = self._progress
                 if progress is None or progress.cursor >= progress.target:
                     break
+                attempt += 1
+                started = time.monotonic()
+                fields = {"start_byte": progress.cursor, "target": progress.target,
+                          "attempt": attempt}
+                phase = "export"
                 try:
-                    end, messages = self._batch(progress)
+                    end, messages, lines, tokens = self._batch(progress)
+                    fields["end_byte"] = end
                     if self._stopping.is_set():
                         return
-                    if messages:
-                        self.client.add(messages)
+                    with actor_context(sync_session=str(self.session),
+                                       sync_batch=f"{progress.cursor}-{end}"):
+                        event(logger, "memory.sync_batch_start", **fields, lines=lines,
+                              messages=len(messages), estimated_tokens=tokens,
+                              images=sum(part.get("type") == "image_url"
+                                         for message in messages
+                                         for part in (message["content"]
+                                                      if isinstance(message["content"], list)
+                                                      else [])),
+                              export_ms=round((time.monotonic() - started) * 1000))
+                        if messages:
+                            phase = "submit"
+                            self.client.add(messages)
+                    phase = "persist_cursor"
                     with self._lock:
                         if self._stopping.is_set() or self._progress is None:
                             return
+                        target = self._progress.target
                         self._persist(replace(self._progress, cursor=end))
                     delay = _RETRY_START_S
-                    event(logger, "memory.sync_advanced", cursor=end, submitted=bool(messages))
+                    event(logger, "memory.sync_advanced", **fields, cursor=end,
+                          session=str(self.session), current_target=target,
+                          remaining_bytes=target - end,
+                          outcome="processed" if messages else "empty_batch",
+                          elapsed_ms=round((time.monotonic() - started) * 1000),
+                          submitted=bool(messages))
+                    attempt = 0
                 except MemoryServiceError as exc:
-                    event(logger, "memory.sync_retry", level=logging.WARNING,
-                          cursor=progress.cursor, retry_s=delay, reason=str(exc))
+                    event(logger, "memory.sync_retry", level=logging.WARNING, **fields,
+                          session=str(self.session), retry_s=delay, reason=str(exc),
+                          outcome="request_failed" if exc.response_known else "receipt_unknown",
+                          elapsed_ms=round((time.monotonic() - started) * 1000))
                     self._stopping.wait(delay)
                     delay = min(2 * delay, _RETRY_MAX_S)
                 except (OSError, ValueError, TypeError) as exc:
-                    self._pause(exc)
+                    self._pause(exc, phase=phase, **fields)
                     break
 
     def stop(self) -> None:

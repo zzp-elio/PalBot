@@ -14,6 +14,7 @@ from collections import deque
 from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import CancelledError, TimeoutError
 from contextlib import contextmanager, nullcontext, suppress
+from contextvars import Context
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -41,7 +42,7 @@ from telegram.error import (
 )
 from telegram.ext import Application, ContextTypes
 
-from palbot.logs import event
+from palbot.logs import actor_context, actor_value, current_turn, event, turn_context
 from palbot.media import create_multimodal_message
 from palbot.output import read_regular
 from palbot.runtime import APPROVAL_TIMEOUT, Runtime, TurnView
@@ -133,6 +134,10 @@ def load_telegram_config() -> tuple[TelegramConfig | None, str | None]:
         return None, "Telegram 未启用。OWNER_ID 必须是整数。"
 
 
+def _elapsed_ms(started: float) -> int:
+    return round((time.monotonic() - started) * 1000)
+
+
 def _chunks(text: str, limit: int) -> Iterator[str]:
     for start in range(0, len(text), limit):
         yield text[start:start + limit]
@@ -166,6 +171,15 @@ class _Incoming:
     ready_at: float
 
 
+@dataclass(frozen=True)
+class _Outgoing:
+    delivery_id: str
+    turn_id: str | None
+    text: str
+    formatted: bool
+    keyboard: InlineKeyboardMarkup | None
+
+
 class TelegramEntrance:
     def __init__(
         self, config: TelegramConfig, runtime: Runtime, report: Callable[[str], None],
@@ -183,9 +197,7 @@ class TelegramEntrance:
         self._scope = f"{config.token.partition(':')[0]}:{config.owner_id}"
         self._sending = asyncio.Lock()
         self._outbound: set[asyncio.Task] = set()
-        self._outgoing: queue.Queue[tuple[str, bool, InlineKeyboardMarkup | None]] = (
-            queue.Queue(maxsize=_MAX_QUEUED_REPLIES)
-        )
+        self._outgoing: queue.Queue[_Outgoing] = queue.Queue(maxsize=_MAX_QUEUED_REPLIES)
         self._sender: asyncio.Task[None] | None = None
         self._incoming: deque[_Incoming] = deque()
         self._receiver: asyncio.Task[None] | None = None
@@ -306,16 +318,29 @@ class TelegramEntrance:
         self._scope = f"{app.bot.id}:{self.config.owner_id}"
         await app.bot.delete_webhook(drop_pending_updates=False)
         self._queue_preparing()
+        last_error = None
         while not self._closing.is_set():
             try:
                 await self._poll_once(app)
             except RetryAfter as exc:
                 wait = exc.retry_after
                 seconds = wait.total_seconds() if hasattr(wait, "total_seconds") else wait
+                if type(exc) is not last_error:
+                    event(logger, "telegram.poll_retry", level=logging.WARNING,
+                          reason="rate_limited", delay_s=seconds)
+                last_error = type(exc)
                 await asyncio.sleep(seconds)
             except (NetworkError, OSError, sqlite3.Error) as exc:
-                self._on_poll_error(exc)
+                if type(exc) is not last_error:
+                    event(logger, "telegram.poll_retry", level=logging.WARNING,
+                          error_type=type(exc).__name__, delay_s=1)
+                    self._on_poll_error(exc)
+                last_error = type(exc)
                 await asyncio.sleep(1)
+            else:
+                if last_error is not None:
+                    event(logger, "telegram.poll_recovered")
+                    last_error = None
 
     async def _poll_once(self, app: Application) -> None:
         assert self._inbox is not None
@@ -378,6 +403,10 @@ class TelegramEntrance:
                     if dispatch and envelope and envelope.get("stop") else nullcontext())
             with lock:
                 receipt = self._inbox.receive(self._scope, update.update_id, envelope)
+            event(logger, "telegram.receipt",
+                  level=logging.INFO if receipt.accepted else logging.DEBUG,
+                  outcome=receipt.outcome, message_id=receipt.message_id, state=receipt.state,
+                  kind=envelope["kind"] if envelope else None)
             if dispatch is not None and receipt.stop and (target := receipt.stop.get("target")):
                 dispatch.notify_stop(target.task_id, receipt.stop)
         if not receipt.accepted:
@@ -487,29 +516,34 @@ class TelegramEntrance:
                 items = items[:1]
             ids = [item["id"] for item in items]
             descriptors = [item["media"] for item in items]
-            try:
-                for descriptor in descriptors:
-                    if problem := descriptor.get("error"):
-                        raise MediaRejected(problem)
-                paths = await self._download_saved(descriptors, album=bool(album))
-                await self._transcribe_attachments(descriptors, paths)
-                payloads = [
-                    (item["id"], user_payload(create_multimodal_message(
-                        item["text"], attachments=[path],
-                    )))
-                    for item, path in zip(items, paths, strict=True)
-                ]
-            except MediaRejected as exc:
-                self._inbox.fail(ids, str(exc))
-                self.post(str(exc))
-            except (OSError, TelegramError, httpx.HTTPError, ValueError) as exc:
-                event(logger, "telegram.attachment_failed", level=logging.WARNING,
-                      error_type=type(exc).__name__)
-                self._inbox.fail(ids, "附件准备失败")
-                self.post("附件接收失败，请重新发送。")
-            else:
-                # 相册成员一并占用首条的位置，后到的成员仍保留独立来源键。
-                self._inbox.prepare(payloads, album_first=min(ids) if album else None)
+            started = time.monotonic()
+            with actor_context(media_inbox_id=str(ids[0])):
+                try:
+                    for descriptor in descriptors:
+                        if problem := descriptor.get("error"):
+                            raise MediaRejected(problem)
+                    paths = await self._download_saved(descriptors, album=bool(album))
+                    await self._transcribe_attachments(descriptors, paths)
+                    payloads = [
+                        (item["id"], user_payload(create_multimodal_message(
+                            item["text"], attachments=[path],
+                        )))
+                        for item, path in zip(items, paths, strict=True)
+                    ]
+                except (MediaRejected, OSError, TelegramError, httpx.HTTPError, ValueError) as exc:
+                    rejected = isinstance(exc, MediaRejected)
+                    count = self._inbox.fail(ids, str(exc) if rejected else "附件准备失败")
+                    event(logger, "telegram.attachment_failed", level=logging.WARNING,
+                          message_ids=ids[:20], count=count, album=bool(album),
+                          error_type=type(exc).__name__, elapsed_ms=_elapsed_ms(started))
+                    self.post(str(exc) if rejected else "附件接收失败，请重新发送。")
+                else:
+                    # 相册成员一并占用首条的位置，后到的成员仍保留独立来源键。
+                    count = self._inbox.prepare(payloads, album_first=min(ids) if album else None)
+                    event(logger, "telegram.attachment_prepared", message_ids=ids[:20], count=count,
+                          requested_count=len(ids), album=bool(album),
+                          kinds=sorted({descriptor["kind"] for descriptor in descriptors}),
+                          elapsed_ms=_elapsed_ms(started))
             self.runtime.wake_inbox()
 
     async def _download_saved(self, descriptors: list[dict], *, album: bool) -> list[Path]:
@@ -518,9 +552,11 @@ class TelegramEntrance:
                 return await download_attachments(self._app.bot, descriptors, album=album)
             except BadRequest:
                 raise
-            except (NetworkError, httpx.RequestError, TimeoutError):
+            except (NetworkError, httpx.RequestError, TimeoutError) as exc:
                 if attempt + 1 == _MEDIA_ATTEMPTS:
                     raise
+                event(logger, "telegram.attachment_retry", level=logging.WARNING,
+                      attempt=attempt + 1, error_type=type(exc).__name__, delay_s=0.25)
                 await asyncio.sleep(0.25)
         raise RuntimeError("附件下载尝试次数配置无效")
 
@@ -606,26 +642,34 @@ class TelegramEntrance:
         formatted: bool = False,
     ) -> None:
         """有限内存队列支持连接建立前已落盘的秘书回复。"""
+        item = _Outgoing(uuid4().hex[:12], current_turn(), text, formatted, keyboard)
         if self._closing.is_set():
+            event(logger, "telegram.delivery_dropped", level=logging.WARNING,
+                  delivery_id=item.delivery_id, reason="closing", text_chars=len(text))
             return
         try:
-            self._outgoing.put_nowait((text, formatted, keyboard))
+            self._outgoing.put_nowait(item)
         except queue.Full:
-            logger.warning("Telegram 消息队列已满。会话历史保留原文。")
+            event(logger, "telegram.delivery_dropped", level=logging.WARNING,
+                  delivery_id=item.delivery_id, reason="queue_full", text_chars=len(text))
             return
+        event(logger, "telegram.delivery_queued", delivery_id=item.delivery_id,
+              text_chars=len(text))
         self._schedule(self._flush_outgoing)
 
     def _flush_outgoing(self) -> None:
         if self._app is not None and (self._sender is None or self._sender.done()):
-            self._sender = self._track(self._send_queued())
+            self._sender = Context().run(self._track, self._send_queued())
 
     async def _send_queued(self) -> None:
         while not self._closing.is_set() and self._app is not None:
             try:
-                text, formatted, keyboard = self._outgoing.get_nowait()
+                item = self._outgoing.get_nowait()
             except queue.Empty:
                 return
-            await self._send(text, keyboard, formatted=formatted)
+            with (turn_context(item.turn_id) if item.turn_id else nullcontext(),
+                  actor_context(delivery_id=item.delivery_id)):
+                await self._send(item.text, item.keyboard, formatted=item.formatted)
 
     def _schedule(self, callback: Callable, *args: object) -> None:
         loop = self._loop
@@ -663,11 +707,16 @@ class TelegramEntrance:
             self._typing = None
 
     async def _typing_loop(self) -> None:
+        last_error = None
         while self._app is not None and not self._closing.is_set():
             try:
                 await self._app.bot.send_chat_action(chat_id=self.config.owner_id, action="typing")
             except Exception as exc:
-                logger.warning("Telegram 输入状态发送失败（%s）。", _failure_reason(exc))
+                if type(exc) is not last_error:
+                    logger.warning("Telegram 输入状态发送失败（%s）。", _failure_reason(exc))
+                last_error = type(exc)
+            else:
+                last_error = None
             await asyncio.sleep(_TYPING_INTERVAL)
 
     def _track(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task:
@@ -692,6 +741,7 @@ class TelegramEntrance:
                     raise self._delivery_unknown() from exc
                 raise
             except RetryAfter as exc:
+                retry_reason = "rate_limited"
                 delay = exc.retry_after
                 delay = delay.total_seconds() if hasattr(delay, "total_seconds") else delay
                 if attempt + 1 == _SEND_ATTEMPTS or delay > _MAX_RETRY_WAIT:
@@ -701,10 +751,14 @@ class TelegramEntrance:
                         "Telegram 限流，剩余片段未发送。", "rate_limited",
                     ) from exc
             except NetworkError as exc:
+                retry_reason = "network"
                 uncertain = True
                 if attempt + 1 == _SEND_ATTEMPTS:
                     raise self._delivery_unknown() from exc
                 delay = 0.15 * (2 ** attempt)
+            event(logger, "telegram.delivery_retry", level=logging.WARNING,
+                  attempt=attempt + 1, delay_s=delay, reason=retry_reason,
+                  prior_confirmation_unknown=uncertain)
             await asyncio.sleep(delay)
         raise RuntimeError("发送尝试次数配置无效")
 
@@ -716,48 +770,70 @@ class TelegramEntrance:
         self, text: str, keyboard: InlineKeyboardMarkup | None = None, *,
         formatted: bool = False, control: TurnControl | None = None, confirm: bool = False,
     ) -> Message | None:
-        async with self._sending:
-            if self._app is None or self._closing.is_set():
-                return None
-            bot = self._app.bot
-            clean = self._redact(text)
+        delivery_id = actor_value("delivery_id") or uuid4().hex[:12]
+        started = time.monotonic()
+        outcome = "cancelled"
+        confirmed, planned = 0, 0
+        with actor_context(delivery_id=delivery_id):
             try:
-                if formatted and keyboard is None and (rendered := format_short_message(clean)):
-                    body, entities = rendered
+                async with self._sending:
+                    if self._app is None or self._closing.is_set():
+                        outcome = "channel_unavailable"
+                        return None
+                    bot = self._app.bot
+                    clean = self._redact(text)
+                    if formatted and keyboard is None and (rendered := format_short_message(clean)):
+                        planned = 1
+                        body, entities = rendered
 
-                    async def send_formatted() -> Message:
-                        return await bot.send_message(
-                            chat_id=self.config.owner_id, text=body, entities=entities or None,
-                            link_preview_options=_NO_PREVIEW,
-                        )
+                        async def send_formatted() -> Message:
+                            return await bot.send_message(
+                                chat_id=self.config.owner_id, text=body, entities=entities or None,
+                                link_preview_options=_NO_PREVIEW,
+                            )
 
-                    try:
-                        return await self._retry_send(send_formatted, control)
-                    except BadRequest as exc:
-                        if not entities or not any(marker in str(exc).lower() for marker in (
-                            "can't parse entities", "unsupported start tag",
-                        )):
-                            raise
-                message = None
-                limit = MESSAGE_LIMIT - _APPROVAL_RESULT_SPACE if keyboard else MESSAGE_LIMIT
-                for index, chunk in enumerate(_chunks(clean, limit)):
-                    markup = keyboard if (index + 1) * limit >= len(clean) else None
+                        try:
+                            message = await self._retry_send(send_formatted, control)
+                        except BadRequest as exc:
+                            if not entities or not any(marker in str(exc).lower() for marker in (
+                                "can't parse entities", "unsupported start tag",
+                            )):
+                                raise
+                            event(logger, "telegram.format_fallback", level=logging.DEBUG)
+                        else:
+                            confirmed = int(message is not None)
+                            outcome = "confirmed" if confirmed else "unconfirmed"
+                            return message
+                    message = None
+                    limit = MESSAGE_LIMIT - _APPROVAL_RESULT_SPACE if keyboard else MESSAGE_LIMIT
+                    planned = (len(clean) + limit - 1) // limit
+                    for index, chunk in enumerate(_chunks(clean, limit)):
+                        markup = keyboard if (index + 1) * limit >= len(clean) else None
 
-                    async def send_part(part=chunk, reply_markup=markup) -> Message:
-                        return await bot.send_message(
-                            chat_id=self.config.owner_id, text=part, reply_markup=reply_markup,
-                            link_preview_options=_NO_PREVIEW,
-                        )
+                        async def send_part(part=chunk, reply_markup=markup) -> Message:
+                            return await bot.send_message(
+                                chat_id=self.config.owner_id, text=part, reply_markup=reply_markup,
+                                link_preview_options=_NO_PREVIEW,
+                            )
 
-                    message = await self._retry_send(send_part, control)
-                return message
+                        message = await self._retry_send(send_part, control)
+                        confirmed += int(message is not None)
+                    outcome = ("empty" if not planned else
+                               "confirmed" if confirmed == planned else "unconfirmed")
+                    return message
             except TurnInterrupted:
                 raise
             except Exception as exc:
+                outcome = exc.error_code if isinstance(exc, FileDeliveryError) else "failed"
                 self._error("发送失败", exc)
                 if confirm and isinstance(exc, FileDeliveryError):
                     raise
                 return None
+            finally:
+                level = logging.INFO if outcome in ("confirmed", "empty") else logging.WARNING
+                event(logger, "telegram.delivery_finished", level=level, kind="text",
+                      outcome=outcome, text_chars=len(text), fragments_confirmed=confirmed,
+                      fragments_planned=planned, elapsed_ms=_elapsed_ms(started))
 
     def _redact(self, text: str) -> str:
         text = text.replace(self.config.token, "[已隐藏:TELEGRAM_BOT_TOKEN]")
@@ -820,25 +896,44 @@ class TelegramEntrance:
         assert task is not None
         self._outbound.add(task)
         self._stop_typing()
-        try:
-            async with self._sending:
-                if self._app is None or self._closing.is_set():
-                    return False
-                # 副本只覆盖本次上传与重试生命周期。
-                with TemporaryDirectory(prefix="palbot-send-") as temp:
-                    snapshot = await asyncio.to_thread(self._snapshot_file, file, Path(temp))
-                    receipt = await self._upload_user_file(
-                        self._app.bot, snapshot, control, voice=voice,
-                    )
-                    return receipt is not None
-        except TelegramError as exc:
-            raise FileDeliveryError(
-                f"文件上传失败（{_failure_reason(exc)}）。", "telegram_error",
-            ) from exc
-        finally:
-            self._outbound.discard(task)
-            if control is None or not control.cancelled:
-                self._start_typing()
+        started = time.monotonic()
+        outcome, size = "cancelled", None
+        with actor_context(delivery_id=uuid4().hex[:12]):
+            try:
+                async with self._sending:
+                    if self._app is None or self._closing.is_set():
+                        outcome = "channel_unavailable"
+                        return False
+                    # 副本只覆盖本次上传与重试生命周期。
+                    with TemporaryDirectory(prefix="palbot-send-") as temp:
+                        snapshot = await asyncio.to_thread(self._snapshot_file, file, Path(temp))
+                        size = snapshot.path.stat().st_size
+                        receipt = await self._upload_user_file(
+                            self._app.bot, snapshot, control, voice=voice,
+                        )
+                        outcome = "confirmed" if receipt is not None else "unconfirmed"
+                        return receipt is not None
+            except FileDeliveryError as exc:
+                outcome = exc.error_code
+                raise
+            except TelegramError as exc:
+                outcome = "telegram_error"
+                raise FileDeliveryError(
+                    f"文件上传失败（{_failure_reason(exc)}）。", outcome,
+                ) from exc
+            except TurnInterrupted:
+                raise
+            except Exception:
+                outcome = "snapshot_or_upload_failed"
+                raise
+            finally:
+                event(logger, "telegram.delivery_finished",
+                      level=logging.INFO if outcome == "confirmed" else logging.WARNING,
+                      kind="voice" if voice else "file", outcome=outcome, file_bytes=size,
+                      elapsed_ms=_elapsed_ms(started))
+                self._outbound.discard(task)
+                if control is None or not control.cancelled:
+                    self._start_typing()
 
     @staticmethod
     def _snapshot_file(file: UserFile, directory: Path) -> UserFile:
@@ -892,6 +987,7 @@ class TelegramEntrance:
                 reason = str(exc).lower().replace("_", " ").removeprefix("bad request: ")
                 if reason not in _PHOTO_REJECTIONS:
                     raise
+                event(logger, "telegram.photo_fallback", level=logging.DEBUG)
         return await self._retry_send(lambda: upload(photo=False), control)
 
     def approve(self, request: ApprovalRequest, control: TurnControl) -> ApprovalDecision:

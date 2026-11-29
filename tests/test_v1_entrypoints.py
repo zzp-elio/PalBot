@@ -1,6 +1,7 @@
 """Entrypoint and Telegram transport transactions with an isolated HOME."""
 
 import asyncio
+import logging
 import sqlite3
 import threading
 import time
@@ -111,7 +112,8 @@ def test_selected_wrong_schema_is_rejected_without_client_or_rewrite(monkeypatch
     assert path.read_bytes() == before
 
 
-def test_batch_commits_prefix_and_handles_cursor_expiry(tmp_path, monkeypatch):
+def test_batch_commits_prefix_and_handles_cursor_expiry(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG, logger="palbot.telegram")
     with inbox_runtime(tmp_path) as (store, runtime):
         async def drive():
             bot, adapter = attach_fake_bot(runtime)
@@ -156,6 +158,14 @@ def test_batch_commits_prefix_and_handles_cursor_expiry(tmp_path, monkeypatch):
                 "新编号", "第一条", "第二条",
             ]
 
+            receipts = [record.palbot_fields for record in caplog.records
+                        if record.msg == "telegram.receipt"]
+            first = next(entry for entry in receipts if entry["outcome"] == "accepted")
+            duplicate = next(entry for entry in receipts if entry["outcome"] == "duplicate")
+            assert first["message_id"] == duplicate["message_id"]
+            assert first["state"] == "pending"
+            assert any(entry["outcome"] == "ignored" for entry in receipts)
+
         asyncio.run(drive())
 
 
@@ -190,8 +200,9 @@ def test_direct_stop_rolls_back_with_cursor_and_old_target_cannot_stop_successor
 
 @pytest.mark.parametrize("preparation", ["ok", "rejected", "network", "http"])
 def test_restart_prepares_media_before_text_and_preserves_native_quote(
-    tmp_path, monkeypatch, preparation,
+    tmp_path, monkeypatch, preparation, caplog,
 ):
+    caplog.set_level(logging.INFO)
     from tests.test_telegram_media import png
 
     avatar = tmp_path / "image.png"
@@ -261,12 +272,21 @@ def test_restart_prepares_media_before_text_and_preserves_native_quote(
                 assert "input_image" in str(requests[0])
                 assert str(requests[0]).index("前图") < str(requests[0]).index("后文")
                 assert messages(store)[0]["state"] == "handled"
+            status = ("failed" if preparation in {"rejected", "http"} else "prepared")
+            diagnostic = next(record.palbot_fields for record in caplog.records
+                              if record.msg == f"telegram.attachment_{status}")
+            assert diagnostic["message_ids"] == [messages(store)[0]["message_id"]]
+            assert diagnostic["count"] == 1 and diagnostic["elapsed_ms"] >= 0
+            assert "fixture.invalid/media" not in str(diagnostic)
 
         asyncio.run(drive())
 
 
-@pytest.mark.parametrize("failure", ["timeout", "429", "permanent", "timeout_then_rejected"])
-def test_text_retry_keeps_confirmed_prefix_and_reports_actual_result(tmp_path, failure):
+@pytest.mark.parametrize(
+    "failure", ["timeout", "429", "rate_limited", "permanent", "timeout_then_rejected"],
+)
+def test_text_retry_keeps_confirmed_prefix_and_reports_actual_result(tmp_path, failure, caplog):
+    caplog.set_level(logging.INFO)
     with inbox_runtime(tmp_path) as (store, runtime):
         async def drive():
             bot, adapter = attach_fake_bot(runtime)
@@ -285,20 +305,40 @@ def test_text_retry_keeps_confirmed_prefix_and_reports_actual_result(tmp_path, f
                     return BadRequest("fixture")
                 if failure in {"timeout", "timeout_then_rejected"}:
                     return TimedOut()
+                if failure == "rate_limited":
+                    return RetryAfter(100)
                 return RetryAfter(0) if attempts.count(suffix) == 1 else None
 
             bot.failure = fault
             if failure in {"timeout", "timeout_then_rejected"}:
                 with pytest.raises(telegram_module.FileDeliveryError, match="未知"):
                     await adapter._send(prefix + suffix, confirm=True)
+            elif failure == "rate_limited":
+                with pytest.raises(telegram_module.FileDeliveryError) as exc:
+                    await adapter._send(prefix + suffix, confirm=True)
+                assert exc.value.error_code == "rate_limited"
             else:
                 result = await adapter._send(prefix + suffix, confirm=True)
                 assert (result is not None) == (failure == "429")
             assert attempts.count(prefix) == 1
             assert attempts.count(suffix) == {
-                "permanent": 1, "429": 2, "timeout": 3, "timeout_then_rejected": 2,
+                "permanent": 1, "429": 2, "rate_limited": 1, "timeout": 3,
+                "timeout_then_rejected": 2,
             }[failure]
             assert bot.texts.count(prefix) == 1 and not messages(store)
+
+            result = next(record.palbot_fields for record in caplog.records
+                          if record.msg == "telegram.delivery_finished")
+            assert result["fragments_planned"] == 2
+            assert result["fragments_confirmed"] == (2 if failure == "429" else 1)
+            assert result["outcome"] == {
+                "permanent": "failed", "429": "confirmed", "rate_limited": "rate_limited",
+                "timeout": "delivery_unknown", "timeout_then_rejected": "delivery_unknown",
+            }[failure]
+            for record in caplog.records:
+                if record.msg == "telegram.delivery_retry":
+                    assert record.palbot_fields["delivery_id"] == result["delivery_id"]
+            assert prefix not in caplog.text and suffix not in caplog.text
 
         asyncio.run(drive())
 

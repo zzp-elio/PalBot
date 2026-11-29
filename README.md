@@ -17,6 +17,19 @@ uv run python scripts/check_tasks.py # 检查任务卡与状态一致性
 
 在终端运行 `uv run palbot --telegram` 可单独使用 Telegram 私聊。按 `Ctrl+C`，或向 PalBot 进程发 `SIGTERM`（例如 `kill -TERM <PalBot进程PID>`），都会触发已有的退出清理。PalBot 会请求取消当前回合、关闭 Telegram 并回收受管 Shell 作业。强制终止或断电可能跳过清理，SDK 请求卡住时也可能无法立即停止。
 
+## 查看运行日志
+
+```sh
+tail -F ~/.palbot/logs/palbot.log
+run_id='填入班次ID'
+rg -F "run_id=$run_id" ~/.palbot/logs/palbot.log
+tail -F "$HOME/.palbot/logs/workers/$run_id.log"
+```
+
+用 `turn` 串起一轮 Inbox、模型请求、工具和回复，用 `run_id` 追踪长期 Worker，用 `message_id` 对照后台通知和入箱。主日志最多保留四份、每份约 5 MiB。Worker 每班最多三份、每份约 1 MiB，保留活跃和停写待核实班次，以及最近 30 个已确认结束的班次。
+
+`~/.palbot/config.toml` 默认 `log_level = "INFO"`。排查召回时改为 `"DEBUG"` 并重启 PalBot，可查看主动、被动检索的脱敏限长 Query 和结果 ID。正式 MIRIX 的服务与图检索日志见[部署排障指南](docs/deployment/mirix-local.md#正式实例排障)。
+
 ## 只读查看会话历史
 
 Telegram 后端运行时，可在另一个终端打开历史查看器。
