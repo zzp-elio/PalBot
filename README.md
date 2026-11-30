@@ -115,8 +115,6 @@ uv run palbot
 
 <p align="center"><img src="docs/assets/architecture.svg" alt="PalBot 系统架构：用户输入、SQLite Inbox、秘书、后台调度器、独立 Worker、一次性 Subagent、JSONL 会话与 MIRIX" width="100%"></p>
 
-[可编辑架构图（Excalidraw 源文件）](docs/assets/architecture.excalidraw) · 下载后在 [Excalidraw](https://excalidraw.com/) 中打开。
-
 | 角色 | 职责 |
 | --- | --- |
 | **Secretary** | 持续对话、任务协调、结果消费与长期记忆。 |
