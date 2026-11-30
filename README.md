@@ -113,7 +113,9 @@ uv run palbot
 
 ## 架构
 
-<p align="center"><img src="docs/assets/architecture.svg" alt="逻辑架构：秘书、长期 Worker 和一次性子助手共享 Agent Loop；SQLite 任务账本、独立 JSONL 历史、模型服务、受管工具和可选 MIRIX" width="100%"></p>
+<p align="center"><img src="docs/assets/architecture.svg" alt="PalBot 系统架构：用户输入、SQLite Inbox、秘书、后台调度器、独立 Worker、一次性 Subagent、JSONL 会话与 MIRIX" width="100%"></p>
+
+[可编辑架构图（Excalidraw 源文件）](docs/assets/architecture.excalidraw) · 下载后在 [Excalidraw](https://excalidraw.com/) 中打开。
 
 | 角色 | 职责 |
 | --- | --- |
