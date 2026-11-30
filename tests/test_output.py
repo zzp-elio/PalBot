@@ -16,7 +16,10 @@ from palbot import runtime as runtime_module
 from palbot.channels import cli, tui
 from palbot.config import Config
 from palbot.core.agent import run_tool
+from palbot.logs import ToolResult
+from palbot.tasks.worker_runtime import V1WorkerSupervisor
 from palbot.tooling import output, tools
+from palbot.tooling.tool_context import ToolContext, WorkerToolHooks
 
 
 def test_ensure_tmp_dir_creates_private_directory_and_preserves_ignore(tmp_path):
@@ -119,7 +122,76 @@ def test_failed_persistence_still_delivers_bounded_head_and_tail(tmp_path):
     (tmp_path / ".palbot").write_text("阻止创建目录")
     result = output.deliver_tool_output("HEAD" + "中" * 30_000 + "TAIL", "test", tmp_path)
     assert "HEAD" in result and "TAIL" in result and "全文未能保存" in result
-    assert "共 30008 字符" in result and len(result) <= output.MAX_OUTPUT_CHARS
+    assert "共 30008 字符" in result and len(result) == 1000
+    assert "read_file" not in result
+
+
+@pytest.mark.parametrize("size", [9_999, 10_000, 10_001])
+def test_shell_output_threshold_includes_exit_code_and_newline(
+    tmp_path, monkeypatch, shell_jobs, size,
+):
+    monkeypatch.setattr(tools, "_WORKSPACE", tmp_path)
+    monkeypatch.setattr(tools, "_PERMISSION_MODE", "turbo")
+    prefix = "exit_code: 0\n"
+    text = "HEAD" + "中" * (size - len(prefix) - len("HEADTAIL\n")) + "TAIL\n"
+    (tmp_path / "input.txt").write_text(text)
+    call = SimpleNamespace(name="run_shell", arguments=json.dumps({"command": "cat input.txt"}))
+    result = run_tool(call, jobs=shell_jobs)
+    directory = tmp_path / output.RESULT_DIR
+    if size <= 10_000:
+        assert result == prefix + text
+        assert not directory.exists()
+        return
+
+    head, omitted, total, tail, path = re.fullmatch(
+        r"(.*)\n\.\.\.\[中间省略 (\d+) 字符，共 (\d+) 字符\]\.\.\.\n"
+        r"(.*)\n完整输出（已隐藏密钥）保存在 `([^`]+)`，.*",
+        result, re.DOTALL,
+    ).groups()
+    assert len(result) == 1000
+    assert int(total) == size and int(omitted) == size - len(head) - len(tail)
+    assert len(head) == (len(head) + len(tail)) // 5
+    assert head == (prefix + text)[:len(head)] and text.endswith(tail)
+    assert "offset/limit" in result and "grep/rg" in result
+    [saved] = directory.glob("*.txt")
+    assert saved == tmp_path / path
+    assert saved.read_text() == prefix + text
+
+
+def test_worker_rpc_output_uses_task_directory_and_redacts_before_saving(
+    tmp_path, monkeypatch, shell_jobs,
+):
+    task_dir, repo = tmp_path / "task", tmp_path / "repo"
+    task_dir.mkdir()
+    repo.mkdir()
+    worker = ToolContext("task", "sub", "run", task_dir, repo_path=repo)
+    monkeypatch.setenv("EXAMPLE_API_KEY", "synthetic-web-credential")
+    content = "HEAD\nsynthetic-web-credential\n" + "中" * 10_000 + "\nTAIL"
+    supervisor = SimpleNamespace(
+        jobs=shell_jobs, _tool_control=None,
+        search=None, fetch=lambda url: {"url": url, "content": content},
+    )
+
+    def web_rpc(tool, arguments, call_id):
+        request = {"tool": tool, "arguments": arguments, "call_id": call_id}
+        return ToolResult(**V1WorkerSupervisor._remote_tool(
+            supervisor, worker, request, (tools.WEB_FETCH,),
+        ))
+
+    call = SimpleNamespace(name=tools.WEB_FETCH, call_id="worker-1",
+                           arguments=json.dumps({"url": "https://example.com"}))
+    result = run_tool(call, jobs=shell_jobs, worker=worker,
+                      worker_hooks=WorkerToolHooks(web_rpc=web_rpc))
+    assert len(result) <= 1000 and "HEAD" in result and "TAIL" in result
+    assert "synthetic-web-credential" not in result
+    [saved] = (task_dir / output.RESULT_DIR).glob("*.txt")
+    assert f"`{saved}`" in result
+    assert "synthetic-web-credential" not in saved.read_text()
+    call = SimpleNamespace(name="read_file", call_id="worker-2",
+                           arguments=json.dumps({"path": str(saved), "offset": 5, "limit": 1}))
+    page = run_tool(call, jobs=shell_jobs, worker=worker)
+    assert "[已隐藏:EXAMPLE_API_KEY]" in page
+    assert not (repo / output.RESULT_DIR).exists()
 
 
 @pytest.mark.parametrize("days", [7, 45])
@@ -152,11 +224,14 @@ def test_read_file_pages_and_truncates_single_long_line(tmp_path, monkeypatch):
     lines.write_text("a" * 30_000 + "\nafter\n")
     page = tools.read_file("lines")
     assert "第 1 行已截断" in page and "offset=2" in page
+    assert "读完本行后再用 read_file(offset=2)" in page and "显示第 1–1 行" not in page
     assert len(page) <= output.MAX_OUTPUT_CHARS
     assert tools.read_file("lines", offset=2) == "after\n"
     lines.write_text(("b" * 6000 + "\n") * 3)
     page = tools.read_file("lines", offset=2)
     assert "显示第 2–2 行，共 3 行" in page and "offset=3" in page
+    assert 6_000 < len(page) <= 10_000
+    assert tools.read_file("lines", offset=3) == "b" * 6000 + "\n"
     assert not (tmp_path / ".palbot").exists()
 
 
@@ -177,7 +252,7 @@ def test_long_line_hint_continues_at_first_omitted_character(
     page = tools.read_file(path.name, offset=2)
     preview, hint = page.split("\n", 1)
     command, start, stop = re.search(
-        r"(export LC_ALL=en_US\.UTF-8; sed -n .* \| cut -c (\d+)-(\d+))\]", hint,
+        r"`(export LC_ALL=en_US\.UTF-8; sed -n .* \| cut -c (\d+)-(\d+))`", hint,
     ).groups()
     expected = f"export LC_ALL=en_US.UTF-8; sed -n '2p' {shlex.quote(str(path))} | cut -c "
     assert command.startswith(expected)
@@ -187,7 +262,18 @@ def test_long_line_hint_continues_at_first_omitted_character(
     call = SimpleNamespace(name="run_shell", arguments=json.dumps({"command": command}))
     result = run_tool(call, jobs=shell_jobs)
     assert result == f"exit_code: 0\n{line[int(start) - 1:int(stop)]}\n"
-    assert "10001_MARK" in result
+    assert "10001_MARK" in result and len(result) == 10_000
+    start, stop = int(start), int(stop)
+    width = stop - start + 1
+    collected = preview + result.removeprefix("exit_code: 0\n").removesuffix("\n")
+    while stop < len(line):
+        start, stop = stop + 1, stop + width
+        call.arguments = json.dumps({"command": f"{expected}{start}-{stop}"})
+        result = run_tool(call, jobs=shell_jobs)
+        assert len(result) <= 10_000 and "完整输出" not in result
+        collected += result.removeprefix("exit_code: 0\n").removesuffix("\n")
+    assert collected == line
+    assert not (tmp_path / output.RESULT_DIR).exists()
 
 
 def test_shell_output_hard_cap_masks_secret_across_boundary(tmp_path, monkeypatch):

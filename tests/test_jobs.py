@@ -208,7 +208,7 @@ def test_long_shell_output_is_delivered_once_and_outlives_job(workspace, monkeyp
 
     def check(result):
         assert "HEAD_MARK" in result and "TAIL_MARK" in result
-        assert len(result) <= 10_000
+        assert len(result) <= 1_000
         assert "fake-credential-for-persisted-output" not in result
         relative = re.search(r"`([.]palbot/tool-results/[^\x60]+)`", result)[1]
         file = workspace / relative

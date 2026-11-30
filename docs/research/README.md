@@ -14,6 +14,8 @@
 
 ## 专题记录
 
+- [工具结果预览与全文取回证据](palbot-tool-output-preview.md)
+- [PalBot 浏览器操作能力调研](palbot-browser-operation.md)比较本地 Agent、微软 Playwright CLI/MCP，记录长快照实测和第一版接入建议。
 - [Responses 流终止、拒答与中断：参考实现及证据](responses-stream-termination.md)
 - [task-032：中断边界与本机 SDK 验证](task-032-interruptibility.md)
 - [开源项目如何停止当前工作和后台任务](oss-stop-and-background-work.md)

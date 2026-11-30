@@ -6,6 +6,8 @@
 
 ## 当前焦点
 
+- 2026-11-30 [task-143](docs/tasks/task-143.md) 已验收。超长普通工具结果预览上限为 1,000 字符，`read_file` 的 10,000 字符分页继续生效。定向 111 项、隔离全量 1,114 项通过。见[决定 054](docs/decisions/054-超长工具输出预算.md)。
+
 - 2026-11-29 原 [PalBot 仓库](https://github.com/zzp-elio/PalBot) 已正式公开，[v0.1.0](https://github.com/zzp-elio/PalBot/releases/tag/v0.1.0) Tag 指向 `19d195b`，发布提交 CI 1110 项通过。task-138～142 均完成，许可、隐私及工作区保护详见[发布核验](docs/research/palbot-v1-public-release-verification.md)。正式服务升级另行安排。
 
 - 用户已确认 PalBot 自有内容的 MIT 授权及版权主体，同意现有 Git 历史中的非匿名提交身份与普通开发路径随仓库公开。[task-138](docs/tasks/task-138.md) 已核验 PalBot 与 nanobot 两份许可进入构建产物。最终隐私复扫、验收与发布继续按 139～142 执行，原工作区本地文档保留。
@@ -250,6 +252,7 @@
 - [task-140](docs/tasks/task-140.md) | done | 原工作区安全收口方案
 - [task-141](docs/tasks/task-141.md) | done | 发布前展示与最终验收
 - [task-142](docs/tasks/task-142.md) | done | V1正式公开与Release
+- [task-143](docs/tasks/task-143.md) | done | 缩减超长工具输出预览并明确长行续读
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
@@ -258,6 +261,7 @@
 
 2026-11-16：后续方向上，后台任务与子 Agent 互相耦合，宜一并考虑；定时任务相对独立。文档（尤其 `docs/` 下任务卡、决定与调研）随代码保持最新；`docs/guide/` 可等产品更成熟后再集中更新。继续使用现有简略任务系统，不升级为企业级流程。
 
+- 浏览器操作能力已有[源码调研、实测和接入建议](docs/research/palbot-browser-operation.md)，等待讨论接入方案。
 - 调研并实现：输入与事件处理，做到后台工作时也能随时秒回。相关调研（未批准实施）见 [task-067](docs/tasks/task-067.md) / [调研报告](docs/research/task-067-foreground-secretary-and-workers.md)
 - 后台任务第一版见 [task-050](docs/tasks/task-050.md)；以下为第一版不做、以后再做：实时终端界面（与 050 的输出文件共用）、后台命令的交互输入、退出后恢复后台任务（落盘）
 - 调研并实现：任务系统，能感知多个任务及其进展。与子 Agent 一并由 task-067 调研，实施另议

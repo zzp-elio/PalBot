@@ -331,18 +331,15 @@ def test_run_tool_uses_injected_fetch(tmp_path):
     assert "https://example.com/article" in result
 
 
-def test_oversized_fetch_output_reuses_deliver_tool_output(tmp_path, monkeypatch):
-    from palbot.tooling import output as output_module
-
+def test_oversized_fetch_output_reuses_deliver_tool_output(tmp_path):
     set_workspace(tmp_path)
-    monkeypatch.setattr(output_module, "MAX_OUTPUT_CHARS", 80)
-    huge = "长正文" * 80
+    huge = "长正文" * 4_000
     result = run_tool(
         _call(),
         jobs=SimpleNamespace(),
         fetch=lambda url: {"url": url, "content": huge},
     )
-    assert "完整输出" in result or "中间省略" in result
+    assert "完整输出" in result and len(result) <= 1_000
 
 
 def test_runtime_injects_fetch_not_turn_view(tmp_path, monkeypatch):

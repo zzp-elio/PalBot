@@ -20,6 +20,7 @@ GitHub Actions 在一个 macOS ARM64 runner 上运行同样的锁定安装、检
 | 验收范围 | 推荐命令 |
 | --- | --- |
 | 秘书派工、继续对话、Worker/Shell 回报 | `sh scripts/test_background_workflow.sh` |
+| 工具输出边界、文件分页、Shell 续读与完成通知 | `sh scripts/test_background_workflow.sh tests/test_output.py tests/test_jobs.py tests/test_web_search.py tests/test_web_fetch.py` |
 | 入口、退出和历史只读 | `sh scripts/test_background_workflow.sh tests/test_entrypoint_signals.py tests/test_v1_entrypoints.py tests/test_history_viewer.py` |
 | 会话恢复、压缩、Dream 和跨班 | `sh scripts/test_background_workflow.sh tests/test_session_compaction.py tests/test_compaction.py tests/test_compaction_runtime.py tests/test_compaction_worker.py` |
 | MIRIX 薄适配、主动和被动召回、同步和 remember | `sh scripts/test_background_workflow.sh tests/test_memory.py tests/test_memory_sync.py tests/test_memory_passive.py` |

@@ -41,6 +41,7 @@ from palbot.tooling.tools import (
     WebSearch,
     _shell_secret_values,
     execute_worker_tool,
+    redact_shell_output,
     spawn_subagent,
 )
 
@@ -499,11 +500,12 @@ class V1WorkerSupervisor:
         except (JobUnavailable, PermissionError, ValueError) as exc:
             value = ToolResult(preview(str(exc), self._scene.secrets), outcome="denied")
         result = value if isinstance(value, ToolResult) else ToolResult(value)
+        text = result.text
+        if tool in (WEB_SEARCH, WEB_FETCH):
+            text = redact_shell_output(text)
         text = deliver_tool_output(
-            result.text, request["call_id"], worker.task_dir,
+            text, request["call_id"], worker.task_dir, working_directory=worker.workspace,
         )
-        if len(result.text) > len(text):
-            text += f"\n工具输出路径以 {worker.task_dir} 为基准。"
         return {"text": clip_utf8(text, 48 * 1024), "outcome": result.outcome,
                 "error_code": result.error_code, "error_type": result.error_type,
                 "exit_code": result.exit_code, "sandboxed": result.sandboxed,

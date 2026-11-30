@@ -650,21 +650,25 @@ def _read_text_page(path: Path, offset: int, limit: int) -> str:
         if len(body) + len(footer) <= MAX_OUTPUT_CHARS:
             return body + footer
         if len(lines) == 1:
-            return _long_line_preview(body, path, offset, footer)
+            return _long_line_preview(body, path, offset, total)
         lines.pop()
 
 
-def _long_line_preview(body: str, path: Path, line: int, footer: str) -> str:
+def _long_line_preview(body: str, path: Path, line: int, total: int) -> str:
     command = f"export LC_ALL=en_US.UTF-8; sed -n '{line}p' {shlex.quote(str(path))} | cut -c"
     # 提示和页脚也占输出预算，从实际显示的前缀之后继续。
-    marker = f"\n[第 {line} 行已截断。可用 run_shell 继续读："
+    marker = f"\n[第 {line} 行已截断。先用 run_shell 前台续读本行：`"
+    footer = "`。每次将 cut 的起止位置向后移一段，直到返回字符不足一段。"
+    if line < total:
+        footer += f"读完本行后再用 read_file(offset={line + 1}) 读下一行，共 {total} 行。"
+    footer += "]"
     width = len(str(MAX_OUTPUT_CHARS * 2))
     available = MAX_OUTPUT_CHARS - len(marker + command + footer) - 2 * width - 3
     preview = body[:max(0, available)]
     start = len(preview) + 1
     # 给 Shell 结果的退出码和换行留出空间，避免下一段再次被截断。
     stop = start + MAX_OUTPUT_CHARS - len("exit_code: 0\n") - 2
-    return f"{preview}{marker}{command} {start}-{stop}]{footer}"
+    return f"{preview}{marker}{command} {start}-{stop}{footer}"
 
 
 def write_file(
@@ -1389,7 +1393,7 @@ V1_TASK_TOOL_NAMES = frozenset(tool["name"] for tool in V1_TASK_TOOLS)
 def _read_file_tool(*, public_history: bool = False) -> dict:
     description = (
         "读取指定路径的代码、文本、图片或音频。检查成果或进度时读取相关文件。"
-        "大文本文件和已保存的工具输出用 offset/limit 分段读。"
+        "大文本文件和已保存的工具输出用 offset/limit 分段读，按结果提示续读。"
     )
     path = "文件路径。相对路径以当前执行工作区为准，也可填可信根目录下的绝对路径。"
     offset = "起始行号，从 1 开始，默认 1。"

@@ -15,6 +15,7 @@ from typing import BinaryIO
 
 logger = logging.getLogger(__name__)
 MAX_OUTPUT_CHARS = 10_000
+MAX_OUTPUT_PREVIEW_CHARS = 1_000
 _SECONDS_PER_DAY = 24 * 60 * 60
 RESULT_RETENTION_SECONDS = 30 * _SECONDS_PER_DAY
 RESULT_DIR = Path(".palbot/tool-results")
@@ -117,25 +118,37 @@ def _save(workspace: Path, text: str, call_id: str, retained: Collection[Path]) 
 def deliver_tool_output(
     text: str, call_id: str, workspace: Path, *,
     retained_paths: Callable[[], Collection[Path]] | None = None,
+    working_directory: Path | None = None,
 ) -> str:
     """用已经脱敏的文本生成一次预览，需要时同时保存全文。"""
-    if len(text) <= MAX_OUTPUT_CHARS:
+    total = len(text)
+    if total <= MAX_OUTPUT_CHARS:
         return text
+    marker = f"\n...[中间省略 {{}} 字符，共 {total} 字符]...\n"
+    marker_budget = len(marker.format(total))
     try:
         path = _save(workspace, text, call_id, retained_paths() if retained_paths else ())
-        footer = (
-            f"\n完整输出（已隐藏密钥）保存在 `{path}`，"
+        footer_template = (
+            "\n完整输出（已隐藏密钥）保存在 {}，"
             "可用 read_file 的 offset/limit 分段读，或用 grep/rg 搜索。"
             f"保留 {result_retention_days()} 天。"
         )
+        location = f"`{path}`"
+        if working_directory is not None and working_directory != workspace:
+            absolute = f"`{workspace / path}`"
+            if len(footer_template.format(absolute)) + marker_budget < MAX_OUTPUT_PREVIEW_CHARS:
+                location = absolute
+            else:
+                location += "（相对于任务材料目录 task_dir）"
+        footer = footer_template.format(location)
     except (OSError, RuntimeError):
         footer = "\n全文未能保存。"
-    # 用总长度预留提示空间，实际省略量的位数不会更长。
-    marker = "\n...[中间省略 {} 字符，共 " + str(len(text)) + " 字符]...\n"
-    available = MAX_OUTPUT_CHARS - len(footer) - len(marker.format(len(text)))
-    head = available * 4 // 10
+    budget = MAX_OUTPUT_PREVIEW_CHARS - len(footer)
+    # 先按总长度预留省略数字的位数，再用实际省略量核算正文空间。
+    available = budget - len(marker.format(total - (budget - marker_budget)))
+    head = available // 5
     tail = available - head
-    return text[:head] + marker.format(len(text) - available) + text[-tail:] + footer
+    return text[:head] + marker.format(total - available) + text[total - tail:] + footer
 
 
 @contextmanager

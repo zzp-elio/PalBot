@@ -489,11 +489,17 @@ def run_tool(
                 return text
             if item.name not in ("run_shell", *JOB_TOOLS):
                 text = redact_shell_output(text, dotenv_data)
-            if task_tool or worker is not None or memory_tool or remember_tool:
+            if task_tool or memory_tool or remember_tool:
                 # 任务查询结果无需在当前项目另外生成工具输出文件。
                 return text
+            call_id = getattr(item, "call_id", "") or item.name
+            if worker is not None:
+                # RPC 结果已在监督端交付；同进程工具也沿用任务材料目录落盘。
+                return deliver_tool_output(
+                    text, call_id, worker.task_dir, working_directory=worker.workspace,
+                )
             return deliver_tool_output(
-                text, getattr(item, "call_id", "") or item.name, get_workspace().resolve(),
+                text, call_id, get_workspace().resolve(),
             )
 
         task_tool = tasks is not None and item.name in V1_TASK_TOOL_NAMES
