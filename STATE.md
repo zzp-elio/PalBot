@@ -6,6 +6,8 @@
 
 ## 当前焦点
 
+- 2026-11-30 用户委托推进 [task-146](docs/tasks/task-146.md) 浏览器 V1 接入；先解决交互可靠性硬门槛，默认可视、用户自主最小化，阶段 A 报告审查后才实施生产接线。
+
 - 2026-11-30 [task-145](docs/tasks/task-145.md) 调研及实测完成。[报告](docs/research/palbot-playwright-extension.md)推荐每 Agent 独立 stdio MCP 和同一 Chrome Profile 上的官方 Extension。三路标签归属、登录复用及人工接管有实测，后台点击的可用性需纳入实施验收。方案待独立复审。
 
 - 2026-11-30 [task-144](docs/tasks/task-144.md) 浏览器 MCP 调研已验收。三路独立会话通过，单连接存在并发竞态，共享 Chrome 的标签需另立归属边界。登录、1/2/3/5 路资源和进程回收见[实测报告](docs/research/palbot-browser-mcp-concurrency.md)。生产接入待讨论。
@@ -259,6 +261,7 @@
 - [task-143](docs/tasks/task-143.md) | done | 缩减超长工具输出预览并明确长行续读
 - [task-144](docs/tasks/task-144.md) | done | 浏览器 MCP 最小接入与多 Agent 会话隔离实测
 - [task-145](docs/tasks/task-145.md) | done | Playwright 官方 Extension 能力核查与最终接入选型
+- [task-146](docs/tasks/task-146.md) | todo | 浏览器能力 V1 接入与交互可靠性验收
 - [task-042](docs/tasks/task-042.md) | todo | 待讨论事项汇总（备忘卡：日志、输出隐藏长度下限、/permissions、插话附件、全局状态等）
 
 ## 路线图（尚未建卡）
@@ -267,7 +270,7 @@
 
 2026-11-16：后续方向上，后台任务与子 Agent 互相耦合，宜一并考虑；定时任务相对独立。文档（尤其 `docs/` 下任务卡、决定与调研）随代码保持最新；`docs/guide/` 可等产品更成熟后再集中更新。继续使用现有简略任务系统，不升级为企业级流程。
 
-- 浏览器操作能力已完成[开源方案调研](docs/research/palbot-browser-operation.md)、[MCP 并发实测](docs/research/palbot-browser-mcp-concurrency.md)和[官方 Extension 选型](docs/research/palbot-playwright-extension.md)。生产接入待独立复审与用户确认。
+- 浏览器操作已完成[开源调研](docs/research/palbot-browser-operation.md)、[MCP 实测](docs/research/palbot-browser-mcp-concurrency.md)与[Extension 选型](docs/research/palbot-playwright-extension.md)；[task-146](docs/tasks/task-146.md) 负责交互可靠性门槛与 V1 接入。
 - 调研并实现：输入与事件处理，做到后台工作时也能随时秒回。相关调研（未批准实施）见 [task-067](docs/tasks/task-067.md) / [调研报告](docs/research/task-067-foreground-secretary-and-workers.md)
 - 后台任务第一版见 [task-050](docs/tasks/task-050.md)；以下为第一版不做、以后再做：实时终端界面（与 050 的输出文件共用）、后台命令的交互输入、退出后恢复后台任务（落盘）
 - 调研并实现：任务系统，能感知多个任务及其进展。与子 Agent 一并由 task-067 调研，实施另议
