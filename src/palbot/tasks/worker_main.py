@@ -8,7 +8,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -123,13 +123,18 @@ class Worker:
         raw["protected_paths"] = tuple(map(Path, raw.get("protected_paths", ())))
         worker = ToolContext(**raw)
         session = Path(start["session"])
-        self.run_inbox(start["model"], session, worker, client_factory)
+        self.run_inbox(
+            start["model"], session, worker, client_factory,
+            browser_tools=start.get("browser_tools", ()),
+        )
 
     def run_inbox(
         self, model: str, session: Path, worker: ToolContext, client_factory: Callable[[], Any],
+        *, browser_tools: Sequence[dict] = (),
     ) -> None:
         current_call = ""
         current_args = ""
+        browser_call = False
 
         def save(item: dict) -> None:
             append_items(session, [item], durable=True)
@@ -169,14 +174,25 @@ class Worker:
             return ToolResult(**self.rpc("web_tool", tool=tool, arguments=arguments,
                                          call_id=call_id))
 
+        def browser_tool(tool: str, arguments: dict, call_id: str) -> ToolResult:
+            return ToolResult(**self.rpc("browser_tool", tool=tool, arguments=arguments,
+                                         call_id=call_id))
+
         def tool_started(call_id: str, tool: str, args: str) -> None:
-            nonlocal current_call, current_args
-            current_call, current_args = call_id, args
+            nonlocal current_call, current_args, browser_call
+            browser_call = tool.startswith("browser_")
+            current_call, current_args = call_id, "{}" if browser_call else args
             self.rpc("progress", stage="tool", label=tool, call_id=call_id)
+
+        def tool_observed(result: ToolResult) -> None:
+            if browser_call:
+                result = ToolResult(None, outcome=result.outcome, error_code=result.error_code)
+            self.tool_observed(current_call, current_args, result)
 
         hooks = WorkerToolHooks(
             shell_rpc=shell_tool, web_rpc=web_tool, write_permit=lambda: self.rpc("write_permit"),
             spawn_subagent=lambda instruction: self.rpc("spawn_subagent", instruction=instruction),
+            browser_rpc=browser_tool if browser_tools else None,
         )
         try:
             try:
@@ -198,13 +214,12 @@ class Worker:
                         client, model, history, save, self.visible_text, self.visible_delta,
                         jobs=None, cache_key=worker.sub_id, drain_steer=lambda: [],
                         worker=worker, worker_hooks=hooks, control=self.control,
+                        browser_tools=browser_tools,
                         session_path=session, before_request=before_request,
                         on_tool_start=tool_started, on_response_boundary=save_boundary,
                         compactor=compactor,
                         on_reasoning_summary=self.reasoning_summary,
-                        on_tool_result=lambda result: self.tool_observed(
-                            current_call, current_args, result,
-                        ),
+                        on_tool_result=tool_observed,
                     )
                     while True:
                         self.control.raise_if_cancelled()

@@ -966,6 +966,7 @@ class TelegramEntrance:
         keyboard = InlineKeyboardMarkup([[
             InlineKeyboardButton(label, callback_data=f"{pending.key}:{choice}")
             for label, choice in _CHOICES
+            if request.tool != "browser_action" or choice != "session"
         ]])
         message = None
         try:

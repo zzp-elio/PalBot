@@ -144,3 +144,4 @@ class WorkerToolHooks:
     write_permit: Callable[[], None] | None = None
     spawn_subagent: Callable[[str], str] | None = None
     web_rpc: Callable[[str, dict[str, Any], str], Any] | None = None
+    browser_rpc: Callable[[str, dict[str, Any], str], Any] | None = None

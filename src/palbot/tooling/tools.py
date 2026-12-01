@@ -28,9 +28,16 @@ from palbot.config import load_session_path
 from palbot.core.turn_control import TurnControl, TurnInterrupted
 from palbot.crons import CronScheduler
 from palbot.logs import ToolResult, begin_tool_execution, event
-from palbot.media.store import DEFAULT_MEDIA_DIR
+from palbot.media.store import DEFAULT_MEDIA_DIR, MediaStore
 from palbot.media.tts import TEXT_TO_SPEECH, text_to_speech
 from palbot.tasks.jobs import JobUnavailable, ShellJobs
+from palbot.tooling.browser_mcp import (
+    BROWSER_INPUTS,
+    BROWSER_TOOLS,
+    BrowserSession,
+    BrowserUnavailable,
+    validate_browser_arguments,
+)
 from palbot.tooling.output import (
     MAX_OUTPUT_CHARS,
     RESULT_DIR,
@@ -188,7 +195,10 @@ class ToolPermissionError(PermissionError, ValueError):
 class ApprovalRequest:
     """工具生成授权范围，界面仅展示并收集用户选择。"""
 
-    tool: Literal["run_shell", "read_file", "write_file", "edit_file", "web_search", "web_fetch"]
+    tool: Literal[
+        "run_shell", "read_file", "write_file", "edit_file", "web_search", "web_fetch",
+        "browser_action",
+    ]
     resource: str
     @property
     def display(self) -> str:
@@ -206,6 +216,8 @@ def approval_session_description(request: ApprovalRequest) -> str:
         return "本次会话内不再询问同一搜索词（重启后失效）。查询会发送给第三方搜索服务。"
     if request.tool == "web_fetch":
         return "本次会话内不再询问同一链接（重启后失效）。该链接会发送给第三方提取服务。"
+    if request.tool == "browser_action":
+        return "只批准这一次操作。请在 Chrome 核对页面、目标和可能造成的结果。"
     action = "读取" if request.tool == "read_file" else "编辑"
     return f"本次会话内不再询问对此文件的{action}操作（重启后失效）。"
 
@@ -283,8 +295,10 @@ def _log_permission(
     )
 
 
-def _ask_approval(request: ApprovalRequest) -> None:
-    handler = get_approval_handler()
+def _ask_approval(
+    request: ApprovalRequest, handler: Callable[[ApprovalRequest], ApprovalDecision] | None = None,
+) -> None:
+    handler = handler if handler is not None else get_approval_handler()
     if handler is None:
         _log_permission(request.tool, PermissionEffect.ASK, "unavailable")
         raise ToolPermissionError("权限拦截：操作需要用户审批，当前处于未授权状态")
@@ -295,7 +309,7 @@ def _ask_approval(request: ApprovalRequest) -> None:
         _log_permission(request.tool, PermissionEffect.ASK, "interrupted")
         raise
     _log_permission(request.tool, PermissionEffect.ASK, decision)
-    if decision == "once":
+    if decision == "once" or (request.tool == "browser_action" and decision == "session"):
         return
     if decision == "session":
         if request.tool == "run_shell":
@@ -965,6 +979,53 @@ def _require_web_permission(
         raise ToolPermissionError(denied)
     if verdict == PermissionEffect.ASK:
         _ask_approval(ApprovalRequest(tool, resource))
+
+
+def execute_browser_tool(
+    session: BrowserSession, name: str, arguments: dict[str, Any], call_id: str,
+    control: TurnControl | None, *, worker: ToolContext | None = None,
+    approve: Callable[[ApprovalRequest, TurnControl], ApprovalDecision] | None = None,
+    dotenv_data: Mapping[str, str | None] | None = None,
+) -> ToolResult:
+    """在可信宿主发放单次许可并复用工具结果和媒体存储。"""
+    try:
+        validate_browser_arguments(name, arguments)
+    except BrowserUnavailable as exc:
+        return ToolResult(str(exc), outcome="invalid", error_code="browser_invalid")
+    secret_values = _shell_secret_values(dotenv_data, os.environ)
+    if session.settings.token:
+        secret_values[session.settings.token] = "PALBOT_BROWSER_EXTENSION_TOKEN"
+
+    def redact(text: str) -> str:
+        return _redact_shell_values(text, secret_values)
+
+    policy = worker.evaluator() if worker is not None else ToolPolicyEvaluator(
+        mode=get_permission_mode(),
+    )
+    write = name in BROWSER_INPUTS or (
+        name == "browser_tabs" and arguments.get("action") == "close"
+    )
+    permission = "browser_action" if write else "browser_read"
+    if name != "browser_close" and policy.evaluate(permission, "") == PermissionEffect.ASK:
+        params = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
+        details = f"Chrome 标签组「{session.label}」\n{session.target}\n{name} {params}"
+        if len(details) > 1200 or redact(details) != details:
+            raise ToolPermissionError("浏览器审批内容无法安全完整展示，请改为用户手动操作")
+        if worker is not None:
+            if approve is None or control is None:
+                raise ToolPermissionError(
+                    "当前 Worker 无可用审批入口，请联系秘书或在 Chrome 手动操作",
+                )
+            _ask_approval(ApprovalRequest("browser_action", details),
+                          lambda request: approve(request, control))
+        else:
+            _ask_approval(ApprovalRequest("browser_action", details))
+    workspace = get_workspace().resolve() if worker is None else worker.task_dir
+    return session.call(
+        name, arguments, control, call_id=call_id, workspace=workspace,
+        working_directory=workspace if worker is None else worker.workspace,
+        media=MediaStore(None if worker is None else worker.media_dir), redact=redact,
+    )
 
 
 def _parse_search_query(query: object) -> str:
@@ -1678,6 +1739,10 @@ def execute_worker_tool(
 ) -> Any:
     """在可信身份内验证模型参数，再复用现有工具实现。"""
     # 这些关键字只供程序注入，禁止通过模型调用伪造。
+    if name in BROWSER_TOOLS:
+        if worker.role != "worker" or hooks.browser_rpc is None or not call_id:
+            raise ToolPermissionError("权限拒绝：当前 Worker 无权使用浏览器")
+        return hooks.browser_rpc(name, arguments, call_id)
     allowed = WORKER_TOOL_NAMES if worker.role == "worker" else SUBAGENT_TOOL_NAMES
     if name not in allowed or not call_id:
         raise ToolPermissionError("权限拒绝：当前 Worker 无权使用该工具")

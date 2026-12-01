@@ -9,6 +9,7 @@ license-files = ["LICENSE", "LICENSES/nanobot-MIT.txt"]
 dependencies = [
     "av==18.1.0",
     "httpx>=0.28,<1",
+    "mcp==2.3.0",
     "openai>=3.45.0",
     "pillow>=13.0.0",
     "psycopg[binary]>=3.2,<4",

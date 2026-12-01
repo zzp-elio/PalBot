@@ -418,6 +418,11 @@ class ToolPolicyEvaluator:
         self, tool_name: str, resource: str, *, task_material: bool = False,
     ) -> PermissionEffect:
         """核心统一评估函数。"""
+        if tool_name == "browser_action":
+            # Chrome ref 无法证明点击或输入没有业务副作用，所有模式都需单次确认。
+            return PermissionEffect.ASK
+        if tool_name == "browser_read":
+            return PermissionEffect.ASK if self.mode == "manual" else PermissionEffect.ALLOW
         segments: list[str] | None = None
         words: list[list[str]] | None = None
         unquoted: list[str] | None = None

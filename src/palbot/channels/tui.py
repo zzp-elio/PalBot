@@ -590,7 +590,10 @@ class ApprovalModal(ModalScreen[str]):
         self.is_file_op = request.tool != "run_shell"
 
     def compose(self) -> ComposeResult:
-        if self.is_file_op:
+        if self.request.tool == "browser_action":
+            title = "浏览器操作审批"
+            subtitle = "请在 Chrome 核对标签组、页面和操作。"
+        elif self.is_file_op:
             title = "⚠️  文件操作审批"
             subtitle = "PalBot 正在申请以下文件操作，请核对："
         else:
@@ -605,7 +608,8 @@ class ApprovalModal(ModalScreen[str]):
             )
             with Horizontal(id="approval-actions-row"):
                 yield Button(Text("允许本次 [y]"), variant="success", id="btn-allow-once")
-                yield Button(Text("本会话允许 [a]"), variant="primary", id="btn-remember")
+                if self.request.tool != "browser_action":
+                    yield Button(Text("本会话允许 [a]"), variant="primary", id="btn-remember")
                 yield Button(Text("拒绝执行 [n]"), variant="error", id="btn-deny")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:

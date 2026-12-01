@@ -55,6 +55,8 @@ Worker 的工具接口默认使用 Turbo，终端沙箱默认关闭。Worker 可
 
 ### 审批模式管动作
 
+浏览器普通观察与导航在 Manual 模式下需审批。浏览器点击、输入、表单、按键、对话框和关闭标签在所有模式下均需确认一次。Worker 通过现有用户入口请求，入口没能受理时须回报秘书。扩展提供标签归属，账号内的动作仍由用户授权。[浏览器设置与接手](../deployment/browser-setup.md)
+
 [配置](../../src/palbot/config.py)默认使用 `default` 模式，终端沙箱默认关闭。TUI 输入 `/mode` 可查看状态，输入 `/manual`、`/default` 或 `/turbo` 可切换模式，`/sandbox` 控制沙箱开关。
 
 | 模式 | Shell | 文件工具 |

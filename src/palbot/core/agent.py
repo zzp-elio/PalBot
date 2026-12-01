@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from importlib.resources import files
@@ -42,6 +42,7 @@ from palbot.tasks.coordinator import V1TaskCoordinator
 from palbot.tasks.jobs import ShellJobs, TaskNotification
 from palbot.tasks.task_messages import merge_inbox_user_items
 from palbot.tasks.task_store import StopTarget
+from palbot.tooling.browser_mcp import BROWSER_INSTRUCTIONS, BROWSER_TOOLS, BrowserSession
 from palbot.tooling.output import TMP_DIR, deliver_tool_output, result_retention_days
 from palbot.tooling.skills import default_skills_dir, format_skills_catalog, load_skills
 from palbot.tooling.tool_context import WORKER_FILE_TOOLS, ToolContext, WorkerToolHooks
@@ -72,6 +73,7 @@ from palbot.tooling.tools import (
     WebSearch,
     _redact_shell_values,
     _shell_secret_values,
+    execute_browser_tool,
     execute_cron_tool,
     execute_worker_tool,
     get_workspace,
@@ -459,6 +461,7 @@ def run_tool(
     worker: ToolContext | None = None,
     worker_hooks: WorkerToolHooks | None = None,
     on_result: Callable[[ToolResult], None] | None = None,
+    browser: BrowserSession | None = None,
     operation_id: str | None = None,
     stop_targets: dict[str, StopTarget] | None = None,
 ) -> Any:
@@ -471,8 +474,9 @@ def run_tool(
         private = worker is not None and worker.role == "subagent"
         memory_tool = item.name == SEARCH_MEMORY
         remember_tool = item.name == REMEMBER
+        browser_tool = item.name in BROWSER_TOOLS
         length_only = item.name in (REMEMBER, SEND_USER_MESSAGE, TEXT_TO_SPEECH)
-        redact_args = private or memory_tool or length_only
+        redact_args = private or memory_tool or length_only or item.name.startswith("browser_")
         logged_args = {} if redact_args else args
         logged_counts: dict[str, int] = {}
 
@@ -485,7 +489,10 @@ def run_tool(
                 args=logged_args, exc_info=exc_info and not redact_args, **logged_counts,
             )
             text = result.text
-            if not isinstance(text, str) or item.name in ("read_file", SEND_USER_MESSAGE):
+            if (
+                browser_tool or not isinstance(text, str)
+                or item.name in ("read_file", SEND_USER_MESSAGE)
+            ):
                 return text
             if item.name not in ("run_shell", *JOB_TOOLS):
                 text = redact_shell_output(text, dotenv_data)
@@ -505,6 +512,7 @@ def run_tool(
         task_tool = tasks is not None and item.name in V1_TASK_TOOL_NAMES
         if (handler is None and not task_tool and worker is None
                 and not (memory_tool and memory is not None)
+                and not (browser_tool and browser is not None)
                 and item.name not in (REMEMBER, SPAWN_SUBAGENT, *CRON_TOOL_NAMES)):
             log_tool_call(logger, item.name, logged_args)
             return finish(ToolResult(
@@ -538,6 +546,10 @@ def run_tool(
                     hooks=worker_hooks or WorkerToolHooks(), jobs=jobs, control=control,
                     session_path=session_path, sandbox_read_paths=sandbox_read_paths,
                     search=search, fetch=fetch,
+                )
+            elif browser_tool and browser is not None:
+                value = execute_browser_tool(
+                    browser, item.name, args, item.call_id, control, dotenv_data=dotenv_data,
                 )
             elif item.name == SPAWN_SUBAGENT:
                 value = spawn_subagent(args, spawn)
@@ -625,11 +637,11 @@ def run_tool(
             else:
                 value = handler(jobs, **args) if item.name in JOB_TOOLS else handler(**args)
             return finish(_as_tool_result(value))
-        except TurnInterrupted:
+        except TurnInterrupted as exc:
             log_tool_done(
                 logger, ToolResult(
                     "cancelled", outcome="cancelled", error_code="cancelled",
-                    executed=tool_was_started(),
+                    executed=exc.started if browser_tool else tool_was_started(),
                 ),
                 tool=item.name, elapsed_ms=round((time.monotonic() - started) * 1000),
                 args=logged_args, **logged_counts,
@@ -650,6 +662,13 @@ def run_tool(
                 f"长期记忆检索失败：{exc}", outcome="error", error_code="memory_unavailable",
             ))
         except Exception as exc:
+            if browser_tool:
+                if control is not None:
+                    control.raise_if_cancelled()
+                return finish(ToolResult(
+                    "浏览器调用未完成。请先核对实际页面状态。",
+                    outcome="error", error_code="browser_error", error_type=type(exc).__name__,
+                ))
             if item.name in (SEND_USER_MESSAGE, SEND_USER_FILE):
                 return finish(ToolResult(
                     "未送达：发送参数或入口无效。", outcome="error",
@@ -772,6 +791,8 @@ def agent_loop(
     worker: ToolContext | None = None,
     worker_hooks: WorkerToolHooks | None = None,
     before_request: Callable[[], Collection[str] | None] | None = None,
+    browser: BrowserSession | None = None,
+    browser_tools: Sequence[dict] = (),
     memory: MemoryClient | None = None,
     remember: Callable[[str], ToolResult] | None = None,
     core_snapshot: Callable[[], str] | None = None,
@@ -916,6 +937,12 @@ def agent_loop(
             instructions += (
                 "\n本系统在接收新消息后会规划是否自动召回历史记忆，必要时你也可以主动检索。"
             )
+    if browser is not None or (worker is not None and not is_subagent and browser_tools):
+        catalog = browser.settings.install.tools if browser is not None else browser_tools
+        if {tool["name"] for tool in available_tools} & BROWSER_TOOLS:
+            raise ValueError("浏览器工具名与现有工具冲突")
+        available_tools = [*available_tools, *catalog]
+        instructions += BROWSER_INSTRUCTIONS
     media_store = MediaStore(worker.media_dir) if worker is not None else None
 
     def print_summary(text: str) -> None:
@@ -1145,7 +1172,8 @@ def agent_loop(
                     if control is not None:
                         control.raise_if_cancelled()
                     if on_tool_call is not None:
-                        on_tool_call(call.name, call.arguments)
+                        args = "{}" if call.name in BROWSER_TOOLS else call.arguments
+                        on_tool_call(call.name, args)
                     call_start_time = time.monotonic()
                     if on_tool_start is not None:
                         on_tool_start(call.call_id, call.name, call.arguments or "{}")
@@ -1166,6 +1194,7 @@ def agent_loop(
                         crons=crons,
                         worker=worker,
                         worker_hooks=worker_hooks,
+                        browser=browser,
                         on_result=observe_result,
                         operation_id=(f"{operation_scope}:{call.call_id}"
                                       if operation_scope else None),

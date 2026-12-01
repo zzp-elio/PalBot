@@ -46,6 +46,8 @@
 
 终端 TUI 与 Telegram 双入口 · 多模态输入 · 本地语音转写 · 定时任务 · Skills · 工具审批与可选沙箱
 
+[启用 Chrome 浏览器工具](docs/deployment/browser-setup.md)后，秘书与长期 Worker 可分别操作自己的标签，复用已授权的 Chrome 登录。
+
 <sub>图为产品与架构示意。</sub>
 
 ## 快速启动

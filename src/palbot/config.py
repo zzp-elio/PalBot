@@ -31,6 +31,8 @@ _SETTING_TYPES = (
     ("memory_namespace", str), ("memory_meta_agent_id", str), ("memory_search_limit", int),
     ("memory_bm25_enabled", bool), ("memory_passive_enabled", bool),
     ("memory_extract_soft_tokens", int),
+    ("browser_enabled", bool), ("browser_profile_dir", str),
+    ("browser_user_data_dir", str), ("browser_executable", str),
 )
 
 
@@ -110,6 +112,13 @@ class MemoryConfig:
     extract_soft_tokens: int = 8192
 
 
+@dataclass(frozen=True)
+class BrowserConfig:
+    profile_dir: str
+    user_data_dir: Path | None = None
+    executable: Path | None = None
+
+
 @dataclass
 class Config:
     api_key: str = field(repr=False)
@@ -127,6 +136,7 @@ class Config:
     stt_timeout_s: float = 30.0
     memory: MemoryConfig | None = None
     memory_requested: bool = False
+    browser: BrowserConfig | None = None
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
@@ -187,6 +197,12 @@ def _read_settings() -> dict[str, Any]:
     if any(not isinstance(scope, str) or not scope.strip()
            for scope in settings.get("memory_read_scopes", ())):
         raise SystemExit(f"{path}：memory_read_scopes 应为非空字符串的数组")
+    profile = settings.get("browser_profile_dir", "Default")
+    if (
+        not profile.strip() or profile in (".", "..")
+        or any(c in profile for c in ("/", "\\", "\0"))
+    ):
+        raise SystemExit(f"{path}：browser_profile_dir 应是 Chrome Profile 的单层目录名")
     for key, lower, upper in (
         ("memory_search_limit", 1, 100), ("memory_extract_soft_tokens", 1, None),
     ):
@@ -301,6 +317,14 @@ def load_config(*, dotenv_data: Mapping[str, str | None] | None = None) -> Confi
     if log_level not in _LOG_LEVELS:
         log_level = "INFO"
 
+    browser = None
+    if settings.get("browser_enabled", False):
+        paths = [
+            Path(settings[key]).expanduser().resolve() if settings.get(key) else None
+            for key in ("browser_user_data_dir", "browser_executable")
+        ]
+        browser = BrowserConfig(settings.get("browser_profile_dir", "Default"), *paths)
+
     return Config(
         api_key=required["PALBOT_API_KEY"],
         base_url=required["PALBOT_BASE_URL"],
@@ -317,4 +341,5 @@ def load_config(*, dotenv_data: Mapping[str, str | None] | None = None) -> Confi
         stt_timeout_s=float(settings.get("stt_timeout_s", 30.0)),
         memory=_memory_config(settings, dotenv_data or {}),
         memory_requested=settings.get("memory_enabled", False),
+        browser=browser,
     )

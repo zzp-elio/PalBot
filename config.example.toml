@@ -19,6 +19,12 @@ base_url = "https://your-provider.example.com/v1"
 # stt_hotwords = ["read_file", "STATE.md"]  # 写了就整体替换默认词表
 # stt_timeout_s = 30
 
+# 浏览器默认关闭。先按 docs/deployment/browser-setup.md 安装官方 MCP 与扩展。
+# browser_enabled = false
+# browser_profile_dir = "Default"      # Chrome Profile Path 的最后一段
+# browser_user_data_dir = "~/Chrome-PalBot"  # 可选，Chrome 用户数据根目录
+# browser_executable = "/path/to/Chrome"     # 可选，默认查找系统 Chrome
+
 # MIRIX 秘书长期记忆。实例、身份和范围设置见 docs/deployment/mirix-local.md。
 # memory_enabled = false
 # memory_base_url = "http://127.0.0.1:8531"

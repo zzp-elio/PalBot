@@ -36,3 +36,16 @@ macOS Seatbelt 及原生证书相关用例按实际能力运行，缺少能力�
 ## 联机诊断
 
 需要真实模型、Telegram、MIRIX 或设备时，另用临时 HOME、合成输入、独立服务配置和相应凭据。目录隔离测试不需要这些服务，CI 也不执行联机诊断。对照[后台任务验收](guide/06-background-workflow.md#验收)、[真实压缩验收](tasks/task-104.md)、[MIRIX 隔离验收](research/palbot-mirix-memory-v1-validation.md)。`scripts/verify_live_flow.py` 和 `scripts/probe_responses_stream.py` 是使用实际 Responses API 的诊断脚本，不在离线测试清单内。
+
+### 浏览器联机验收
+
+联机浏览器验收用 Chrome for Testing、官方商店扩展和回环合成站点。脚本自行创建临时 HOME 和 Chrome Profile，假模型走实际秘书、Worker 和 Responses 工具链，Chrome 使用测试专用的模拟钥匙串。先按[浏览器安装](deployment/browser-setup.md)在隔离目录生成正式安装产物。
+
+```sh
+uv run --no-env-file --with playwright==1.65.0 python scripts/verify_browser_mcp.py \
+  --chrome '/path/to/Google Chrome for Testing' \
+  --extension '/path/to/unpacked-official-playwright-extension' \
+  --install-dir '/path/to/palbot-browser-mcp' --verify-focus
+```
+
+`--chrome` 传应用包内的可执行文件。可使用安装目录下 `node_modules/playwright-core/cli.js install --no-shell chromium` 安装该 MCP 锁定的 Chrome for Testing，并用 `PLAYWRIGHT_BROWSERS_PATH` 指定临时浏览器目录。 `--verify-focus` 会临时打开一个 macOS 测试窗口，记录前台应用和 Chrome 标签焦点，结束后恢复原应用。脚本输出每轮的页面计数、权限与生命周期见证。最小化和 popup 范围见[决定 055](decisions/055-浏览器V1接入.md)。

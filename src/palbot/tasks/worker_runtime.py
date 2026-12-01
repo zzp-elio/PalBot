@@ -27,6 +27,7 @@ from palbot.tasks.task_store import TaskStoreError, V1TaskStore, repository_key,
 from palbot.tasks.worker_progress import WorkerProgress, clip_utf8, job_tail, preview
 from palbot.tasks.worker_protocol import VERSION, receive, send
 from palbot.tasks.worker_shell import group_alive
+from palbot.tooling.browser_mcp import BrowserSession, BrowserSettings
 from palbot.tooling.output import deliver_tool_output, read_regular
 from palbot.tooling.tool_context import (
     ToolContext,
@@ -37,9 +38,13 @@ from palbot.tooling.tools import (
     JOB_TOOLS,
     WEB_FETCH,
     WEB_SEARCH,
+    ApprovalDecision,
+    ApprovalRequest,
+    ToolPermissionError,
     WebFetch,
     WebSearch,
     _shell_secret_values,
+    execute_browser_tool,
     execute_worker_tool,
     redact_shell_output,
     spawn_subagent,
@@ -89,6 +94,8 @@ class V1WorkerSupervisor:
         root: Path | None = None,
         search: WebSearch | None = None, fetch: WebFetch | None = None,
         subagents: Subagents | None = None,
+        browser: BrowserSettings | None = None,
+        browser_approve: Callable[[ApprovalRequest, TurnControl], ApprovalDecision] | None = None,
     ) -> None:
         self.store = tasks.store
         self.lock = Lock()
@@ -106,6 +113,8 @@ class V1WorkerSupervisor:
         self.search = search
         self.fetch = fetch
         self.subagents = subagents
+        self.browser = browser
+        self.browser_approve = browser_approve
         self._scene = WorkerProgress()
         self._permit_lock = jobs.permit_lock
         self._tool_control = TurnControl()
@@ -255,6 +264,13 @@ class V1WorkerSupervisor:
         reason = "Worker 连接已关闭"
         stage = "prepare"
         identity_fields = {"run_id": run_id, "task_id": worker.task_id, "sub_id": worker.sub_id}
+        browser = (
+            BrowserSession(
+                self.browser, f"PalBot Worker {worker.task_id[:8]} {run_id[:6]}",
+                stopped=lambda: process is not None and process.poll() is not None,
+            )
+            if self.browser is not None else None
+        )
         try:
             if self._stop_requested() or self.store.get_run(run_id)["status"] != "starting":
                 return
@@ -303,16 +319,19 @@ class V1WorkerSupervisor:
                         return
                     event(logger, "worker.started", **identity_fields, worker_pid=process.pid)
                     self.wake()
-                    send(parent, {**identity, "kind": "permit", "model": model,
-                                  "context": json.loads(json.dumps(asdict(worker), default=str)),
-                                  "session": str(session), "log_level": log_level})
+                    send(parent, {
+                        **identity, "kind": "permit", "model": model,
+                        "context": json.loads(json.dumps(asdict(worker), default=str)),
+                        "browser_tools": self.browser.install.tools if self.browser else [],
+                        "session": str(session), "log_level": log_level,
+                    })
                 event(logger, "worker.permitted", **identity_fields, worker_pid=process.pid)
                 self._started_tick = time.monotonic()
                 self._progress("request")
                 stage = "rpc"
                 with actor_context(**identity_fields):
                     self._serve_rpc(parent, identity, lambda request: self._dispatch_v1(
-                        worker, inbox, session, request,
+                        worker, inbox, session, request, browser=browser,
                     ))
         except (ValueError, OSError, EOFError) as exc:
             reason = preview(str(exc), self._scene.secrets) or type(exc).__name__
@@ -329,12 +348,16 @@ class V1WorkerSupervisor:
             self._tool_control.cancel()
             try:
                 try:
-                    self.jobs.stop_owner(worker.owner)
+                    if browser is not None:
+                        browser.close(abort=True)
                 finally:
-                    if process is not None:
-                        self._reap_worker(process)
-                        event(logger, "worker.process_exited", **identity_fields,
-                              worker_pid=process.pid, exit_code=process.returncode)
+                    try:
+                        self.jobs.stop_owner(worker.owner)
+                    finally:
+                        if process is not None:
+                            self._reap_worker(process)
+                            event(logger, "worker.process_exited", **identity_fields,
+                                  worker_pid=process.pid, exit_code=process.returncode)
                 failure = self.snapshot().get("failure") or reason
                 self.reconcile(run_id, process=process, reason=failure)
             except Exception:
@@ -407,7 +430,7 @@ class V1WorkerSupervisor:
 
     def _dispatch_v1(
         self, worker: ToolContext, inbox: AgentInbox,
-        session: Path, request: dict,
+        session: Path, request: dict, *, browser: BrowserSession | None = None,
     ) -> Any:
         kind = request["kind"]
         if kind == "exit":
@@ -436,6 +459,18 @@ class V1WorkerSupervisor:
             return self._remote_tool(worker, request, ("run_shell", *JOB_TOOLS))
         if kind == "web_tool":
             return self._remote_tool(worker, request, (WEB_SEARCH, WEB_FETCH))
+        if kind == "browser_tool":
+            if browser is None or worker.role != "worker":
+                raise TaskStoreError("当前班次未启用浏览器")
+            try:
+                result = execute_browser_tool(
+                    browser, request["tool"], request["arguments"], request["call_id"],
+                    self._tool_control, worker=worker, approve=self.browser_approve,
+                )
+            except ToolPermissionError as exc:
+                result = ToolResult(str(exc), outcome="denied", error_code="denied")
+            return {"text": result.text, "outcome": result.outcome,
+                    "error_code": result.error_code, "executed": result.executed}
         if kind == "spawn_subagent":
             if self.subagents is None:
                 raise TaskStoreError("当前 Runtime 无法启动子助手")

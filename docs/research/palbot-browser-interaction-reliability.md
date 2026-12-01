@@ -74,3 +74,18 @@ Playwright core 路径以 `packages/playwright-core/src/` 为根。修复保留�
 2. 回环站点为每个 URL 提供命名标题、独立计数按钮、两个文本字段、带 Enter 的表单、普通链接，以及可触发 alert 和 `window.open` 的按钮。页面以 `requestAnimationFrame`、原生 `isTrusted` 及逐页状态作为独立证据。另保留一个未分配给任何客户端的用户实验页。监测端只读实验页面状态和 Chrome 原生焦点信息。
 3. Python MCP SDK 逐 Agent 建立 `Client(StdioServerParameters(...))`，传 `--extension --no-webmcp --profile-dir-name Default --timeout-action 3200`，按组加 `--background`。用唯一标签页标题和组名验证归属。显式选页后重取快照。点击超时时先复查同页计数及是否收到事件。切软件用一次独立 Mac 测试应用激活，之后记录系统前台转移。
 4. 上游回归在隔离目录对固定源提交应用官方 PR diff，运行 `npm ci --ignore-scripts --no-audit --no-fund`、`npm run build`，再运行 `npm run test-extension -- extension.spec.ts --grep 'client does not reset the emulation|background does not show' --workers=1`。所有 Profile 和输出位于私有实验目录。
+
+## 2026-12-01 阶段 B 集成验收
+
+实施基线为 PalBot `7818cbb`，按[决定 055](../decisions/055-浏览器V1接入.md)使用锁定发布包与上游 PR #44101 的运行时修改。正式安装脚本通过 npm lock 构建独立安装，原始核心 SHA-256 为 `ca14765f60a3bb3976ccd698f2d5dccf440fcec74c1ca0a1d12f637abea48194`，补丁后为 `aec7d641d27ef32a41ba5386d2d5c54357141bc22bf675354f9451926d856e16`。重复安装验证成功。修改 MCP 版本号的隔离副本被拒绝。
+
+从这一安装产物启动真实 Chrome for Testing 159.0.8154.6、商店 Extension 0.6.0 与 Python MCP SDK 2.3.0。测试使用临时 Chrome Profile 和模拟钥匙串。模型响应由假客户端提供，秘书 Runtime 和 Worker 子进程走实际 PalBot 工具注册、执行、审批、历史和 Responses 输入。站点只在回环地址提供合成数据。运行方式见[浏览器联机验收](../testing.md#浏览器联机验收)。
+
+| 实测项目 | 集成结果 |
+| --- | --- |
+| 三路三轮，每路两页 | 每轮 6/6，合计 18 页。逐页验证真实可信点击、按键、表单数据和页面 URL，使用同一合成登录状态。每轮原用户标签仍活动且无业务动作，另一个 macOS 测试应用保持前台。 |
+| 审批和输出 | 每轮从既有审批入口批准 18 次操作，共 54 次。9 张截图以本地引用写入会话，实际 Responses 输入展开为图片。长快照在 PalBot 产生 1,000 字符预览并保留全文。未知标签索引被拒绝。 |
+| 人工接管、对话框与弹出页 | 从官方 Allow 选页验证合成登录。同一页人工导航后，目标状态变化触发暂停。再次授权灰色组后重新观察到预期 URL。真实对话框经工具确认。可见的 popup 被识别后暂停，其页面计数保持为 0。 |
+| 异常与回收 | 一条真实待处理导航中终止其 Node，PalBot 返回结果未知，旁路会话与 Chrome 继续使用。另一待处理导航被取消后，其 Node 回收。各班次退出与秘书关闭后，受管 MCP Node 数为 0，Chrome 仍可用。 |
+
+正式 Chrome 的日常 Profile 未参与验收。页面弹出页可能对相应 MCP 连接不可见，真实最小化后的交互仍按阶段 A 已批准的边界处理。扩展与正式包的替换条件见[安装说明](../deployment/browser-setup.md#当前版本与替换条件)。

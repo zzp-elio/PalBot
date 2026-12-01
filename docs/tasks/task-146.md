@@ -1,7 +1,7 @@
 ---
 id: task-146
 title: 浏览器能力 V1 接入与交互可靠性验收
-status: todo
+status: done
 depends_on: [task-145]
 created: 2026-11-30
 ---
@@ -58,10 +58,10 @@ task-145 已由 ChatGPT 独立复审，认可每个使用浏览器的 Agent 独�
 - [x] 阶段 A：复现或解释 task-145 失败，实际证据区分标签归属、动作等待、焦点及页面状态，核查官方支持及修复。
 - [x] 阶段 A：单 Agent 及三 Agent 各两 tab 常规隐藏页和切应用交互已实测；最小化未验证、网页 popup 归属不稳定，2026-12-01 用户明确接受 V1 降级（不是两项测试通过），按决定 055 保留限制。
 - [x] 阶段 A：报告已由 ChatGPT 独立审查，用户批准临时上游补丁、V1 范围及阶段 B；决定 055 与本卡明确生产接线范围。
-- [ ] 阶段 B：固定包与补丁可复现安装、错误版本拒绝启用、不影响用户全局安装、正式版本替换路径清晰；以最终安装产物重跑三 Agent 各两页至少三轮的点击/输入/表单/导航与焦点实验，不以阶段 A 代替实际集成验收。最小化及 popup 限制如实记录，人工接管和归属不确定的安全停止必须验证。
-- [ ] 阶段 B：秘书和至少两个 Worker 通过实际 PalBot 工具路径并行操作、独立会话与归属、共享合成登录、人工接管恢复及用户窗口行为符合阶段 A 确认的产品边界。
-- [ ] 阶段 B：真实 SDK 文本/长输出/图片传递，权限审批、无审批端拒绝、错误/取消/未知结果、单 Agent 异常及资源回收通过定向测试；用户 Chrome 和无关页不被关闭。
-- [ ] 阶段 B：禁用浏览器时无额外常驻进程且原功能正常；文档完整，记录真实端到端实验、定向测试、隔离全量回归、`uv run python scripts/check_tasks.py`、文档链接与 `git diff --check` 实际结果。
+- [x] 阶段 B：固定包与补丁可复现安装、错误版本拒绝启用、不影响用户全局安装、正式版本替换路径清晰；以最终安装产物重跑三 Agent 各两页至少三轮的点击/输入/表单/导航与焦点实验，不以阶段 A 代替实际集成验收。最小化及 popup 限制如实记录，人工接管和归属不确定的安全停止必须验证。
+- [x] 阶段 B：秘书和至少两个 Worker 通过实际 PalBot 工具路径并行操作、独立会话与归属、共享合成登录、人工接管恢复及用户窗口行为符合阶段 A 确认的产品边界。
+- [x] 阶段 B：真实 SDK 文本/长输出/图片传递，权限审批、无审批端拒绝、错误/取消/未知结果、单 Agent 异常及资源回收通过定向测试；用户 Chrome 和无关页不被关闭。
+- [x] 阶段 B：禁用浏览器时无额外常驻进程且原功能正常；文档完整，记录真实端到端实验、定向测试、隔离全量回归、`uv run python scripts/check_tasks.py`、文档链接与 `git diff --check` 实际结果。
 
 ## 不要做的事
 
@@ -76,3 +76,9 @@ task-145 已由 ChatGPT 独立复审，认可每个使用浏览器的 Agent 独�
 验收检查覆盖 145 张卡与 STATE.md 一致性、新增或变更的 6 个本地链接及 Git diff 空白检查。已清理实验进程、临时 Profile 和授权材料。
 
 2026-12-01 ChatGPT 独立复审核对 main `ad60bef`、完整报告、微软 Issue #44096 / PR #44101 的实际 diff 和状态，认可根因及主路线。用户明确接受固定官方包加原始临时补丁、popup 人工接管与最小化暂不保证，并授权实施。按[决定 055](../decisions/055-浏览器V1接入.md)解除阻塞，状态回到 todo 供 Codex 认领。原始实验结果不改写；不再等待上游发布，不重复阶段 A 的全量调查，但最终安装与真实 PalBot 接线必须验收。仍未获日常真实 Profile 测试授权。
+
+阶段 B 认领。新增 `scripts/setup_browser_mcp.py` 和 `scripts/browser_mcp/package-lock.json`、`scripts/browser_mcp/package.json` 固定官方安装产物；原 PR 的单条运行时改动由安装脚本应用并校验。新增浏览器专用 SDK 适配和隔离联机验收脚本 `scripts/verify_browser_mcp.py`，供重跑真实 Chrome 与 PalBot 工具路径。运行和测试文件沿用本卡范围。
+
+补列 `src/palbot/tasks/task_notifications.py`，只传递 Runtime 的浏览器配置及审批回调到既有 Worker 监督席位。补列 `src/palbot/channels/tui.py`、`src/palbot/channels/telegram.py` 和 `config.example.toml`，使现有审批界面明确浏览器单次授权，并提供默认关闭的配置示例。
+
+2026-12-01 阶段 B 完成，[集成验收记录](../research/palbot-browser-interaction-reliability.md#2026-12-01-阶段-b-集成验收)待 ChatGPT 独立复审。正式安装产物在真实 Chrome for Testing 上通过三路三轮共 18 页实际工具链交互，9 张截图通过 Responses 输入校验，确认长快照 1,000 字符预览、共享合成登录、用户窗口焦点、人工接管、弹出页暂停、单连接断开、已派发调用取消及 Node 回收。错误安装版本被拒绝。定向既有链路 249 项、浏览器定向 13 项、最终隔离全量 1,127 项通过，只有 6 条已有 Telegram SDK 弃用提示。任务一致性、更新文档链接、Ruff、diff 检查、离线 sdist/wheel 构建通过。实验 Profile、模拟钥匙串、临时授权和进程均已清理。

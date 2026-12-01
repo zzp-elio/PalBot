@@ -61,6 +61,12 @@ from palbot.tasks.subagents import Subagents
 from palbot.tasks.task_messages import AgentInbox, AgentMessage, record_cron_due, user_payload
 from palbot.tasks.task_notifications import QUEUE_REASONS, V1TaskDispatch
 from palbot.tasks.task_store import StopTarget, TaskStoreError, V1TaskStore
+from palbot.tooling.browser_mcp import (
+    BrowserInstallation,
+    BrowserSession,
+    BrowserSettings,
+    BrowserUnavailable,
+)
 from palbot.tooling.output import clean_tool_results, prepare_tmp_dir
 from palbot.tooling.skills import prepare_skills
 from palbot.tooling.tavily_search import make_tavily_search
@@ -137,6 +143,7 @@ class Runtime:
         memory: MemoryClient | None = None,
         memory_sync: MemorySync | None = None,
         passive_recall: PassiveRecall | None = None,
+        browser: BrowserSettings | None = None,
     ) -> None:
         if agent_inbox is not None and agent_inbox.recipient_id != "secretary":
             raise ValueError("Runtime 需要秘书 Inbox")
@@ -162,6 +169,7 @@ class Runtime:
         self.skill_warnings = skill_warnings or []
         self.search = search
         self.fetch = fetch
+        self.browser = BrowserSession(browser, "PalBot Secretary") if browser is not None else None
         self.v1_dispatch: V1TaskDispatch | None = None
         self.v1_tasks: V1TaskCoordinator | None = None
         digest = hashlib.sha256(str(session_path).encode("utf-8")).hexdigest()
@@ -200,6 +208,7 @@ class Runtime:
         self._closed = False
         self._control: TurnControl | None = None
         self._active_view: TurnView | None = None
+        self._approval_pending = False
         self._latest_view = TurnView()
         self._channel_views: dict[str, TurnView] = {}
         self._after_turn: Callable[[], None] | None = None
@@ -229,11 +238,15 @@ class Runtime:
         protected = (self.session_path.resolve(), *(
             db_path.with_name(db_path.name + suffix) for suffix in ("", "-wal", "-shm", "-journal")
         ), *protected_paths)
+        browser = self.browser.settings if self.browser is not None else None
+        if browser is not None:
+            protected += (browser.install.path,)
         self.v1_dispatch = V1TaskDispatch(
             coordinator, jobs, self.wake_inbox, model=self.model, api_key=api_key,
             base_url=base_url, environment=environment, entrypoint=entrypoint,
             import_path=import_path, protected_paths=protected,
             search=self.search, fetch=self.fetch, subagents=self.subagents, log_level=log_level,
+            browser=browser, browser_approve=self._approve_worker_browser,
         )
         self.v1_tasks = coordinator
         return coordinator
@@ -518,10 +531,24 @@ class Runtime:
         view.notification(notice)
 
     def _approve(self, request: ApprovalRequest) -> ApprovalDecision:
-        view, control = self._active_view, self._control
+        return self._approve_in_view(self._active_view, request, self._control)
+
+    def _approve_worker_browser(
+        self, request: ApprovalRequest, control: TurnControl,
+    ) -> ApprovalDecision:
+        return self._approve_in_view(self._latest_view, request, control)
+
+    def _approve_in_view(
+        self, view: TurnView | None, request: ApprovalRequest, control: TurnControl | None,
+    ) -> ApprovalDecision:
         if view is None or view.approval is None or control is None:
             return "reject"
         control.raise_if_cancelled()
+        with self._lock:
+            # Telegram 的现有审批只持有一个请求，并发时不能覆盖另一项审批。
+            if self._closed or self._approval_pending:
+                return "reject"
+            self._approval_pending = True
         try:
             decision = view.approval(request, control)
         except TurnInterrupted:
@@ -532,6 +559,9 @@ class Runtime:
                 stack_only=True, error_type=type(exc).__name__, error_code="callback_failed",
             )
             return "reject"
+        finally:
+            with self._lock:
+                self._approval_pending = False
         control.raise_if_cancelled()
         return decision
 
@@ -749,6 +779,13 @@ class Runtime:
             self._last_activity = compactor.clock()
 
     def _run(self) -> None:
+        try:
+            self._run_turns()
+        finally:
+            if self.browser is not None:
+                self.browser.close(abort=True)
+
+    def _run_turns(self) -> None:
         self._refresh_memory_core()
         last_error = None
         while True:
@@ -919,6 +956,7 @@ class Runtime:
             remember=(self._remember if self.memory_sync is not None
                       and self.memory_sync.accepting_remember() else None),
             passive_recall=self.passive_recall,
+            browser=self.browser,
         )
         if self.agent_inbox is not None:
             self._settle_v1()
@@ -948,6 +986,9 @@ def open_runtime(
     """所有启动方式共用配置、初始化与清理。"""
     with instance_lock():
         dotenv_data = load_environment() if dotenv_path is None else load_environment(dotenv_path)
+        browser_token = os.environ.pop("PALBOT_BROWSER_EXTENSION_TOKEN", None)
+        if browser_token:
+            dotenv_data["PALBOT_BROWSER_EXTENSION_TOKEN"] = browser_token
         try:
             config = load_config()
         finally:
@@ -970,6 +1011,13 @@ def open_runtime(
               passive=settings.passive_enabled if settings else None,
               threshold=settings.extract_soft_tokens if settings else None)
         skill_warnings = prepare_skills(config.builtin_skills)
+        browser = None
+        if config.browser is not None:
+            try:
+                installed = BrowserInstallation.load(Path.home() / ".palbot/browser-mcp")
+                browser = BrowserSettings(installed, config.browser, browser_token)
+            except BrowserUnavailable as exc:
+                skill_warnings.append(str(exc))
         transcriber = prepare_transcriber(config, DEFAULT_MEDIA_DIR)
         set_workspace(config.workspace_dir)
         set_permission_mode(config.permission_mode)
@@ -1004,6 +1052,7 @@ def open_runtime(
                 transcriber=transcriber, skill_warnings=skill_warnings,
                 search=service, fetch=None if service is None else service.fetch,
                 memory=memory, memory_sync=memory_sync,
+                browser=browser,
                 passive_recall=(
                     PassiveRecall(memory) if memory is not None and memory.settings.passive_enabled
                     else None

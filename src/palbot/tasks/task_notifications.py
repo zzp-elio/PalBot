@@ -7,14 +7,16 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from uuid import uuid4
 
+from palbot.core.turn_control import TurnControl
 from palbot.logs import event
 from palbot.tasks.coordinator import V1TaskCoordinator
 from palbot.tasks.jobs import SharedShellJobs
 from palbot.tasks.subagents import Subagents
 from palbot.tasks.task_store import WORKER_LIMIT, StopTarget, TaskStoreError
 from palbot.tasks.worker_runtime import V1WorkerSupervisor, prune_worker_logs
+from palbot.tooling.browser_mcp import BrowserSettings
 from palbot.tooling.tool_context import worker_environment
-from palbot.tooling.tools import WebFetch, WebSearch
+from palbot.tooling.tools import ApprovalDecision, ApprovalRequest, WebFetch, WebSearch
 
 logger = logging.getLogger(__name__)
 QUEUE_REASONS = {
@@ -36,12 +38,17 @@ class V1TaskDispatch:
         search: WebSearch | None = None, fetch: WebFetch | None = None,
         subagents: Subagents | None = None,
         log_level: str = "INFO",
+        browser: BrowserSettings | None = None,
+        browser_approve: Callable[[ApprovalRequest, TurnControl], ApprovalDecision] | None = None,
     ) -> None:
         self.jobs = jobs
         self.wake_inbox = wake
         self.tasks = tasks
         self._supervisors = tuple(
-            V1WorkerSupervisor(tasks, jobs, wake, search=search, fetch=fetch, subagents=subagents)
+            V1WorkerSupervisor(
+                tasks, jobs, wake, search=search, fetch=fetch, subagents=subagents,
+                browser=browser, browser_approve=browser_approve,
+            )
             for _ in range(WORKER_LIMIT)
         )
         self._claim: tuple[str, V1WorkerSupervisor] | None = None
