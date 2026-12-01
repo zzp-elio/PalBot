@@ -1,7 +1,7 @@
 ---
 id: task-146
 title: 浏览器能力 V1 接入与交互可靠性验收
-status: blocked
+status: todo
 depends_on: [task-145]
 created: 2026-11-30
 ---
@@ -36,6 +36,8 @@ task-145 已由 ChatGPT 独立复审，认可每个使用浏览器的 Agent 独�
 
 ### 阶段 B：通过阶段 A 且经审查批准后接入
 
+2026-12-01 用户接受明确的 V1 降级并批准阶段 B，按 [决定 055](../decisions/055-浏览器V1接入.md) 执行。允许固定发布包加微软原始焦点仿真补丁，不再等待官方合并；暂不保证真实最小化及网页弹出新页的自动归属、无抢焦点，遇到不确定目标暂停并人工接管。正常隐藏页及切换应用的自动交互和跨 Agent 安全仍为硬验收。优先复用实验成果，不重复完整调研。
+
 1. 按已验证方案写新的不可变技术决定。每个获授权且实际使用浏览器的秘书/长期 Worker 按需建立独立 stdio MCP Client/Server，使用同一用户指定 Chrome Profile 官方 Extension；官方 schema 直接注册，最小 SDK 适配、可信调用身份、会话内串行、不同 Agent 独立。只有实验证明必要才新增短时交互互斥机制。短助手默认不新增浏览器能力。固定版本，不重写工具或 Extension，不建立资源池。
 2. 默认可视；优先官方窗口行为，提供经过验证的最小配置；用户自行移动/最小化/切软件。仅在验证支持时承诺后台持续交互，不在每次工具调用无条件抢焦点。标签组名称可区分角色/任务，不以展示名称作为认证。
 3. 最小工具白名单按官方实际 schema 选择，覆盖正常网页操作及必要的对话框；默认排除任意代码执行、敏感存储、网络记录、上传等非必要能力，关闭 WebMCP；复用现有工具许可/审批机制。明确共享账号副作用、网页 prompt injection 与 ref 无法可靠识别业务风险的边界。明确高风险动作需用户确认，Worker 没有可靠审批渠道时转秘书/人手完成。不得声称提示词或标签隔离是账号安全沙箱。
@@ -45,13 +47,18 @@ task-145 已由 ChatGPT 独立复审，认可每个使用浏览器的 Agent 独�
 ## 要创建或修改的文件
 
 - 阶段 A：新建 `docs/research/palbot-browser-interaction-reliability.md`；更新 `docs/research/README.md`、本卡、`STATE.md`。临时实验脚本放隔离目录，报告保留脱敏复现方法。
-- 阶段 B（审查批准后）：新决定 `docs/decisions/`；最小 SDK 适配、工具注册、调用分发、现有 Runtime/Worker 生命周期、审批及多模态结果相关文件，配置与依赖锁定、对应测试和 README/guide/deployment/testing 等必要文档。具体文件路径与改动理由在阶段 A 方案中列清并先补充本卡，禁止在未审查的宽泛范围内改代码。
+- 阶段 B：已采纳 `docs/decisions/055-浏览器V1接入.md`，同步 `docs/decisions/README.md`。
+- 配置、依赖与受管安装：`src/palbot/config.py`、`pyproject.toml`、`uv.lock`；可新增 `scripts/setup_browser_mcp.py`（或等价的单一专用安装脚本）与固定版本、上游补丁资源，实际文件路径在开工时记入本卡。只在确有必要时新增配套包资源，不提交 node_modules。
+- 最小 SDK 适配：可新增 `src/palbot/tooling/browser_mcp.py`，接入 `src/palbot/tooling/tools.py`、`src/palbot/tooling/tool_context.py`、`src/palbot/tooling/security.py`、`src/palbot/core/agent.py`、`src/palbot/runtime.py`、`src/palbot/tasks/worker_main.py`、`src/palbot/tasks/worker_runtime.py`、`src/palbot/tasks/worker_protocol.py`；必要时仅最小扩充 `src/palbot/media/store.py`、`src/palbot/context/wire.py`。优先复用现有 Inbox/任务路径，具体提示词、任务协调或入口文件确需修改时先在本卡备注写明理由与路径。
+- 测试：可新增 `tests/test_browser_mcp.py`，并按实际接线调整 `tests/test_agent.py`、`tests/test_config.py`、`tests/test_runtime.py`、`tests/test_security.py`、`tests/test_v1_worker.py`、`tests/test_worker_tools.py`、`tests/test_wire_multimodal.py`；离线单测不访问真实网络，单独做隔离端到端。
+- 文档：`README.md`、`docs/testing.md`、`docs/guide/05-security-and-permissions.md`、`docs/guide/06-background-workflow.md`，可新增 `docs/deployment/browser-setup.md`，以及本卡、`STATE.md`、阶段 A 报告的追加验收记录。其余文件如确有必要先按 AGENTS.md 记录理由。
 
 ## 验收标准
 
 - [x] 阶段 A：复现或解释 task-145 失败，实际证据区分标签归属、动作等待、焦点及页面状态，核查官方支持及修复。
-- [ ] 阶段 A：单 Agent 及三 Agent 各两 tab 至少三轮自动操作可靠，关键动作按预期改变各自页面，无跨归属操作，无需用户逐次切 tab；前台/失焦/最小化各自结果明确。若无法满足，列明失败及产品降级，未经用户同意不得算通过。
-- [ ] 阶段 A：提交可复核报告、最小生产接线与测试计划，通过 ChatGPT 审查及用户批准后才进行阶段 B。
+- [x] 阶段 A：单 Agent 及三 Agent 各两 tab 常规隐藏页和切应用交互已实测；最小化未验证、网页 popup 归属不稳定，2026-12-01 用户明确接受 V1 降级（不是两项测试通过），按决定 055 保留限制。
+- [x] 阶段 A：报告已由 ChatGPT 独立审查，用户批准临时上游补丁、V1 范围及阶段 B；决定 055 与本卡明确生产接线范围。
+- [ ] 阶段 B：固定包与补丁可复现安装、错误版本拒绝启用、不影响用户全局安装、正式版本替换路径清晰；以最终安装产物重跑三 Agent 各两页至少三轮的点击/输入/表单/导航与焦点实验，不以阶段 A 代替实际集成验收。最小化及 popup 限制如实记录，人工接管和归属不确定的安全停止必须验证。
 - [ ] 阶段 B：秘书和至少两个 Worker 通过实际 PalBot 工具路径并行操作、独立会话与归属、共享合成登录、人工接管恢复及用户窗口行为符合阶段 A 确认的产品边界。
 - [ ] 阶段 B：真实 SDK 文本/长输出/图片传递，权限审批、无审批端拒绝、错误/取消/未知结果、单 Agent 异常及资源回收通过定向测试；用户 Chrome 和无关页不被关闭。
 - [ ] 阶段 B：禁用浏览器时无额外常驻进程且原功能正常；文档完整，记录真实端到端实验、定向测试、隔离全量回归、`uv run python scripts/check_tasks.py`、文档链接与 `git diff --check` 实际结果。
@@ -67,3 +74,5 @@ task-145 已由 ChatGPT 独立复审，认可每个使用浏览器的 Agent 独�
 2026-12-01 阶段 A 实验结束，[可靠性报告与推荐](../research/palbot-browser-interaction-reliability.md)待 ChatGPT 独立复审。原版三轮复现后台 0/3、默认模式 1/3。官方草案恢复隐藏页的动画帧和可信输入，三 Agent 双页在隐藏标签和切应用状态各三轮 18/18，定向官方测试 2/2。正式版本仍缺修复，后台网页弹出标签的归属和焦点不稳定，当前环境未确认真实最小化。第二项验收保持未通过，阶段 B 等正式方案、复审和用户批准。
 
 验收检查覆盖 145 张卡与 STATE.md 一致性、新增或变更的 6 个本地链接及 Git diff 空白检查。已清理实验进程、临时 Profile 和授权材料。
+
+2026-12-01 ChatGPT 独立复审核对 main `ad60bef`、完整报告、微软 Issue #44096 / PR #44101 的实际 diff 和状态，认可根因及主路线。用户明确接受固定官方包加原始临时补丁、popup 人工接管与最小化暂不保证，并授权实施。按[决定 055](../decisions/055-浏览器V1接入.md)解除阻塞，状态回到 todo 供 Codex 认领。原始实验结果不改写；不再等待上游发布，不重复阶段 A 的全量调查，但最终安装与真实 PalBot 接线必须验收。仍未获日常真实 Profile 测试授权。
