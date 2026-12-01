@@ -18,6 +18,7 @@
 - [PalBot 浏览器操作能力调研](palbot-browser-operation.md)比较本地 Agent、微软 Playwright CLI/MCP，记录长快照实测和第一版接入建议。
 - [PalBot 浏览器 MCP 并发、登录与回收实测](palbot-browser-mcp-concurrency.md)核对官方 Python SDK、三种登录路线、1/2/3/5 路资源和接入取舍。
 - [PalBot 浏览器接入选型与 Playwright Extension 实测](palbot-playwright-extension.md)对照官方扩展的标签归属与人工接管、同一 Chrome 下的 stdio/HTTP 实测，以及第一版拟采用的方案。
+- [PalBot 浏览器交互可靠性实测](palbot-browser-interaction-reliability.md)复现后台点击失败，对照微软草案的焦点仿真，并记录失焦、网页弹出标签和最小化的放行条件。
 - [Responses 流终止、拒答与中断：参考实现及证据](responses-stream-termination.md)
 - [task-032：中断边界与本机 SDK 验证](task-032-interruptibility.md)
 - [开源项目如何停止当前工作和后台任务](oss-stop-and-background-work.md)
